@@ -31,6 +31,13 @@ import {
 } from './codec.js';
 import { SGIP_CMD, sgipResultText } from './constants.js';
 
+const sgipSharedSeqGen = new SequenceGenerator();
+
+interface SeqOwnerEntry {
+  fn: (event: DeliveryReportEvent) => void;
+  remaining: number;
+}
+
 /**
  * Shared SGIP 1.2 Callback Server (SP side) listening for SMG-initiated
  * reverse connections carrying SGIP_REPORT / SGIP_DELIVER frames.
@@ -45,10 +52,24 @@ export class SgipCallbackServer {
   private readonly reportListeners = new Set<(event: DeliveryReportEvent) => void>();
   private readonly deliverListeners = new Set<(event: MoDeliverEvent) => void>();
   private readonly packetListeners = new Set<(event: RawPacketEvent) => void>();
+  private readonly seqOwners = new Map<string, SeqOwnerEntry>();
+  private readonly maxSeqOwners = 200_000;
 
   constructor(host: string, port: number) {
     this.host = host;
     this.port = port;
+  }
+
+  registerSeqOwner(
+    seqKey: string,
+    fn: (event: DeliveryReportEvent) => void,
+    expectedReports = 1
+  ): void {
+    if (this.seqOwners.size >= this.maxSeqOwners) {
+      const oldest = this.seqOwners.keys().next().value;
+      if (oldest !== undefined) this.seqOwners.delete(oldest);
+    }
+    this.seqOwners.set(seqKey, { fn, remaining: Math.max(1, expectedReports) });
   }
 
   addListeners(opts: {
@@ -60,7 +81,12 @@ export class SgipCallbackServer {
     if (opts.onDeliver) this.deliverListeners.add(opts.onDeliver);
     if (opts.onPacket) this.packetListeners.add(opts.onPacket);
     return () => {
-      if (opts.onReport) this.reportListeners.delete(opts.onReport);
+      if (opts.onReport) {
+        this.reportListeners.delete(opts.onReport);
+        for (const [k, entry] of this.seqOwners) {
+          if (entry.fn === opts.onReport) this.seqOwners.delete(k);
+        }
+      }
       if (opts.onDeliver) this.deliverListeners.delete(opts.onDeliver);
       if (opts.onPacket) this.packetListeners.delete(opts.onPacket);
     };
@@ -113,8 +139,9 @@ export class SgipCallbackServer {
   }
 
   private emitPacket(direction: 'inbound' | 'outbound', frame: Buffer): void {
-    for (const fn of this.packetListeners) {
-      fn({
+    const primary = this.packetListeners.values().next().value;
+    if (primary) {
+      primary({
         protocol: 'sgip12',
         channelName: `SGIP-Callback:${this.port}`,
         direction,
@@ -180,8 +207,16 @@ export class SgipCallbackServer {
           errCode: rpt.errorCode,
           isDelivered,
         };
-        for (const fn of this.reportListeners) {
-          fn(event);
+        const owner = this.seqOwners.get(msgId);
+        if (owner) {
+          owner.remaining--;
+          if (owner.remaining <= 0) {
+            this.seqOwners.delete(msgId);
+          }
+          owner.fn(event);
+        } else {
+          const primary = this.reportListeners.values().next().value;
+          if (primary) primary(event);
         }
         break;
       }
@@ -206,8 +241,9 @@ export class SgipCallbackServer {
           text: decodeSmsBody(dlv.messageContent, dlv.messageCoding),
           rawPayload: new Uint8Array(dlv.messageContent),
         };
-        for (const fn of this.deliverListeners) {
-          fn(event);
+        const primaryDeliver = this.deliverListeners.values().next().value;
+        if (primaryDeliver) {
+          primaryDeliver(event);
         }
         break;
       }
@@ -289,12 +325,14 @@ export class SgipClient implements ISmsClient {
     return Math.max(1, this.config.windowSize || 32);
   }
 
+  private reportDispatchFn: ((e: DeliveryReportEvent) => void) | null = null;
+
   private nextSeq(): SgipSeqNum {
     const ts = formatTimestampMMDDHHMMSS();
     return {
       nodeId: this.config.nodeId || 3000000001,
       timestamp: ts.num,
-      seqId: this.seqGen.next(),
+      seqId: sgipSharedSeqGen.next(),
     };
   }
 
@@ -306,10 +344,11 @@ export class SgipClient implements ISmsClient {
         this.config.sgipCallbackPort
       );
       await this.callbackServer.retain();
+      this.reportDispatchFn = (e) => {
+        this.onReport?.({ ...e, channelId: this.channelId });
+      };
       this.removeCallbackListeners = this.callbackServer.addListeners({
-        onReport: (e) => {
-          this.onReport?.({ ...e, channelId: this.channelId });
-        },
+        onReport: this.reportDispatchFn,
         onDeliver: (e) => {
           this.onDeliver?.({ ...e, channelId: this.channelId });
         },
@@ -395,6 +434,7 @@ export class SgipClient implements ISmsClient {
       });
 
       socket.on('data', (chunk) => {
+        if (this.socket !== socket) return;
         try {
           const frames = this.parser.push(chunk);
           for (const frame of frames) {
@@ -406,6 +446,7 @@ export class SgipClient implements ISmsClient {
       });
 
       socket.on('close', (hadError) => {
+        if (this.socket !== socket) return;
         const wasConnected = this.connected;
         this.connected = false;
         if (this.bindWaiter) {
@@ -420,7 +461,6 @@ export class SgipClient implements ISmsClient {
           this.pendingSubmits.delete(k);
         }
         this.windowReserved = 0;
-        this.drainWindowWaiters();
         this.drainWindowWaiters();
 
         if (wasConnected) {
@@ -559,6 +599,9 @@ export class SgipClient implements ISmsClient {
 
       const seq = this.nextSeq();
       const seqKey = sgipSeqToKey(seq);
+      if (this.callbackServer && this.reportDispatchFn) {
+        this.callbackServer.registerSeqOwner(seqKey, this.reportDispatchFn, phones.length);
+      }
       const pkt = encodeSgipSubmit({
         seq,
         spNumber,

@@ -1,6 +1,6 @@
-# SMS-Lab 运维手册 (`v1.0.0`)
+# SMS-Lab 运维手册 (`v1.1.0`)
 
-本文档面向平台管理员与测试运维人员，涵盖 SMS-Lab 的架构与有界资源模型、Prometheus `/metrics` 监控与日常巡检、SQLite 数据库备份/迁移/容灾恢复、高并发调优、安全基线、三大运营商协议错误码及故障排查 SOP。
+本文档面向平台管理员与测试运维人员，涵盖 SMS-Lab 的运行架构与有界资源模型（含 Worker 多核隔离与 `DelayWheel` 时间轮）、Prometheus `/metrics` 监控与日常巡检、SQLite 数据库备份/迁移/容灾恢复、高并发与万级 TPS 挡板调优、安全基线、三大运营商协议错误码及故障排查 SOP。
 
 ---
 
@@ -17,16 +17,19 @@
 
 ## 1. 运行架构与有界资源边界
 
-SMS-Lab 采用单进程 Node.js 事件驱动架构（`backend/dist/index.js`），所有核心缓冲区均做了严格的有界容量控制与背压保护，防止长稳高压压测发生 OOM 或磁盘写爆：
+SMS-Lab 默认采用单进程 Node.js 事件驱动架构（`backend/dist/index.js`），并支持通过 `SMS_LAB_STUB_WORKERS=1` / `--stub-workers` 启用 **Worker 线程多核挡板隔离模式**（将每个协议挡板实例运行在独立的 `worker_threads` 线程事件循环上，主线程仅负责 HTTP/WS/SQLite 与 250ms 周期的轻量遥测聚合）。所有核心缓冲区均实施严格的有界容量控制与背压保护：
 
 | 组件 | 内存 / 存储策略 | 说明 |
 | :--- | :--- | :--- |
-| **TCP 连接池与同步滑动窗口** | 按 `通道数 × 连接数 × 窗口大小` 严格限流（`pendingSubmits + windowReserved <= windowSize`） | 在途等待达到 `3 × 总窗口容量` 时发包循环自动让出调度，防止 Promise 队列无限膨胀 |
+| **TCP 连接池与同步滑动窗口** | 按 `通道数 × 连接数 × 窗口大小` 严格限流（`pendingSubmits + windowReserved <= windowSize`） | 在途等待达到 `3 × 总窗口容量` 时发包循环自动让出调度；SGIP 回调按全局唯一序列号精确路由防多连接重复计数 |
+| **流式零拷贝分帧与批写** | $O(N)$ 游标扫描 (`pushInto`) + `socket.cork()` / `uncork()` | 消除突发粘包下的 $O(N^2)$ Buffer 分配与高频内核写 syscall |
+| **分桶时间轮 (`DelayWheel`)** | 10ms 粗粒度时间轮，单调时钟 (`performance.now()`)，待调度上限 `250,000` 条 | 替代每条延迟响应/回执独立 `setTimeout`，空闲时自动停表零 CPU 占用 |
+| **挡板 TCP 背压与 SGIP 回调池** | 单连接写缓冲上限 `maxWriteBufferBytes`（默认 `8 MB`），SGIP 回调连接池 `1..16` 轮询 | 当慢速外部客户端导致写缓冲超限时安全丢弃并计数 `totalBackpressureDropped` (`BACKPRESSURE_DROP`)，防止 OOM |
 | **延迟分位数采样器** | Reservoir Sampling，上限 `4,096` 样本 | `O(1)` 恒定内存计算 `Min/Avg/P50/P90/P95/P99/Max` |
 | **在途回执追踪 (`pendingReports`)** | 上限 `200,000` 条，超时 `60s~120s` 自动清理 | 支持单包多收件人按人数倒计数递减；压测结束排空后整体释放 |
-| **Mock 长短信重组缓存** | 下行与上行 (`moReassembler`) 各上限 `5,000` 条未完成分片，TTL `120s` | 分片集齐后立即从缓存移除并转入收件箱 |
-| **环形缓冲区集合** | MT 收件箱 `200` 条；MO 收件箱 `200` 条；抓包 `500` 帧；失败留样 `100` 条 | 满额自动淘汰最旧记录；WebSocket 每 `150ms` 节流推送且带 `bufferedAmount < 4MB` 背压保护 |
-| **SQLite 持久化** | `WAL` 日志模式，`synchronous = NORMAL` | 压测期间**每秒仅写入 1 条**聚合快照 (`run_snapshots`)，绝不逐条短信落盘 |
+| **Mock 长短信重组与规则索引** | 下行与上行各上限 `5,000` 条未完成分片（TTL `120s`）；规则按 `(instanceId, protocol)` 预编译缓存 | 0 规则实例走 $O(1)$ 快速短路；内置 ReDoS 正则安全拦截 |
+| **环形缓冲区集合** | MT/MO 收件箱各 `200` 条；抓包 `500` 帧；失败留样 `100` 条；挡板遥测历史 `120` 秒 | 满额自动淘汰最旧记录；WebSocket 带 `bufferedAmount < 4MB` 背压保护 |
+| **SQLite 持久化** | `WAL` 日志模式，`synchronous = NORMAL` | 压测期间**每秒仅写入 1 条**聚合快照 (`run_snapshots`)；挡板规则/账号/实例配置持久化于 `stub_*` 三张表 |
 
 ---
 
@@ -40,31 +43,38 @@ SMS-Lab 采用单进程 Node.js 事件驱动架构（`backend/dist/index.js`）�
 curl -sf http://127.0.0.1:3100/api/health
 ```
 
-正常返回包含服务版本与 4 个 Mock 网关在线状态：
+正常返回包含服务版本、运行模式（`full` / `stub`）与全部运营商挡板在线状态：
 ```json
 {
   "ok": true,
-  "version": "1.0.0",
+  "version": "1.1.0",
+  "mode": "full",
   "timestamp": "2026-12-01T10:00:00.000Z",
   "runningLoadTest": false,
   "mockGateways": [
-    { "protocol": "cmpp2", "running": true, "port": 7890 },
-    { "protocol": "cmpp3", "running": true, "port": 7891 },
-    { "protocol": "sgip12", "running": true, "port": 8801 },
-    { "protocol": "smgp3", "running": true, "port": 8890 }
+    { "id": "mock-cmpp2", "protocol": "cmpp2", "running": true, "host": "0.0.0.0", "port": 7890 },
+    { "id": "mock-cmpp3", "protocol": "cmpp3", "running": true, "host": "0.0.0.0", "port": 7891 },
+    { "id": "mock-sgip12", "protocol": "sgip12", "running": true, "host": "0.0.0.0", "port": 8801 },
+    { "id": "mock-smgp3", "protocol": "smgp3", "running": true, "host": "0.0.0.0", "port": 8890 }
   ]
 }
 ```
 
 ### 2.2 Prometheus `/metrics` 指标说明
 
-平台原生暴露 OpenMetrics / Prometheus 文本端点 **`GET /metrics`**（`Content-Type: text/plain; version=0.0.4; charset=utf-8`）：
+平台原生暴露 OpenMetrics / Prometheus 文本端点 **`GET /metrics`**（`Content-Type: text/plain; version=0.0.4; charset=utf-8`），所有挡板实例指标均带唯一标签 `{id, protocol, port}` 且已做标签值安全转义：
 
 | 指标名 | 类型 | 标签 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `sms_lab_mock_gateway_up` | `gauge` | `protocol`, `port` | Mock 网关运行状态（`1=运行`, `0=停止`） |
-| `sms_lab_mock_received_total` | `counter` | `protocol` | Mock 网关累计接收 MT PDU 数量 |
-| `sms_lab_mock_reports_sent_total` | `counter` | `protocol` | Mock 网关累计发送状态回执数量 |
+| `sms_lab_mock_gateway_up` | `gauge` | `id`, `protocol`, `port` | 运营商挡板运行状态（`1=运行`, `0=停止`） |
+| `sms_lab_mock_received_total` | `counter` | `id`, `protocol`, `port` | 挡板累计接收 MT PDU 总数 |
+| `sms_lab_mock_reports_sent_total` | `counter` | `id`, `protocol`, `port` | 挡板累计发送状态回执总数 |
+| `sms_lab_stub_inbound_submit_tps` | `gauge` | `id`, `protocol`, `port` | 挡板实时入站 `SUBMIT` TPS |
+| `sms_lab_stub_outbound_report_tps` | `gauge` | `id`, `protocol`, `port` | 挡板实时出站 `REPORT/DELIVER` TPS |
+| `sms_lab_stub_active_sessions` | `gauge` | `id`, `protocol`, `port` | 挡板当前活跃外部客户端 TCP 会话数 |
+| `sms_lab_stub_throttled_total` | `counter` | `id`, `protocol`, `port` | 挡板因 `maxTps` 触发流控拒收总数 |
+| `sms_lab_stub_dropped_total` | `counter` | `id`, `protocol`, `port` | 挡板超时不回包/丢弃回执/背压丢弃总数 |
+| `sms_lab_stub_backpressure_dropped_total` | `counter` | `id`, `protocol`, `port` | 挡板因 TCP 写缓冲超水线触发背压丢弃的帧数 |
 | `sms_lab_loadtest_running` | `gauge` | — | 当前是否有压测任务在运行（`1/0`） |
 | `sms_lab_active_pdu_tps` | `gauge` | — | 当前活跃任务实时 PDU 发送速率（仅运行中输出） |
 | `sms_lab_active_logical_tps` | `gauge` | — | 当前活跃任务实时逻辑短信速率 |
@@ -114,7 +124,7 @@ import('node:sqlite').then(async ({ DatabaseSync, backup }) => {
 
 ### 3.2 旧库平滑迁移与异常关机自愈
 
-- **旧库列迁移 (`ensureColumn`)**：新版启动时自动检查 `channels`、`test_runs`、`test_plans` 结构并执行增量 `ALTER TABLE`，不会破坏现有通道、自定义模板与历史报告。
+- **旧库列迁移 (`ensureColumn`) 与挡板表自动建表**：新版启动时自动检查 `channels`、`test_runs`、`test_plans` 结构并执行增量 `ALTER TABLE`，同时自动创建 `stub_instances`、`stub_accounts`（空表自动写入 4 条默认 SP 账号）、`stub_rules` 三张表，不破坏现有数据。
 - **宕机残留任务自愈 (`recoverInterruptedRuns`)**：若进程此前因断电或 `SIGKILL` 意外退出导致数据库内残留 `running` / `draining` 状态记录，服务重启后会自动提取该任务最后一条采样快照（将状态更新为 `failed`）并补全 `finished_at`，确保前端监控与报告列表不出现永久卡死状态。
 - **优雅停机**：直接运行服务时响应 `SIGINT` / `SIGTERM`，自动停止压测任务、关闭 Mock 网关与监听套接字、刷新并关闭 SQLite 连接。
 
@@ -154,7 +164,16 @@ $$\text{Max PDU TPS} \approx \frac{\text{通道数} \times \text{每通道连接
 
 若目标 QPS 达不到预期，请按此公式核查对端响应耗时或适当增大 `connectionsPerChannel` 与 `windowSize`（同时可对比「底层 PDU/s」与「逻辑短信/s」两种限速口径差异）。
 
-### 4.2 Linux / Windows TCP 参数调优
+### 4.2 高吞吐运营商挡板专项调优与基准校验
+
+面对外部压测机万级至数万级 TPS 冲击时，建议按以下清单调优挡板：
+1. **开启高速挡板模式 (`performanceMode=true`)**：点击控制台「一键高速挡板模式」或调用 `POST /api/stub/performance-mode`，跳过逐帧抓包解码与收件箱重组，启用零拷贝快解码路径。
+2. **开启多核 Worker 线程隔离**：启动时配置 `SMS_LAB_STUB_WORKERS=1`（或 `--stub-workers`），使 CMPP 2.0 / CMPP 3.0 / SGIP 1.2 / SMGP 3.0 各自独占独立 Worker 线程与事件循环。
+3. **调优 SGIP 反向回调连接池**：SGIP 1.2 回执高并发时，在挡板配置中将 `sgipCallbackPoolSize` 调大至 `2 ~ 8`，并发轮询回推 `SGIP_REPORT`。
+4. **背压监控**：观察 `sms_lab_stub_backpressure_dropped_total` 指标；如出现非零增长，说明外部客户端读取 `DELIVER`/`REPORT` 过慢，可适当提高客户端消费能力或通过 API 调大 `maxWriteBufferBytes`（默认 `8388608` 字节 = 8 MB）。
+5. **本机压测基准复现**：执行 `npm run bench:stub`（或发布包内 `npm run bench:stub` / `node backend/dist/scripts/bench-stub.js`）即可实时测得单进程与 Worker 隔离模式下三网完整 Submit + Report 吞吐与延迟分位。
+
+### 4.3 Linux / Windows TCP 参数调优
 
 - **Linux (`/etc/sysctl.d/99-sms-lab.conf`)**：提高 `fs.file-max = 2097152`、`net.ipv4.ip_local_port_range = 10240 65535`、`net.ipv4.tcp_tw_reuse = 1`、`net.core.somaxconn = 4096`，并以 `ulimit -n 65535` 启动服务。
 - **Windows**：若高频短连接握手导致 `TIME_WAIT` 占用动态端口，管理员 PowerShell 执行 `netsh int ipv4 set dynamicport tcp start=10000 num=55535`。
@@ -194,14 +213,16 @@ $$\text{Max PDU TPS} \approx \frac{\text{通道数} \times \text{每通道连接
 
 - **导出防护**：CSV 导出自动中和公式注入字符（`=`、`+`、`-`、`@`、`\t`、`\r`）；HTML 导出全面转义 `<`、`>`、`&`、`"`、`'` 杜绝 XSS。
 - **接口与 SSRF 基础校验**：Webhook URL 仅允许 `http://` 与 `https://`；拒绝通过 API 删除内置 Mock 通道或内置场景模板；畸形 JSON 请求体返回干净 HTTP `400` JSON（不泄露堆栈）；所有列表/导出 `limit` 严格有界（`1..500`）；未知 `/api/*` 路径返回 `404` JSON。
-- **网络抗压**：所有协议长连接帧解析器拒绝 `< minLen` 或 `> 65536B` 畸形长度帧并安全断开坏连接；WebSocket 为每个客户端绑定 `error` 监听与 `4MB` 发送缓冲上限。
+- **网络与正则抗压**：所有协议长连接帧解析器拒绝 `< minLen` 或 `> 65536B` 畸形长度帧，且解码器严格校验载荷边界；规则引擎 `/regex/` 静态拦截嵌套量词、反向引用与超长正则防范 ReDoS；WebSocket 为每个客户端绑定 `error` 监听与 `4MB` 发送缓冲上限。
 
 ### 6.2 升级与回滚流程
+
+完整版本升级矩阵、数据库迁移细节与回滚 SOP 请参见独立文档 **[升级指南 (docs/UPGRADE.md)](UPGRADE.md)**。简要流程：
 
 1. 按第 3.1 节对 `backend/data/sms-lab.db` 做在线热备份。
 2. 发送 `SIGTERM` 停止现有服务，确认进程退出干净（无活跃发压）。
 3. 替换新版离线发布包（或源码 `git pull && npm run release`），确认 `SHA256SUMS.txt` 校验无误。
-4. 启动新版服务并访问 `/api/health` 核对 `version` 字段与 Mock 状态；如遇异常，停服后切回旧版目录与备份 `.db` 即可秒级回滚。
+4. 启动新版服务并访问 `/api/health` 核对 `version` 字段与挡板在线状态；如遇异常，停服后切回旧版目录与备份 `.db` 即可秒级回滚。
 
 ---
 
@@ -215,21 +236,25 @@ $$\text{Max PDU TPS} \approx \frac{\text{通道数} \times \text{每通道连接
 # 1. 编译前后端及共享协议层
 npm run build
 
-# 2. 后端 6 套 / 38 项单测与并发安全测试
+# 2. 后端 8 套 / 53 项单测、安全、挡板及 Worker 性能测试
 npm test
 
 # 3. 前端 + 后端真实浏览器 E2E 冒烟测试（使用独立端口 3310、内存库与 +19000 Mock 端口偏移，不干扰 3100 线上进程）
 npm run test:e2e
+
+# 4. 可选：运行真实 TCP 流水线挡板吞吐基准
+npm run bench:stub
 ```
 
-Playwright 套件（[e2e/smoke.spec.ts](../e2e/smoke.spec.ts)）覆盖以下 7 条端到端关键路径：
-1. 顶栏实时 WS 状态、Mock 4/4 状态胶囊、浅色/深色/跟随系统三态主题切换与 7 页签切换；
+Playwright 套件（[e2e/smoke.spec.ts](../e2e/smoke.spec.ts)）覆盖以下 8 条端到端关键路径：
+1. 顶栏实时 WS 状态、运营商挡板 4/4 状态胶囊、浅色/深色/跟随系统三态主题切换（含监控框 `.scope-surface` 明暗亮度校验）与 7 页签切换；
 2. 通道管理全量握手巡检、外部通道新增/握手/删除及内置 Mock 防误删校验；
 3. 场景实验室 Emoji/生僻字/长短信无损编码校验、单条实发与 12 项全场景自动化验收；
 4. 压测编排默认零通道防误触校验、固定总量压测执行、监控大盘实时图表渲染与正常收敛；
 5. 抓包审计按压测通道过滤、关键词搜索、解码树与 Hex 详情检查及 JSON/TXT 导出；
-6. 模拟网关 MT 收件箱核验与上行 MO 反向推送入库；
-7. 历史报告 JSON/CSV/HTML 下载校验与「以此配置复压」回填。
+6. 运营商挡板 MT 收件箱核验与上行 MO 反向推送入库；
+7. 历史报告 JSON/CSV/HTML 下载校验与「以此配置复压」回填；
+8. 运营商挡板工作台规则引擎 CRUD、SP 鉴权账号 CRUD 与持久化验证。
 
 ### 7.2 GitHub Actions 工作流
 

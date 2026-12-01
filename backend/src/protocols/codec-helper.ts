@@ -77,10 +77,9 @@ export function writeFixedString(
   str: string
 ): void {
   buf.fill(0, offset, offset + length);
-  if (!str) return;
-  const raw = Buffer.from(str, 'utf8');
-  const copyLen = Math.min(raw.length, length);
-  raw.copy(buf, offset, 0, copyLen);
+  if (str) {
+    buf.write(str, offset, length, 'utf8');
+  }
 }
 
 export function readFixedString(buf: Buffer, offset: number, length: number): string {
@@ -90,10 +89,34 @@ export function readFixedString(buf: Buffer, offset: number, length: number): st
   return slice.subarray(0, end).toString('utf8');
 }
 
-export function formatTimestampMMDDHHMMSS(date = new Date()): {
+let cachedSecEpoch = -1;
+let cachedMmDdResult: { str: string; num: number } = { str: '0101000000', num: 101000000 };
+let cachedYyyyMmDdFull = '19700101000000';
+let cachedMinEpoch = -1;
+let cachedSubmitTimeStr = '7001010000';
+
+export function formatTimestampMMDDHHMMSS(date?: Date): {
   str: string;
   num: number;
 } {
+  if (!date) {
+    const secEpoch = Math.floor(Date.now() / 1000);
+    if (secEpoch === cachedSecEpoch) {
+      return cachedMmDdResult;
+    }
+    const d = new Date(secEpoch * 1000);
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const dd = String(d.getDate()).padStart(2, '0');
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mi = String(d.getMinutes()).padStart(2, '0');
+    const ss = String(d.getSeconds()).padStart(2, '0');
+    const yyyy = String(d.getFullYear());
+    const str = `${mm}${dd}${hh}${mi}${ss}`;
+    cachedSecEpoch = secEpoch;
+    cachedMmDdResult = { str, num: Number.parseInt(str, 10) };
+    cachedYyyyMmDdFull = `${yyyy}${str}`;
+    return cachedMmDdResult;
+  }
   const mm = String(date.getMonth() + 1).padStart(2, '0');
   const dd = String(date.getDate()).padStart(2, '0');
   const hh = String(date.getHours()).padStart(2, '0');
@@ -103,7 +126,32 @@ export function formatTimestampMMDDHHMMSS(date = new Date()): {
   return { str, num: Number.parseInt(str, 10) };
 }
 
-export function formatSubmitTimeYYMMDDHHMM(date = new Date()): string {
+export function formatTimestampYYYYMMDDHHMMSS(date?: Date): string {
+  if (!date) {
+    formatTimestampMMDDHHMMSS();
+    return cachedYyyyMmDdFull;
+  }
+  const yyyy = String(date.getFullYear());
+  const mmdd = formatTimestampMMDDHHMMSS(date).str;
+  return `${yyyy}${mmdd}`;
+}
+
+export function formatSubmitTimeYYMMDDHHMM(date?: Date): string {
+  if (!date) {
+    const minEpoch = Math.floor(Date.now() / 60000);
+    if (minEpoch === cachedMinEpoch) {
+      return cachedSubmitTimeStr;
+    }
+    const d = new Date(minEpoch * 60000);
+    const yy = String(d.getFullYear() % 100).padStart(2, '0');
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const dd = String(d.getDate()).padStart(2, '0');
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mi = String(d.getMinutes()).padStart(2, '0');
+    cachedMinEpoch = minEpoch;
+    cachedSubmitTimeStr = `${yy}${mm}${dd}${hh}${mi}`;
+    return cachedSubmitTimeStr;
+  }
   const yy = String(date.getFullYear() % 100).padStart(2, '0');
   const mm = String(date.getMonth() + 1).padStart(2, '0');
   const dd = String(date.getDate()).padStart(2, '0');

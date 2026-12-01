@@ -1,6 +1,6 @@
 {
   "name": "sms-lab",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "description": "China 3-Carrier SMS Protocol Load Testing Platform (CMPP 2.0/3.0, SGIP 1.2, SMGP 3.0)",
   "workspaces": [
@@ -15,6 +15,7 @@
     "test": "npm test --workspace=backend",
     "test:e2e": "playwright test",
     "test:all": "npm test && npm run test:e2e",
+    "bench:stub": "npm run build --workspace=shared && tsx backend/src/scripts/bench-stub.ts",
     "package": "npm run build && node scripts/package-release.mjs",
     "release": "npm run build && npm test && node scripts/package-release.mjs"
   },

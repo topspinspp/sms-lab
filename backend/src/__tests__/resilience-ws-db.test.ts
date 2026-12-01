@@ -72,6 +72,7 @@ describe('Resilience, Rate Curves, Multi-Protocol Batch, WebSocket & DB Migratio
     appCtx = await createSmsLabApp({
       port: 0,
       dbPath: ':memory:',
+      mockHost: '127.0.0.1',
       basePortOffset: PORT_OFFSET,
       sgipCallbackPort: SGIP_CB_PORT,
     });
@@ -670,7 +671,10 @@ describe('Resilience, Rate Curves, Multi-Protocol Batch, WebSocket & DB Migratio
     assert.equal(healthRes.status, 200);
     const health = (await healthRes.json()) as { ok: boolean; version?: string };
     assert.equal(health.ok, true);
-    assert.equal(health.version, '1.0.0');
+    const pkg = JSON.parse(
+      fs.readFileSync(new URL('../../../package.json', import.meta.url), 'utf8')
+    ) as { version: string };
+    assert.equal(health.version, pkg.version);
 
     const listeners: Record<string, Array<() => void>> = {};
     const exitCodes: Array<number | undefined> = [];

@@ -29,7 +29,7 @@ const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: typeof Activity }> = [
   { id: 'dashboard', label: '监控大盘', icon: Activity },
   { id: 'loadtest', label: '压测编排', icon: PlayCircle },
   { id: 'lab', label: '场景实验室', icon: FlaskConical },
-  { id: 'mock', label: '模拟网关', icon: RadioTower },
+  { id: 'mock', label: '运营商挡板', icon: RadioTower },
   { id: 'channels', label: '通道管理', icon: Network },
   { id: 'packets', label: '抓包审计', icon: SearchCode },
   { id: 'reports', label: '历史报告', icon: FileBarChart2 },
@@ -78,7 +78,7 @@ export function Layout({
               onClick={() => onTabChange('dashboard')}
               className="flex shrink-0 items-center gap-2 text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-brand"
             >
-              <span className="flex h-7 w-7 items-center justify-center rounded-[6px] bg-scope font-mono text-[11px] font-semibold text-white ring-1 ring-scope-line">
+              <span className="flex h-7 w-7 items-center justify-center rounded-[6px] bg-brand font-mono text-[11px] font-semibold text-white ring-1 ring-brand/30">
                 SL
               </span>
               <span className="hidden text-sm font-semibold tracking-tight text-ink md:inline">
@@ -137,13 +137,13 @@ export function Layout({
               </button>
             )}
 
-            {/* Compact Mock Gateway 4/4 Status Capsule */}
+            {/* Compact Carrier Stub Status Capsule */}
             <button
               onClick={() => onTabChange('mock')}
               title={mocks
                 .map(
                   (m) =>
-                    `${PROTOCOL_META[m.protocol].label} (${m.port}): ${m.running ? '运行中' : '已停止'}`
+                    `${PROTOCOL_META[m.protocol].label} (${m.host}:${m.port}): ${m.running ? '运行中' : '已停止'}`
                 )
                 .join('\n')}
               className="hidden items-center gap-2 rounded-[5px] border border-line bg-bench px-2.5 py-1 text-xs text-ink-2 transition-colors hover:border-line-strong hover:bg-panel hover:text-ink sm:inline-flex"
@@ -153,7 +153,7 @@ export function Layout({
                   const meta = PROTOCOL_META[m.protocol];
                   return (
                     <span
-                      key={m.protocol}
+                      key={m.id ?? m.protocol}
                       className="h-2 w-2 rounded-full"
                       style={{
                         backgroundColor: m.running ? meta.color : 'var(--border-strong)',
@@ -163,7 +163,7 @@ export function Layout({
                 })}
               </div>
               <span className="font-medium tabular-nums">
-                模拟网关 {mocks.filter((m) => m.running).length}/{mocks.length || 4}
+                运营商挡板 {mocks.filter((m) => m.running).length}/{mocks.length || 4}
               </span>
             </button>
 

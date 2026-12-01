@@ -1,6 +1,8 @@
-# SMS-Lab 部署文档 (`v1.0.0`)
+# SMS-Lab 部署文档 (`v1.1.0`)
 
-本文档说明如何在 **离线发布包**、**Windows 服务器**、**Linux (systemd)**、**Nginx 反向代理** 以及 **Docker 容器** 环境中构建与部署 SMS-Lab，并给出对接真实三大运营商网关时的网络与防火墙配置规范。
+本文档说明如何在 **离线发布包**、**Windows 服务器**、**Linux (systemd)**、**Nginx 反向代理** 以及 **Docker 容器** 环境中构建与部署 SMS-Lab（包含 **全功能压测平台模式** 与 **纯运营商挡板 / 多核 Worker 隔离模式**），并给出对接真实三大运营商网关时的网络与防火墙配置规范。
+
+> 若您正在从 `v1.0.0` 升级至 `v1.1.0`，请先阅读 [升级指南 (UPGRADE.md)](UPGRADE.md)。
 
 ---
 
@@ -36,21 +38,24 @@
 | 端口 | 协议 | 默认绑定地址 | 用途说明 |
 | :--- | :--- | :--- | :--- |
 | **`3100`** | HTTP / WS | `0.0.0.0` | Web 控制台、REST API (`/api/*`)、WebSocket (`/ws`)、Prometheus 指标 (`/metrics`) |
-| **`7890`** | TCP | `127.0.0.1` | 内置 **中国移动 CMPP 2.0** Mock 网关（ISMG） |
-| **`7891`** | TCP | `127.0.0.1` | 内置 **中国移动 CMPP 3.0** Mock 网关（ISMG） |
-| **`8801`** | TCP | `127.0.0.1` | 内置 **中国联通 SGIP 1.2** Mock 网关（SMG） |
-| **`8802`** | TCP | `127.0.0.1` | 压测端 **SGIP 1.2 回调服务器**（按通道配置动态启停，接收 `SGIP_REPORT` / `SGIP_DELIVER`） |
-| **`8890`** | TCP | `127.0.0.1` | 内置 **中国电信 SMGP 3.0** Mock 网关（SMGW） |
+| **`7890`** | TCP | `0.0.0.0` | 内置 **中国移动 CMPP 2.0** 运营商挡板（ISMG） |
+| **`7891`** | TCP | `0.0.0.0` | 内置 **中国移动 CMPP 3.0** 运营商挡板（ISMG） |
+| **`8801`** | TCP | `0.0.0.0` | 内置 **中国联通 SGIP 1.2** 运营商挡板（SMG，反向回执默认 `auto` 自动回连客户端来源 IP） |
+| **`8802`** | TCP | 按通道配置 | 压测端 **SGIP 1.2 回调服务器**（按通道配置动态启停，接收 `SGIP_REPORT` / `SGIP_DELIVER`） |
+| **`8890`** | TCP | `0.0.0.0` | 内置 **中国电信 SMGP 3.0** 运营商挡板（SMGW） |
 | `5173` | HTTP | `localhost` | 仅 `npm run dev` 开发模式下 Vite 前端热更新端口 |
 
-> **安全提示**：内置 Mock 网关默认仅监听 `127.0.0.1` 回环地址，避免暴露到公网；对外仅需开放 `3100`（建议配合内网隔离或 Nginx IP 白名单 / Basic Auth）。
+> **安全提示**：自 `v1.1.0` 起，内置四大协议端口默认绑定 `0.0.0.0` 以便局域网/测试网内其他压测客户端（JMeter / Java / Go SDK）开箱直连。请务必在防火墙限制仅允许内网测试网段访问，或在控制台开启 **「严格鉴权模式」+ SP IP 白名单**；若只需本机回环压测，设置 `SMS_LAB_MOCK_HOST=127.0.0.1` 或在「运营商挡板」页点击「切回本机」即可。
 
-### 2.2 环境变量
+### 2.2 环境变量与命令行参数
 
-| 变量名 | 默认值 | 说明 |
+| 变量名 / 参数 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `PORT` | `3100` | Web API、WebSocket、`/metrics` 与静态控制台监听端口 |
 | `SMS_LAB_DB_PATH` | `<工作目录>/backend/data/sms-lab.db` | SQLite 数据库文件路径；设为 `:memory:` 时使用纯内存模式（重启不保留数据） |
+| `SMS_LAB_MOCK_HOST` | `0.0.0.0` | 覆盖全部运营商挡板默认监听网卡地址（如设为 `127.0.0.1` 仅限本机） |
+| `SMS_LAB_MODE` / `--stub-only` | `full` | 设为 `stub` 或传入 `--stub-only` 以纯运营商挡板模式运行（`/api/health` 返回 `"mode":"stub"`） |
+| `SMS_LAB_STUB_WORKERS` / `--stub-workers` | `false` | 设为 `1`/`true` 或传入 `--stub-workers` 将每个协议挡板隔离至独立 Node.js `worker_threads` 线程，充分发挥多核 CPU 支撑万级 TPS 外部压测 |
 
 ---
 
@@ -61,7 +66,7 @@
 ### 3.1 打包生成发布包（在构建机执行）
 
 ```bash
-# 全量构建 + 运行全量 6 套测试 + 生成 release/sms-lab-v1.0.0.tar.gz、.zip 及 SHA256SUMS.txt
+# 全量构建 + 运行全量 8 套后端测试 + 生成 release/sms-lab-v1.1.0.tar.gz、.zip 及 SHA256SUMS.txt
 npm run release
 ```
 
@@ -71,20 +76,23 @@ npm run release
 # 1. 校验压缩包 SHA-256
 sha256sum -c SHA256SUMS.txt
 
-# 2. 解压至部署目录并赋权执行
-tar -xzf sms-lab-v1.0.0.tar.gz -C /opt
-cd /opt/sms-lab-v1.0.0
-chmod +x start.sh
+# 2. 解压至部署目录并启动（start.sh 已带可执行权限并支持透传 CLI 参数）
+tar -xzf sms-lab-v1.1.0.tar.gz -C /opt
+cd /opt/sms-lab-v1.1.0
 
-# 3. 启动（可通过环境变量指定端口或数据库位置）
+# 3. 常规启动
 PORT=3100 ./start.sh
+
+# 或纯挡板 + 多核 Worker 隔离模式启动
+SMS_LAB_MODE=stub SMS_LAB_STUB_WORKERS=1 PORT=3100 ./start.sh
+# 也可直接透传参数：./start.sh --stub-only --stub-workers
 ```
 
 ### 3.3 Windows 离线解压启动
 
-1. 验证哈希：`Get-FileHash sms-lab-v1.0.0.zip -Algorithm SHA256` 并对照 `SHA256SUMS.txt`。
-2. 解压 `sms-lab-v1.0.0.zip` 至如 `C:\opt\sms-lab-v1.0.0\`。
-3. 双击 **`start.bat`**，或在 PowerShell 中运行 **`.\start.ps1`** 即可在 `http://127.0.0.1:3100` 启动服务。
+1. 验证哈希：`Get-FileHash sms-lab-v1.1.0.zip -Algorithm SHA256` 并对照 `SHA256SUMS.txt`。
+2. 解压 `sms-lab-v1.1.0.zip` 至如 `C:\opt\sms-lab-v1.1.0\`。
+3. 双击 **`start.bat`**，或在 PowerShell 中运行 **`.\start.ps1`**（支持透传参数如 `.\start.ps1 --stub-only --stub-workers`）即可在 `http://127.0.0.1:3100` 启动服务。
 
 ---
 
@@ -229,7 +237,7 @@ server {
 
 ## 7. 方案五：Docker 与 Docker Compose 容器部署
 
-项目根目录已内置生产就绪的 [Dockerfile](file:///c:/Users/lenovo/Documents/sms-lab/Dockerfile)、[docker-compose.yml](file:///c:/Users/lenovo/Documents/sms-lab/docker-compose.yml) 与 [.dockerignore](file:///c:/Users/lenovo/Documents/sms-lab/.dockerignore)，镜像已包含多阶段编译、生产精简依赖与 `/api/health` 健康检查探针。
+项目根目录已内置生产就绪的 [Dockerfile](../Dockerfile)、[docker-compose.yml](../docker-compose.yml) 与 [.dockerignore](../.dockerignore)，镜像已包含多阶段编译、生产精简依赖、`/api/health` 健康检查探针，并默认暴露 `3100`（控制台）及 `7890 / 7891 / 8801 / 8802 / 8890`（四大运营商协议挡板端口，`SMS_LAB_MOCK_HOST=0.0.0.0`）。
 
 ```bash
 # 1. 构建并后台启动容器（SQLite 数据持久化至宿主机 ./data 目录）
@@ -238,6 +246,16 @@ docker compose up -d --build
 # 2. 查看健康状态与日志
 docker compose ps
 docker compose logs -f sms-lab
+```
+
+### 7.1 纯运营商挡板与多核 Worker 隔离模式
+
+如果将服务独立部署为纯运营商挡板机（供跨机 JMeter / Java / Go SDK 等外部压测端接入，支撑数万 TPS 压测），建议同时开启 `stub` 模式与 **Worker 线程隔离模式**：
+
+```bash
+SMS_LAB_MODE=stub SMS_LAB_STUB_WORKERS=1 SMS_LAB_MOCK_HOST=0.0.0.0 node backend/dist/index.js
+# 或
+node backend/dist/index.js --stub-only --stub-workers
 ```
 
 ---
@@ -261,10 +279,11 @@ docker compose logs -f sms-lab
 ```bash
 # 1. 健康探针与版本核验
 curl -s http://127.0.0.1:3100/api/health
-# 预期返回: {"ok":true,"version":"1.0.0",...,"mockGateways":[{"protocol":"cmpp2","running":true,"port":7890},...]}
+# 预期返回: {"ok":true,"version":"1.1.0","mode":"full",...,"mockGateways":[{"id":"mock-cmpp2","protocol":"cmpp2","running":true,"host":"0.0.0.0","port":7890},...]}
 
-# 2. 验证 Prometheus 指标端点
-curl -sf http://127.0.0.1:3100/metrics | head -n 10
+# 2. 验证挡板监控遥测与 Prometheus 指标端点
+curl -sf http://127.0.0.1:3100/api/stub/telemetry | head -c 240
+curl -sf http://127.0.0.1:3100/metrics | grep sms_lab_stub_ | head -n 10
 
 # 3. 验证前端静态页面加载
 curl -I http://127.0.0.1:3100/

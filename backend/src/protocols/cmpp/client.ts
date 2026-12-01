@@ -155,6 +155,7 @@ export class CmppClient implements ISmsClient {
       });
 
       socket.on('data', (chunk) => {
+        if (this.socket !== socket) return;
         try {
           const frames = this.parser.push(chunk);
           for (const frame of frames) {
@@ -166,6 +167,7 @@ export class CmppClient implements ISmsClient {
       });
 
       socket.on('close', (hadError) => {
+        if (this.socket !== socket) return;
         const wasConnected = this.connected;
         this.connected = false;
         this.stopHeartbeat();

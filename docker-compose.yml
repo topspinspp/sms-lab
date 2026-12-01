@@ -5,10 +5,18 @@ services:
     restart: unless-stopped
     ports:
       - "3100:3100"
+      - "7890:7890"
+      - "7891:7891"
+      - "8801:8801"
       - "8802:8802"
+      - "8890:8890"
     volumes:
       - ./data:/app/backend/data
     environment:
       NODE_ENV: production
       PORT: "3100"
+      SMS_LAB_MOCK_HOST: "0.0.0.0"
       SMS_LAB_DB_PATH: "/app/backend/data/sms-lab.db"
+      # Optional: run stub-only mode or isolate protocol stubs onto dedicated worker threads
+      # SMS_LAB_MODE: "stub"
+      # SMS_LAB_STUB_WORKERS: "1"

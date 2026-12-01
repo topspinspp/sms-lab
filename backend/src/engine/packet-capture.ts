@@ -96,6 +96,7 @@ export class PacketCaptureBuffer {
         (p) =>
           p.commandName.toLowerCase().includes(term) ||
           p.summary.toLowerCase().includes(term) ||
+          (p.channelName?.toLowerCase().includes(term) ?? false) ||
           String(p.sequenceId).includes(term) ||
           p.rawHex.toLowerCase().includes(term) ||
           matchFields(p.fields, term)

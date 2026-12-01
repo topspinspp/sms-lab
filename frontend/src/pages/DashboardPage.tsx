@@ -8,8 +8,8 @@ import type {
 import { History, Play, ShieldAlert, ShieldCheck, Square, Zap } from 'lucide-react';
 import {
   Area,
-  AreaChart,
   CartesianGrid,
+  ComposedChart,
   Legend,
   Line,
   LineChart,
@@ -38,7 +38,7 @@ export function DashboardPage({
   historySeries: MetricsSnapshot[];
   channels: ChannelConfig[];
   latestHistoryRun: TestRunRecord | null;
-  onLoadLastReport: () => Promise<void>;
+  onLoadLastReport: () => Promise<boolean>;
   onNavigateLoadTest: () => void;
 }) {
   const { pushToast } = useToast();
@@ -48,17 +48,31 @@ export function DashboardPage({
   const [activeFailures, setActiveFailures] = useState<FailedSample[]>([]);
   const [busy, setBusy] = useState(false);
 
+  const activeRunId = activeRun?.id ?? null;
   useEffect(() => {
     if (diagTab !== 'failures') return;
-    if (activeRun) {
-      api.getActiveFailures().then(setActiveFailures).catch(() => {});
-      const timer = setInterval(() => {
-        api.getActiveFailures().then(setActiveFailures).catch(() => {});
-      }, 1500);
-      return () => clearInterval(timer);
+    let cancelled = false;
+    if (activeRunId) {
+      const fetchFailures = () => {
+        api
+          .getActiveFailures()
+          .then((list) => {
+            if (!cancelled) setActiveFailures(list);
+          })
+          .catch(() => {});
+      };
+      fetchFailures();
+      const timer = setInterval(fetchFailures, 1500);
+      return () => {
+        cancelled = true;
+        clearInterval(timer);
+      };
     }
     setActiveFailures(latestHistoryRun?.failedSamples ?? []);
-  }, [diagTab, activeRun, latestSnapshot?.failedSamplesCount, latestHistoryRun]);
+    return () => {
+      cancelled = true;
+    };
+  }, [diagTab, activeRunId, latestHistoryRun]);
 
   const s = latestSnapshot;
   const chartData = historySeries.map((pt) => ({
@@ -153,25 +167,25 @@ export function DashboardPage({
 
   return (
     <div className="space-y-5">
-      {/* Hero: Embedded Dark Oscilloscope Viewport + Live Rate Control Bay */}
-      <section className="scope-surface overflow-hidden rounded-[10px] border border-scope-line bg-scope text-[#E6EDF5]">
+      {/* Hero: Theme-aware Oscilloscope Viewport + Live Rate Control Bay */}
+      <section className="scope-surface overflow-hidden rounded-[10px] border border-scope-line bg-scope text-scope-ink">
         {/* Oscilloscope Header Bar */}
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-scope-line bg-scope-bar px-4 py-2.5">
           <div className="flex flex-wrap items-center gap-3">
-            <h1 className="text-sm font-semibold text-white">
+            <h1 className="text-sm font-semibold text-scope-ink">
               {activeRun
                 ? activeRun.name
                 : s
                   ? '最近一次压测波形快照'
                   : '实时协议示波器待机中'}
             </h1>
-            {s && <RunStatusBadge status={s.status} onDark />}
+            {s && <RunStatusBadge status={s.status} />}
             {s?.sla?.enabled && (
               <span
                 className={`inline-flex items-center gap-1 rounded-[4px] border px-2 py-0.5 text-[11px] font-medium ${
                   s.sla.breached
-                    ? 'border-rose-500/40 bg-rose-500/15 text-rose-300'
-                    : 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                    ? 'border-danger/35 bg-danger/10 text-danger'
+                    : 'border-ok/35 bg-ok/10 text-ok'
                 }`}
                 title={s.sla.reasons.join(' | ') || 'SLA 指标符合预期'}
               >
@@ -190,7 +204,7 @@ export function DashboardPage({
               </span>
             )}
             {s && (
-              <div className="flex items-center gap-4 font-mono text-xs text-[#94A3B8] tabular-nums">
+              <div className="flex items-center gap-4 font-mono text-xs text-scope-ink-3 tabular-nums">
                 <span>耗时 {(s.elapsedMs / 1000).toFixed(1)}s</span>
                 <span>目标 {s.targetQps} 条/s</span>
                 <span>待回执 {s.pendingReports}</span>
@@ -211,8 +225,8 @@ export function DashboardPage({
                 onClick={() => setScopeMode(opt.id)}
                 className={`rounded-[4px] px-2.5 py-1 font-medium transition-colors ${
                   scopeMode === opt.id
-                    ? 'bg-[#25303F] text-white'
-                    : 'text-[#94A3B8] hover:text-white'
+                    ? 'bg-scope-pill text-scope-ink'
+                    : 'text-scope-ink-3 hover:text-scope-ink'
                 }`}
               >
                 {opt.label}
@@ -226,36 +240,40 @@ export function DashboardPage({
           {/* Left Waveform Display */}
           <div className="min-w-0 p-4">
             {chartData.length === 0 ? (
-              <div className="flex h-[272px] flex-col items-center justify-center rounded-[6px] border border-dashed border-scope-line bg-[#0B0F15] px-6 text-center">
-                <p className="text-sm font-medium text-[#CBD5E1]">
+              <div className="flex h-[272px] flex-col items-center justify-center rounded-[6px] border border-dashed border-scope-line bg-scope-canvas px-6 text-center">
+                <p className="text-sm font-medium text-scope-ink-2">
                   尚无实时采样波形
                 </p>
-                <p className="mt-1.5 max-w-lg text-xs leading-relaxed text-[#7E8FA6]">
+                <p className="mt-1.5 max-w-lg text-xs leading-relaxed text-scope-ink-3">
                   可点击右侧「一键 10 秒体验压测」即刻观察三网混压实时曲线，或前往「压测编排」自定义高并发策略
                 </p>
-                <div className="mt-4 flex flex-wrap items-center justify-center gap-4 font-mono text-[11px] text-[#94A3B8]">
+                <div className="mt-4 flex flex-wrap items-center justify-center gap-4 font-mono text-[11px] text-scope-ink-3">
                   <span className="flex items-center gap-1.5">
-                    <span className="h-1.5 w-1.5 rounded-full bg-[#38BDF8]" />
+                    <span className="h-1.5 w-1.5 rounded-full bg-scope-sky" />
                     PDU 吞吐
                   </span>
                   <span className="flex items-center gap-1.5">
-                    <span className="h-1.5 w-1.5 rounded-full bg-[#34D399]" />
+                    <span className="h-1.5 w-1.5 rounded-full bg-scope-ok" />
                     网关响应
                   </span>
                   <span className="flex items-center gap-1.5">
-                    <span className="h-1.5 w-1.5 rounded-full bg-[#A78BFA]" />
+                    <span className="h-1.5 w-1.5 rounded-full bg-scope-violet" />
                     异步回执
                   </span>
                 </div>
                 {latestHistoryRun && (
                   <button
                     onClick={async () => {
-                      await onLoadLastReport();
-                      pushToast('info', `已载入历史波形：${latestHistoryRun.name}`);
+                      const ok = await onLoadLastReport();
+                      if (ok) {
+                        pushToast('info', `已载入历史波形：${latestHistoryRun.name}`);
+                      } else {
+                        pushToast('info', '该历史报告暂无可用波形采样点');
+                      }
                     }}
-                    className="mt-4 inline-flex h-8 items-center gap-1.5 rounded-[5px] border border-[#2B3748] bg-scope-bar px-3 text-xs font-medium text-[#CBD5E1] transition-colors hover:border-[#38BDF8] hover:text-white"
+                    className="mt-4 inline-flex h-8 items-center gap-1.5 rounded-[5px] border border-scope-line bg-scope-bar px-3 text-xs font-medium text-scope-ink-2 transition-colors hover:border-scope-sky hover:text-scope-ink"
                   >
-                    <History className="h-3.5 w-3.5 text-[#38BDF8]" />
+                    <History className="h-3.5 w-3.5 text-scope-sky" />
                     <span>载入上次报告波形（{latestHistoryRun.name}）</span>
                   </button>
                 )}
@@ -267,25 +285,25 @@ export function DashboardPage({
                 }`}
               >
                 {(scopeMode === 'throughput' || scopeMode === 'split') && (
-                  <div className="h-[272px] rounded-[6px] border border-[#1E2733] bg-[#0B0F15] p-2">
+                  <div className="h-[272px] rounded-[6px] border border-scope-line bg-scope-canvas p-2">
                     <ResponsiveContainer width="100%" height="100%">
-                      <AreaChart data={chartData}>
+                      <ComposedChart data={chartData}>
                         <defs>
                           <linearGradient id="scopePduGrad" x1="0" y1="0" x2="0" y2="1">
-                            <stop offset="5%" stopColor="#38BDF8" stopOpacity={0.28} />
-                            <stop offset="95%" stopColor="#38BDF8" stopOpacity={0} />
+                            <stop offset="5%" stopColor="var(--scope-sky)" stopOpacity={0.28} />
+                            <stop offset="95%" stopColor="var(--scope-sky)" stopOpacity={0} />
                           </linearGradient>
                         </defs>
-                        <CartesianGrid strokeDasharray="2 4" stroke="#1F2A37" />
-                        <XAxis dataKey="sec" stroke="#64748B" fontSize={11} />
-                        <YAxis stroke="#64748B" fontSize={11} />
+                        <CartesianGrid strokeDasharray="2 4" stroke="var(--scope-grid)" />
+                        <XAxis dataKey="sec" stroke="var(--scope-axis)" fontSize={11} />
+                        <YAxis stroke="var(--scope-axis)" fontSize={11} />
                         <Tooltip
                           contentStyle={{
-                            backgroundColor: '#161E29',
-                            borderColor: '#334155',
+                            backgroundColor: 'var(--scope-tooltip-bg)',
+                            borderColor: 'var(--scope-tooltip-border)',
                             borderRadius: '6px',
                             fontSize: '12px',
-                            color: '#E6EDF5',
+                            color: 'var(--scope-tooltip-ink)',
                           }}
                         />
                         <Legend wrapperStyle={{ fontSize: '11px' }} />
@@ -293,7 +311,7 @@ export function DashboardPage({
                           type="monotone"
                           dataKey="pduTps"
                           name="PDU TPS"
-                          stroke="#38BDF8"
+                          stroke="var(--scope-sky)"
                           fill="url(#scopePduGrad)"
                           strokeWidth={2}
                           isAnimationActive={false}
@@ -302,7 +320,7 @@ export function DashboardPage({
                           type="monotone"
                           dataKey="respTps"
                           name="响应 TPS"
-                          stroke="#34D399"
+                          stroke="var(--scope-ok)"
                           fill="transparent"
                           strokeWidth={1.8}
                           isAnimationActive={false}
@@ -311,7 +329,7 @@ export function DashboardPage({
                           type="monotone"
                           dataKey="reportTps"
                           name="回执 TPS"
-                          stroke="#A78BFA"
+                          stroke="var(--scope-violet)"
                           fill="transparent"
                           strokeWidth={1.6}
                           isAnimationActive={false}
@@ -320,30 +338,30 @@ export function DashboardPage({
                           type="stepAfter"
                           dataKey="targetQps"
                           name="目标 QPS"
-                          stroke="#F59E0B"
+                          stroke="var(--scope-warn)"
                           strokeDasharray="4 4"
                           dot={false}
                           isAnimationActive={false}
                         />
-                      </AreaChart>
+                      </ComposedChart>
                     </ResponsiveContainer>
                   </div>
                 )}
 
                 {(scopeMode === 'latency' || scopeMode === 'split') && (
-                  <div className="h-[272px] rounded-[6px] border border-[#1E2733] bg-[#0B0F15] p-2">
+                  <div className="h-[272px] rounded-[6px] border border-scope-line bg-scope-canvas p-2">
                     <ResponsiveContainer width="100%" height="100%">
                       <LineChart data={chartData}>
-                        <CartesianGrid strokeDasharray="2 4" stroke="#1F2A37" />
-                        <XAxis dataKey="sec" stroke="#64748B" fontSize={11} />
-                        <YAxis stroke="#64748B" fontSize={11} unit="ms" />
+                        <CartesianGrid strokeDasharray="2 4" stroke="var(--scope-grid)" />
+                        <XAxis dataKey="sec" stroke="var(--scope-axis)" fontSize={11} />
+                        <YAxis stroke="var(--scope-axis)" fontSize={11} unit="ms" />
                         <Tooltip
                           contentStyle={{
-                            backgroundColor: '#161E29',
-                            borderColor: '#334155',
+                            backgroundColor: 'var(--scope-tooltip-bg)',
+                            borderColor: 'var(--scope-tooltip-border)',
                             borderRadius: '6px',
                             fontSize: '12px',
-                            color: '#E6EDF5',
+                            color: 'var(--scope-tooltip-ink)',
                           }}
                         />
                         <Legend wrapperStyle={{ fontSize: '11px' }} />
@@ -351,7 +369,7 @@ export function DashboardPage({
                           type="monotone"
                           dataKey="p50"
                           name="P50"
-                          stroke="#34D399"
+                          stroke="var(--scope-ok)"
                           dot={false}
                           strokeWidth={1.8}
                           isAnimationActive={false}
@@ -360,7 +378,7 @@ export function DashboardPage({
                           type="monotone"
                           dataKey="p95"
                           name="P95"
-                          stroke="#FBBF24"
+                          stroke="var(--scope-warn)"
                           dot={false}
                           strokeWidth={2}
                           isAnimationActive={false}
@@ -369,7 +387,7 @@ export function DashboardPage({
                           type="monotone"
                           dataKey="p99"
                           name="P99"
-                          stroke="#F87171"
+                          stroke="var(--scope-danger)"
                           dot={false}
                           strokeWidth={2}
                           isAnimationActive={false}
@@ -386,28 +404,28 @@ export function DashboardPage({
           <div className="flex flex-col justify-between border-t border-scope-line bg-scope-bar p-4 lg:border-t-0 lg:border-l">
             <div className="space-y-4">
               <div>
-                <div className="text-xs text-[#94A3B8]">实时 PDU 吞吐</div>
+                <div className="text-xs text-scope-ink-3">实时 PDU 吞吐</div>
                 <div className="mt-1 flex items-baseline gap-2">
-                  <span className="font-mono text-3xl font-semibold text-[#38BDF8] tabular-nums">
+                  <span className="font-mono text-3xl font-semibold text-scope-sky tabular-nums">
                     {s?.pduTps ?? 0}
                   </span>
-                  <span className="text-xs text-[#94A3B8]">PDU/s</span>
+                  <span className="text-xs text-scope-ink-3">PDU/s</span>
                 </div>
-                <div className="mt-1 font-mono text-xs text-[#CBD5E1] tabular-nums">
+                <div className="mt-1 font-mono text-xs text-scope-ink-2 tabular-nums">
                   逻辑短信速率 {s?.logicalTps ?? 0} 条/s
                 </div>
               </div>
 
               {activeRun ? (
                 <div className="space-y-2.5 border-t border-scope-line pt-3">
-                  <div className="text-xs font-medium text-[#CBD5E1]">运行中调速 (QPS)</div>
+                  <div className="text-xs font-medium text-scope-ink-2">运行中调速 (QPS)</div>
                   <div className="grid grid-cols-4 gap-1.5">
                     {[50, 200, 500, 1000].map((preset) => (
                       <button
                         key={preset}
                         onClick={() => applyQps(preset)}
                         disabled={busy}
-                        className="rounded-[4px] border border-[#2B3748] bg-scope py-1 font-mono text-xs text-[#CBD5E1] transition-colors hover:border-[#38BDF8] hover:text-white disabled:opacity-50"
+                        className="rounded-[4px] border border-scope-line bg-scope py-1 font-mono text-xs text-scope-ink-2 transition-colors hover:border-scope-sky hover:text-scope-ink disabled:opacity-50"
                       >
                         {preset}
                       </button>
@@ -417,11 +435,11 @@ export function DashboardPage({
                     <input
                       type="number"
                       min={1}
-                      max={50000}
+                      max={100000}
                       value={qpsInput}
                       onChange={(e) => setQpsInput(e.target.value)}
                       aria-label="目标QPS"
-                      className="min-w-0 flex-1 rounded-[4px] border border-[#2B3748] bg-scope px-2.5 py-1.5 font-mono text-sm text-white focus:border-[#38BDF8] focus:outline-none"
+                      className="min-w-0 flex-1 rounded-[4px] border border-scope-line bg-scope px-2.5 py-1.5 font-mono text-sm text-scope-ink focus:border-scope-sky focus:outline-none"
                     />
                     <button
                       onClick={() => applyQps(Number(qpsInput))}
@@ -433,7 +451,7 @@ export function DashboardPage({
                   </div>
                 </div>
               ) : (
-                <div className="space-y-1.5 border-t border-scope-line pt-3 text-xs text-[#94A3B8]">
+                <div className="space-y-1.5 border-t border-scope-line pt-3 text-xs text-scope-ink-3">
                   <p>支持恒定、阶梯、脉冲及固定总量压测模式。</p>
                   <p>可同时混压 CMPP 2.0/3.0、SGIP 1.2 与 SMGP 3.0。</p>
                 </div>
@@ -455,7 +473,7 @@ export function DashboardPage({
                   <button
                     onClick={handleQuickDemoRun}
                     disabled={busy}
-                    className="flex w-full items-center justify-center gap-1.5 rounded-[6px] border border-[#2B3748] bg-scope px-4 py-2 text-xs font-medium text-[#7DD3FC] transition-colors hover:border-[#38BDF8] hover:text-white disabled:opacity-50"
+                    className="flex w-full items-center justify-center gap-1.5 rounded-[6px] border border-scope-line bg-scope px-4 py-2 text-xs font-medium text-scope-sky transition-colors hover:border-scope-sky hover:bg-scope-hover disabled:opacity-50"
                   >
                     <Zap className="h-3.5 w-3.5" />
                     <span>一键 10 秒体验压测</span>

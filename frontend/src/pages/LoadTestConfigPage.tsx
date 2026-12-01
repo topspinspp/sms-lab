@@ -91,18 +91,18 @@ function LoadProfilePreviewSvg({
   return (
     <svg
       viewBox={`0 0 ${w} ${h}`}
-      className="w-full rounded-[6px] border border-scope-line bg-scope"
+      className="w-full rounded-[6px] border border-scope-line bg-scope-canvas"
     >
-      <line x1={padX} y1={padY + innerH} x2={w - padX} y2={padY + innerH} stroke="#243041" />
+      <line x1={padX} y1={padY + innerH} x2={w - padX} y2={padY + innerH} stroke="var(--scope-grid)" />
       <line
         x1={padX}
         y1={padY + innerH / 2}
         x2={w - padX}
         y2={padY + innerH / 2}
-        stroke="#1B2533"
+        stroke="var(--scope-grid)"
         strokeDasharray="3 3"
       />
-      <polyline fill="none" stroke="#38BDF8" strokeWidth="2" points={points} />
+      <polyline fill="none" stroke="var(--scope-sky)" strokeWidth="2" points={points} />
     </svg>
   );
 }
@@ -368,17 +368,21 @@ export function LoadTestConfigPage({
   };
 
   const handleImportPhoneFile = async (file: File) => {
-    const text = await file.text();
-    const cleaned = text
-      .split(/[\r\n,;]+/)
-      .map((s) => s.trim())
-      .filter((s) => /^\+?\d{5,20}$/.test(s));
-    if (cleaned.length === 0) {
-      pushToast('error', '未在文件中识别到合法手机号格式');
-      return;
+    try {
+      const text = await file.text();
+      const cleaned = text
+        .split(/[\r\n,;]+/)
+        .map((s) => s.trim())
+        .filter((s) => /^\+?\d{5,20}$/.test(s));
+      if (cleaned.length === 0) {
+        pushToast('error', '未在文件中识别到合法手机号格式');
+        return;
+      }
+      setPhonePoolText(cleaned.join('\n'));
+      pushToast('success', `已从 ${file.name} 导入 ${cleaned.length} 个手机号`);
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : '读取号码池文件失败');
     }
-    setPhonePoolText(cleaned.join('\n'));
-    pushToast('success', `已从 ${file.name} 导入 ${cleaned.length} 个手机号`);
   };
 
   const handleStart = async () => {
@@ -733,7 +737,7 @@ export function LoadTestConfigPage({
                 <input
                   type="number"
                   min={1}
-                  max={1024}
+                  max={2048}
                   value={windowSize}
                   onChange={(e) => setWindowSize(Number(e.target.value))}
                   className="w-full rounded-[5px] border border-line-strong bg-panel px-2.5 py-1.5 font-mono text-sm tabular-nums"

@@ -4,7 +4,7 @@ const NAV_TABS = [
   { label: '监控大盘', assertText: /实时协议示波器|最近一次压测波形快照/ },
   { label: '压测编排', assertText: '选择压测目标通道' },
   { label: '场景实验室', assertText: '140 字节 PDU 分片刻度尺' },
-  { label: '模拟网关', assertText: '上行短信 (MO) 反向推送模拟' },
+  { label: '运营商挡板', assertText: '上行短信 (MO) 反向推送模拟' },
   { label: '通道管理', assertText: '运营商通道管理' },
   { label: '抓包审计', assertText: '压测通道过滤' },
   { label: '历史报告', assertText: /历史压测记录/ },
@@ -19,16 +19,27 @@ test.describe.serial('SMS-Lab Full-Stack UI E2E Smoke Suite', () => {
 
     await expect(page.getByText('SMS-Lab')).toBeVisible();
     await expect(page.getByText('实时流在线')).toBeVisible();
-    await expect(page.getByText(/模拟网关 4\/4/)).toBeVisible();
+    await expect(page.getByText(/运营商挡板 4\/4/)).toBeVisible();
+
+    // Helper to compute relative RGB brightness (0-255) of a locator's backgroundColor
+    const getBgLuminance = async (selector: string) =>
+      page.locator(selector).first().evaluate((el) => {
+        const bg = getComputedStyle(el).backgroundColor;
+        const m = bg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+        if (!m) return -1;
+        return 0.299 * Number(m[1]) + 0.587 * Number(m[2]) + 0.114 * Number(m[3]);
+      });
 
     // 3-state theme cycle: light -> dark -> system -> light
     const html = page.locator('html');
     const themeBtn = page.getByRole('button', { name: '切换界面主题' });
     await expect(html).toHaveAttribute('data-theme', 'light');
+    expect(await getBgLuminance('.scope-surface')).toBeGreaterThan(220);
 
     await themeBtn.click();
     await expect(html).toHaveAttribute('data-theme', 'dark');
     expect(await page.evaluate(() => localStorage.getItem('sms-lab-theme'))).toBe('dark');
+    expect(await getBgLuminance('.scope-surface')).toBeLessThan(40);
 
     await themeBtn.click();
     expect(await page.evaluate(() => localStorage.getItem('sms-lab-theme'))).toBe('system');
@@ -42,6 +53,10 @@ test.describe.serial('SMS-Lab Full-Stack UI E2E Smoke Suite', () => {
     for (const tab of NAV_TABS) {
       await nav.getByRole('button', { name: tab.label, exact: true }).click();
       await expect(page.getByText(tab.assertText).first()).toBeVisible();
+      if (tab.label === '运营商挡板' || tab.label === '抓包审计') {
+        await expect(page.locator('.scope-surface').first()).toBeVisible();
+        expect(await getBgLuminance('.scope-surface')).toBeGreaterThan(220);
+      }
     }
 
     expect(pageErrors).toEqual([]);
@@ -262,6 +277,69 @@ test.describe.serial('SMS-Lab Full-Stack UI E2E Smoke Suite', () => {
     await page.getByRole('button', { name: '以此配置复压' }).click();
     await expect(page.getByRole('heading', { name: '选择压测目标通道' })).toBeVisible();
     await expect(page.getByRole('button', { name: '启动压测' })).toBeEnabled();
+
+    expect(pageErrors).toEqual([]);
+  });
+
+  test('8. Carrier Stub Workbench: Rule Engine & SP Account CRUD', async ({ page }) => {
+    const pageErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    await page.goto('/#mock');
+    await expect(page.getByRole('heading', { name: '运营商挡板服务工作台' })).toBeVisible();
+    await expect(page.getByRole('button', { name: '已对外监听 0.0.0.0' })).toBeVisible();
+
+    // Rule Engine tab: quick preset inject & cleanup
+    await page.getByRole('button', { name: /响应规则引擎/ }).click();
+    await expect(page.getByText('按手机号 / 关键词 / SP账号规则化挡板引擎')).toBeVisible();
+    await page.getByRole('button', { name: '流控拒收', exact: true }).click();
+    const ruleRow = page.locator('tbody tr', { hasText: '13800001* 流控拒收' });
+    await expect(ruleRow).toBeVisible();
+    await ruleRow.locator('button[title="删除规则"]').click();
+    await expect(ruleRow).toHaveCount(0);
+
+    // SP Account tab: verify pre-seeded builtin account, create, verify, delete
+    await page.getByRole('button', { name: /SP 鉴权账号/ }).click();
+    await expect(page.getByText('外部压测端 SP 鉴权账号、IP 白名单与 SGIP 多回调路由')).toBeVisible();
+    await expect(page.locator('tbody tr', { hasText: '100001' })).toBeVisible();
+    await page.getByPlaceholder('例如：ext_client_01').fill('e2e_sp_01');
+    await page.getByPlaceholder('例如：prod-secret-123').fill('e2e-secret');
+    await page.getByRole('button', { name: '保存 SP 账号' }).click();
+    const accRow = page.locator('tbody tr', { hasText: 'e2e_sp_01' });
+    await expect(accRow).toBeVisible();
+    await accRow.locator('button[title="删除 SP 账号"]').click();
+    await expect(accRow).toHaveCount(0);
+
+    // Return to instances tab & verify StubMonitorPanel (Global + Per-Carrier scopes)
+    await page.getByRole('button', { name: /挡板实例与收件箱/ }).click();
+    await expect(page.getByRole('heading', { name: '上行短信 (MO) 反向推送模拟' })).toBeVisible();
+
+    const monitor = page.locator('section[aria-label="运营商挡板监控面板"]');
+    await expect(monitor).toBeVisible();
+    await expect(monitor.getByText('三网运营商挡板总吞吐示波器')).toBeVisible();
+    await expect(monitor.getByText('中国移动 (CMPP)')).toBeVisible();
+    await expect(monitor.getByText('中国联通 (SGIP)')).toBeVisible();
+    await expect(monitor.getByText('中国电信 (SMGP)')).toBeVisible();
+    await expect(monitor.locator('.recharts-responsive-container svg').first()).toBeVisible();
+
+    // After Tests 3 & 4, CMCC received traffic must be > 0 and reflected in monitor + chart
+    await expect(monitor.getByText(/收 [1-9]\d* \/ 拒/)).toBeVisible();
+    await expect(monitor.getByText(/采样窗口 [1-9]\d*s/)).toBeVisible();
+
+    // Switch through each carrier monitor view
+    await monitor.getByRole('button', { name: /中国移动 CMPP/ }).click();
+    await expect(monitor.getByText('中国移动 (CMPP) 分端口实例监控明细')).toBeVisible();
+    const cmpp2InstanceRow = monitor.locator('tbody tr', { hasText: 'CMPP 2.0' }).first();
+    await expect(cmpp2InstanceRow).not.toContainText('0 / 0 / 0');
+
+    await monitor.getByRole('button', { name: /中国联通 SGIP/ }).click();
+    await expect(monitor.getByText('中国联通 (SGIP) 分端口实例监控明细')).toBeVisible();
+
+    await monitor.getByRole('button', { name: /中国电信 SMGP/ }).click();
+    await expect(monitor.getByText('中国电信 (SMGP) 分端口实例监控明细')).toBeVisible();
+
+    await monitor.getByRole('button', { name: /总监控面板/ }).click();
+    await expect(monitor.getByText('三网运营商挡板总吞吐示波器')).toBeVisible();
 
     expect(pageErrors).toEqual([]);
   });

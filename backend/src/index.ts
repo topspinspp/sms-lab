@@ -14,8 +14,10 @@ import { MockManager } from './mock/mock-manager.js';
 export interface SmsLabAppOptions {
   port?: number;
   dbPath?: string;
+  mockHost?: string;
   basePortOffset?: number;
   sgipCallbackPort?: number;
+  stubWorkers?: boolean;
 }
 
 /**
@@ -99,12 +101,25 @@ export async function createSmsLabApp(options: SmsLabAppOptions = {}) {
 
   packetCapture.subscribe((pkt) => wsHub.emitPacket(pkt));
 
+  const stubOnly =
+    process.env.SMS_LAB_MODE === 'stub' || process.argv.includes('--stub-only');
+  const stubWorkers =
+    options.stubWorkers ??
+    (process.env.SMS_LAB_STUB_WORKERS === '1' ||
+      process.env.SMS_LAB_STUB_WORKERS === 'true' ||
+      process.argv.includes('--stub-workers'));
+  const mockHost = options.mockHost ?? process.env.SMS_LAB_MOCK_HOST ?? '0.0.0.0';
+
   const mockManager = new MockManager({
+    db,
+    defaultHost: mockHost,
     basePortOffset: options.basePortOffset,
     sgipCallbackPort: options.sgipCallbackPort,
+    stubWorkers,
     onPacket: (event) => packetCapture.record(event),
     onInboxUpdate: (item) => wsHub.emitMockInbox(item),
     onMoMessage: (item) => wsHub.emitMoMessage(item),
+    onStubTelemetry: (snap) => wsHub.emitStubTelemetry(snap),
   });
 
   await mockManager.startAll();
@@ -125,6 +140,7 @@ export async function createSmsLabApp(options: SmsLabAppOptions = {}) {
       packetCapture,
       loadRunner,
       version: readAppVersion(),
+      mode: stubOnly ? 'stub' : 'full',
     })
   );
 
@@ -143,10 +159,42 @@ export async function createSmsLabApp(options: SmsLabAppOptions = {}) {
     });
   }
 
+  // Catch-all JSON error handler for Express 5 async route errors
+  app.use(
+    (
+      err: unknown,
+      _req: express.Request,
+      res: express.Response,
+      _next: express.NextFunction
+    ) => {
+      if (res.headersSent) return;
+      res.status(500).json({
+        error: err instanceof Error ? err.message : '服务器内部错误',
+      });
+    }
+  );
+
   const port = options.port ?? Number(process.env.PORT || 3100);
-  await new Promise<void>((resolve) => {
-    server.listen(port, '0.0.0.0', () => resolve());
-  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const onError = (err: Error) => {
+        server.off('listening', onListening);
+        reject(err);
+      };
+      const onListening = () => {
+        server.off('error', onError);
+        resolve();
+      };
+      server.once('error', onError);
+      server.once('listening', onListening);
+      server.listen(port, '0.0.0.0');
+    });
+  } catch (err) {
+    await mockManager.stopAll().catch(() => {});
+    wsHub.close();
+    db.close();
+    throw err;
+  }
 
   const address = server.address();
   const actualPort = typeof address === 'object' && address ? address.port : port;
@@ -155,6 +203,8 @@ export async function createSmsLabApp(options: SmsLabAppOptions = {}) {
     await loadRunner.stopRun().catch(() => {});
     await mockManager.stopAll().catch(() => {});
     wsHub.close();
+    server.closeIdleConnections?.();
+    server.closeAllConnections?.();
     await new Promise<void>((resolve) => server.close(() => resolve()));
     db.close();
   };
@@ -179,9 +229,17 @@ const isMain =
 
 if (isMain) {
   createSmsLabApp()
-    .then(({ port, shutdown }) => {
+    .then(({ port, mockManager, shutdown }) => {
       installGracefulShutdown(shutdown);
       console.log(`[SMS-Lab] Server listening on http://127.0.0.1:${port}`);
+      const endpoints = mockManager
+        .getStatuses()
+        .filter((m) => m.running)
+        .map((m) => `${m.protocol.toUpperCase()}=${m.host}:${m.port}`)
+        .join(', ');
+      if (endpoints) {
+        console.log(`[SMS-Lab] Carrier Stubs listening: ${endpoints}`);
+      }
     })
     .catch((err) => {
       console.error('[SMS-Lab] Fatal startup error:', err);

@@ -52,6 +52,7 @@ const CATEGORY_TABS: Array<{ id: 'all' | TemplateCategory; label: string }> = [
   { id: 'rare_cjk', label: '生僻字' },
   { id: 'special', label: '特殊符号' },
   { id: 'boundary', label: '边界长度' },
+  { id: 'mixed', label: '混合场景' },
 ];
 
 export function ScenarioLabPage({
@@ -104,19 +105,26 @@ export function ScenarioLabPage({
   }, [channels, channelId]);
 
   useEffect(() => {
+    let cancelled = false;
     const t = setTimeout(() => {
       api
         .previewCodec({ content, encodingMode, udhMode, normalizeCrlf })
-        .then(setPreview)
+        .then((res) => {
+          if (!cancelled) setPreview(res);
+        })
         .catch(() => {});
     }, 100);
-    return () => clearTimeout(t);
+    return () => {
+      cancelled = true;
+      clearTimeout(t);
+    };
   }, [content, encodingMode, udhMode, normalizeCrlf]);
 
   const applyPreset = (tpl: SmsTemplate) => {
     const expanded = tpl.content
       .replace(/\{seq\}/g, '10001')
       .replace(/\{rand6\}/g, '682914')
+      .replace(/\{phone\}/g, phone || '13800138000')
       .replace(/\{time\}/g, '14:30:00');
     setActivePresetId(tpl.id);
     setContent(expanded);
@@ -157,9 +165,10 @@ export function ScenarioLabPage({
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (preview) {
+        const selectedCh = channels.find((c) => c.id === channelId);
         setSendResult({
           success: false,
-          protocol: 'cmpp2',
+          protocol: selectedCh?.protocol ?? 'cmpp2',
           channelId,
           phone,
           preview,
@@ -558,7 +567,7 @@ export function ScenarioLabPage({
 
               {sendResult.mockInboxItem && (
                 <div className="rounded-[6px] border border-line bg-bench p-3 text-xs">
-                  <div className="mb-1 text-ink-3">Mock 网关重组后正文</div>
+                  <div className="mb-1 text-ink-3">运营商挡板重组后正文</div>
                   <div className="whitespace-pre-wrap break-all text-ink">
                     {sendResult.mockInboxItem.text}
                   </div>
@@ -666,15 +675,15 @@ export function ScenarioLabPage({
                   </div>
 
                   {showHex && (
-                    <div className="scope-surface rounded-[5px] border border-scope-line bg-scope p-2.5 font-mono text-[11px] leading-relaxed">
+                    <div className="scope-surface rounded-[5px] border border-scope-line bg-scope-canvas p-2.5 font-mono text-[11px] leading-relaxed">
                       {seg.udhHex && (
-                        <div className="text-[#FBBF24]">
-                          <span className="text-[#768294]">UDH  </span>
+                        <div className="text-scope-warn">
+                          <span className="text-scope-ink-3">UDH  </span>
                           {formatGroupedHex(seg.udhHex, 1)}
                         </div>
                       )}
-                      <div className="break-all text-[#34D399]">
-                        <span className="text-[#768294]">BODY </span>
+                      <div className="break-all text-scope-ok">
+                        <span className="text-scope-ink-3">BODY </span>
                         {formatGroupedHex(
                           seg.bodyHex,
                           preview?.resolvedEncoding === 'ucs2' ? 2 : 1

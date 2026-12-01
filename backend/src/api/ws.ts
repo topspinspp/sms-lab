@@ -5,6 +5,7 @@ import type {
   MetricsSnapshot,
   MoMessageItem,
   MockInboxItem,
+  StubTelemetrySnapshot,
   TestRunRecord,
 } from '@sms-lab/shared';
 
@@ -60,6 +61,10 @@ export class WsHub {
     this.broadcast('mo_message', item);
   }
 
+  emitStubTelemetry(snapshot: StubTelemetrySnapshot): void {
+    this.broadcast('stub_telemetry', snapshot);
+  }
+
   /**
    * Throttle packet broadcasts to at most ~10 batches/sec so high-QPS load tests
    * never flood the browser UI.
@@ -86,7 +91,7 @@ export class WsHub {
       this.packetFlushTimer = null;
     }
     for (const client of this.wss.clients) {
-      client.close();
+      client.terminate();
     }
     this.wss.close();
   }

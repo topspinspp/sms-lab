@@ -138,18 +138,31 @@ export function ReportsPage({
       setDetail(null);
       return;
     }
-    api.getRunDetail(selectedId).then(setDetail).catch(() => {});
+    let cancelled = false;
+    api
+      .getRunDetail(selectedId)
+      .then((d) => {
+        if (!cancelled) setDetail(d);
+      })
+      .catch(() => {
+        if (!cancelled) setDetail(null);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [selectedId]);
 
   const toggleCompare = (id: string) => {
-    setCompareIds((prev) => {
-      if (prev.includes(id)) return prev.filter((x) => x !== id);
-      if (prev.length >= 2) {
-        pushToast('info', '最多选择 2 份报告进行并排对比，已替换最早勾选项');
-        return [prev[1], id];
-      }
-      return [...prev, id];
-    });
+    if (compareIds.includes(id)) {
+      setCompareIds((prev) => prev.filter((x) => x !== id));
+      return;
+    }
+    if (compareIds.length >= 2) {
+      pushToast('info', '最多选择 2 份报告进行并排对比，已替换最早勾选项');
+      setCompareIds((prev) => (prev.length >= 2 ? [prev[1], id] : [...prev, id]));
+      return;
+    }
+    setCompareIds((prev) => (prev.includes(id) ? prev : [...prev, id]));
   };
 
   const handleDelete = async (id: string, name: string) => {
@@ -454,32 +467,32 @@ export function ReportsPage({
               </div>
             </div>
 
-            {/* Embedded Dark Scope Chart Replay */}
-            <div className="scope-surface rounded-[10px] border border-scope-line bg-scope p-4 text-[#E6EDF5]">
-              <div className="mb-3 text-xs font-medium text-[#94A3B8]">
+            {/* Theme-aware Scope Chart Replay */}
+            <div className="scope-surface rounded-[10px] border border-scope-line bg-scope p-4 text-scope-ink">
+              <div className="mb-3 text-xs font-medium text-scope-ink-3">
                 历史吞吐波形回放
               </div>
-              <div className="h-64 rounded-[6px] border border-[#1E2733] bg-[#0B0F15] p-2">
+              <div className="h-64 rounded-[6px] border border-scope-line bg-scope-canvas p-2">
                 <ResponsiveContainer width="100%" height="100%">
                   <AreaChart data={chartData}>
-                    <CartesianGrid strokeDasharray="2 4" stroke="#1F2A37" />
+                    <CartesianGrid strokeDasharray="2 4" stroke="var(--scope-grid)" />
                     <XAxis
                       dataKey="elapsedSec"
                       type="number"
                       domain={['dataMin', 'dataMax']}
                       tickFormatter={(v) => `${v}s`}
-                      stroke="#64748B"
+                      stroke="var(--scope-axis)"
                       fontSize={11}
                     />
-                    <YAxis stroke="#64748B" fontSize={11} />
+                    <YAxis stroke="var(--scope-axis)" fontSize={11} />
                     <Tooltip
                       labelFormatter={(v) => `第 ${v} 秒`}
                       contentStyle={{
-                        backgroundColor: '#161E29',
-                        borderColor: '#334155',
+                        backgroundColor: 'var(--scope-tooltip-bg)',
+                        borderColor: 'var(--scope-tooltip-border)',
                         borderRadius: '6px',
                         fontSize: '12px',
-                        color: '#E6EDF5',
+                        color: 'var(--scope-tooltip-ink)',
                       }}
                     />
                     <Legend wrapperStyle={{ fontSize: '11px' }} />
@@ -487,8 +500,8 @@ export function ReportsPage({
                       type="monotone"
                       dataKey="pduTps"
                       name="PDU TPS"
-                      stroke="#38BDF8"
-                      fill="#38BDF8"
+                      stroke="var(--scope-sky)"
+                      fill="var(--scope-sky)"
                       fillOpacity={0.18}
                       isAnimationActive={false}
                     />
@@ -496,7 +509,7 @@ export function ReportsPage({
                       type="monotone"
                       dataKey="respTps"
                       name="响应 TPS"
-                      stroke="#34D399"
+                      stroke="var(--scope-ok)"
                       fill="transparent"
                       isAnimationActive={false}
                     />
@@ -504,7 +517,7 @@ export function ReportsPage({
                       type="monotone"
                       dataKey="reportTps"
                       name="回执 TPS"
-                      stroke="#A78BFA"
+                      stroke="var(--scope-violet)"
                       fill="transparent"
                       isAnimationActive={false}
                     />

@@ -7,9 +7,20 @@
   --color-hover: var(--bg-hover);
   --color-scope: var(--bg-scope);
   --color-scope-bar: var(--bg-scope-bar);
+  --color-scope-canvas: var(--bg-scope-canvas);
+  --color-scope-hover: var(--bg-scope-hover);
+  --color-scope-pill: var(--bg-scope-pill);
   --color-line: var(--border-line);
   --color-line-strong: var(--border-strong);
   --color-scope-line: var(--border-scope);
+  --color-scope-ink: var(--scope-ink-1);
+  --color-scope-ink-2: var(--scope-ink-2);
+  --color-scope-ink-3: var(--scope-ink-3);
+  --color-scope-sky: var(--scope-sky);
+  --color-scope-ok: var(--scope-ok);
+  --color-scope-warn: var(--scope-warn);
+  --color-scope-danger: var(--scope-danger);
+  --color-scope-violet: var(--scope-violet);
   --color-ink: var(--ink-1);
   --color-ink-2: var(--ink-2);
   --color-ink-3: var(--ink-3);
@@ -27,11 +38,32 @@
   --bg-panel: #ffffff;
   --bg-well: #eceff4;
   --bg-hover: #f7f9fc;
-  --bg-scope: #0f141b;
-  --bg-scope-bar: #161e29;
+  --bg-scope: #ffffff;
+  --bg-scope-bar: #f8fafc;
+  --bg-scope-canvas: #f8fafc;
+  --bg-scope-hover: #eef2f7;
+  --bg-scope-pill: #e2e8f0;
   --border-line: #dfe4ec;
   --border-strong: #c4cdd9;
-  --border-scope: #243041;
+  --border-scope: #dfe4ec;
+  --scope-ink-1: #0f172a;
+  --scope-ink-2: #475569;
+  --scope-ink-3: #64748b;
+  --scope-grid: #e2e8f0;
+  --scope-axis: #64748b;
+  --scope-tooltip-bg: #ffffff;
+  --scope-tooltip-border: #cbd5e1;
+  --scope-tooltip-ink: #0f172a;
+  --scope-scroll-thumb: #cbd5e1;
+  --scope-scroll-hover: #94a3b8;
+  --scope-sky: #0284c7;
+  --scope-ok: #059669;
+  --scope-warn: #d97706;
+  --scope-danger: #e11d48;
+  --scope-violet: #7c3aed;
+  --scope-cmcc: #0284c7;
+  --scope-cucc: #e11d48;
+  --scope-ctcc: #059669;
   --ink-1: #111827;
   --ink-2: #475569;
   --ink-3: #64748b;
@@ -49,11 +81,32 @@
   --bg-panel: #151c26;
   --bg-well: #1c2533;
   --bg-hover: #1e2837;
-  --bg-scope: #0a0e14;
-  --bg-scope-bar: #111720;
+  --bg-scope: #0d1219;
+  --bg-scope-bar: #131a24;
+  --bg-scope-canvas: #090d13;
+  --bg-scope-hover: #1c2531;
+  --bg-scope-pill: #25303f;
   --border-line: #253041;
   --border-strong: #36465e;
   --border-scope: #232f40;
+  --scope-ink-1: #edf2f7;
+  --scope-ink-2: #cbd5e1;
+  --scope-ink-3: #8fa0b5;
+  --scope-grid: #1f2a37;
+  --scope-axis: #64748b;
+  --scope-tooltip-bg: #161e29;
+  --scope-tooltip-border: #334155;
+  --scope-tooltip-ink: #e6edf5;
+  --scope-scroll-thumb: #2b3748;
+  --scope-scroll-hover: #3d4d63;
+  --scope-sky: #38bdf8;
+  --scope-ok: #34d399;
+  --scope-warn: #fbbf24;
+  --scope-danger: #f87171;
+  --scope-violet: #a78bfa;
+  --scope-cmcc: #38bdf8;
+  --scope-cucc: #fb7185;
+  --scope-ctcc: #34d399;
   --ink-1: #edf2f7;
   --ink-2: #a6b4c6;
   --ink-3: #7e8fa6;
@@ -133,10 +186,10 @@
   background: var(--bg-scope);
 }
 .scope-scroll::-webkit-scrollbar-thumb {
-  background: #2b3748;
+  background: var(--scope-scroll-thumb);
 }
 .scope-scroll::-webkit-scrollbar-thumb:hover {
-  background: #3d4d63;
+  background: var(--scope-scroll-hover);
 }
 
 .no-scrollbar {

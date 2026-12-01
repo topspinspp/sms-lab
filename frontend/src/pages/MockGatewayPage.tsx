@@ -4,35 +4,50 @@ import type {
   MockGatewayConfig,
   MockInboxItem,
   ProtocolType,
+  StubAccount,
+  StubReportAction,
+  StubRule,
+  StubSubmitAction,
+  StubTelemetrySnapshot,
 } from '@sms-lab/shared';
 import {
+  BookOpen,
   ChevronDown,
   ChevronRight,
+  Globe,
   Inbox,
+  KeyRound,
+  Plus,
   Power,
+  RotateCcw,
   Save,
   Send,
+  SlidersHorizontal,
   Trash2,
+  Users,
+  X,
+  Zap,
 } from 'lucide-react';
 import { api } from '../api/client.ts';
 import { PROTOCOL_META, ProtocolBadge } from '../components/StatusBadge.tsx';
+import { StubMonitorPanel } from '../components/StubMonitorPanel.tsx';
 import { useToast } from '../components/Toast.tsx';
 
 const GATEWAY_ROLE_NAME: Record<ProtocolType, string> = {
-  cmpp2: '模拟 ISMG 网关',
-  cmpp3: '模拟 ISMG 网关',
-  sgip12: '模拟 SMG 网关',
-  smgp3: '模拟 SMGW 网关',
+  cmpp2: 'CMPP 2.0 挡板服务',
+  cmpp3: 'CMPP 3.0 挡板服务',
+  sgip12: 'SGIP 1.2 挡板服务',
+  smgp3: 'SMGP 3.0 挡板服务',
 };
 
 const FAULT_PRESETS = [
   {
     label: '理想零延迟',
-    patch: { submitDelayMs: 0, submitFailRate: 0, reportDelayMs: 30, reportFailRate: 0, maxTps: 0 },
+    patch: { submitDelayMs: 0, submitDelayJitterMs: 0, slowResponseRate: 0, submitFailRate: 0, reportDelayMs: 30, reportFailRate: 0, maxTps: 0 },
   },
   {
-    label: '50ms 延迟',
-    patch: { submitDelayMs: 50, submitFailRate: 0, reportDelayMs: 120, reportFailRate: 0, maxTps: 0 },
+    label: '50ms±20抖动',
+    patch: { submitDelayMs: 50, submitDelayJitterMs: 20, slowResponseRate: 0.02, slowResponseDelayMs: 300, submitFailRate: 0, reportDelayMs: 120, reportFailRate: 0, maxTps: 0 },
   },
   {
     label: '10% 拒收',
@@ -46,19 +61,41 @@ const FAULT_PRESETS = [
 
 interface MockDraft {
   submitDelayMs: number;
+  submitDelayJitterMs: number;
+  slowResponsePct: number;
+  slowResponseDelayMs: number;
   submitFailPct: number; // 0..100
   reportDelayMs: number;
   reportFailPct: number; // 0..100
   maxTps: number;
+  sgipCallbackPoolSize: number;
+}
+
+function buildDraftFromMock(m: MockGatewayConfig): MockDraft {
+  return {
+    submitDelayMs: m.submitDelayMs ?? 0,
+    submitDelayJitterMs: m.submitDelayJitterMs ?? 0,
+    slowResponsePct: Math.round((m.slowResponseRate ?? 0) * 100),
+    slowResponseDelayMs: m.slowResponseDelayMs ?? 300,
+    submitFailPct: Math.round((m.submitFailRate ?? 0) * 100),
+    reportDelayMs: m.reportDelayMs ?? 60,
+    reportFailPct: Math.round((m.reportFailRate ?? 0) * 100),
+    maxTps: m.maxTps ?? 0,
+    sgipCallbackPoolSize: m.sgipCallbackPoolSize ?? 1,
+  };
 }
 
 export function MockGatewayPage({
   mocks,
+  stubTelemetry = null,
+  telemetryUnavailable = false,
   inbox,
   moInbox,
   onRefresh,
 }: {
   mocks: MockGatewayConfig[];
+  stubTelemetry?: StubTelemetrySnapshot | null;
+  telemetryUnavailable?: boolean;
   inbox: MockInboxItem[];
   moInbox: MoMessageItem[];
   onRefresh: () => void;
@@ -66,9 +103,11 @@ export function MockGatewayPage({
   const { pushToast } = useToast();
   const [drafts, setDrafts] = useState<Record<string, MockDraft>>({});
   const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [expandedSessionsId, setExpandedSessionsId] = useState<string | null>(null);
   const [filterProto, setFilterProto] = useState<string>('all');
   const [inboxTab, setInboxTab] = useState<'mt' | 'mo'>('mt');
-  const [savingProto, setSavingProto] = useState<string | null>(null);
+  const [workspaceTab, setWorkspaceTab] = useState<'instances' | 'rules' | 'accounts'>('instances');
+  const [savingId, setSavingId] = useState<string | null>(null);
 
   const [moProto, setMoProto] = useState<ProtocolType>('cmpp2');
   const [moSrcPhone, setMoSrcPhone] = useState('13800138888');
@@ -76,28 +115,123 @@ export function MockGatewayPage({
   const [moContent, setMoContent] = useState('TD 退订确认回复');
   const [moPushing, setMoPushing] = useState(false);
 
-  useEffect(() => {
-    const next: Record<string, MockDraft> = {};
-    for (const m of mocks) {
-      next[m.protocol] = {
-        submitDelayMs: m.submitDelayMs,
-        submitFailPct: Math.round((m.submitFailRate ?? 0) * 100),
-        reportDelayMs: m.reportDelayMs,
-        reportFailPct: Math.round((m.reportFailRate ?? 0) * 100),
-        maxTps: m.maxTps,
-      };
+  // Stub rules & SP accounts
+  const [rules, setRules] = useState<StubRule[]>([]);
+  const [accounts, setAccounts] = useState<StubAccount[]>([]);
+  const [guideOpen, setGuideOpen] = useState(false);
+  const [newInstanceOpen, setNewInstanceOpen] = useState(false);
+  const [newInstForm, setNewInstForm] = useState<{
+    protocol: ProtocolType;
+    name: string;
+    host: string;
+    port: number;
+    authMode: 'permissive' | 'strict';
+    performanceMode: boolean;
+    sgipCallbackHost: string;
+    sgipCallbackPort: number;
+  }>({
+    protocol: 'cmpp3',
+    name: '外部联调 CMPP 3.0 挡板',
+    host: '0.0.0.0',
+    port: 7991,
+    authMode: 'permissive',
+    performanceMode: false,
+    sgipCallbackHost: 'auto',
+    sgipCallbackPort: 8802,
+  });
+
+  const [ruleForm, setRuleForm] = useState<{
+    name: string;
+    instanceId: string;
+    priority: number;
+    phonePattern: string;
+    contentKeyword: string;
+    accountPattern: string;
+    submitAction: StubSubmitAction;
+    submitErrorCode: number;
+    submitDelayMs: string;
+    reportAction: StubReportAction;
+    reportStat: string;
+    reportErrorCode: number;
+    reportDelayMs: string;
+  }>({
+    name: '',
+    instanceId: '*',
+    priority: 10,
+    phonePattern: '',
+    contentKeyword: '',
+    accountPattern: '',
+    submitAction: 'accept',
+    submitErrorCode: 8,
+    submitDelayMs: '',
+    reportAction: 'deliver',
+    reportStat: 'BLACKLT',
+    reportErrorCode: 10,
+    reportDelayMs: '',
+  });
+
+  const [accountForm, setAccountForm] = useState<{
+    instanceId: string;
+    account: string;
+    password: string;
+    maxConnections: number;
+    allowedIpsText: string;
+    sgipCallbackHost: string;
+    sgipCallbackPort: string;
+    description: string;
+  }>({
+    instanceId: '*',
+    account: '',
+    password: '',
+    maxConnections: 0,
+    allowedIpsText: '',
+    sgipCallbackHost: '',
+    sgipCallbackPort: '',
+    description: '',
+  });
+
+  const loadStubGovernance = async () => {
+    try {
+      const [r, a] = await Promise.all([api.listStubRules(), api.listStubAccounts()]);
+      setRules(r);
+      setAccounts(a);
+    } catch {
+      // ignore transient error
     }
-    setDrafts(next);
+  };
+
+  useEffect(() => {
+    loadStubGovernance();
+  }, []);
+
+  useEffect(() => {
+    setDrafts((prev) => {
+      const next: Record<string, MockDraft> = {};
+      for (const m of mocks) {
+        const key = m.id ?? m.protocol;
+        next[key] = prev[key] ?? buildDraftFromMock(m);
+      }
+      return next;
+    });
   }, [mocks]);
 
+  const patchDraft = (m: MockGatewayConfig, patch: Partial<MockDraft>) => {
+    const id = m.id ?? m.protocol;
+    setDrafts((prev) => ({
+      ...prev,
+      [id]: { ...(prev[id] ?? buildDraftFromMock(m)), ...patch },
+    }));
+  };
+
   const toggleMock = async (m: MockGatewayConfig) => {
+    const id = m.id ?? m.protocol;
     try {
       if (m.running) {
-        await api.stopMock(m.protocol);
-        pushToast('info', `已停止 ${PROTOCOL_META[m.protocol].label} 模拟网关`);
+        await api.stopStubInstance(id);
+        pushToast('info', `已停止「${m.name}」`);
       } else {
-        await api.startMock(m.protocol);
-        pushToast('success', `已启动 ${PROTOCOL_META[m.protocol].label} 模拟网关 (:${m.port})`);
+        await api.startStubInstance(id);
+        pushToast('success', `已启动「${m.name}」(${m.host}:${m.port})`);
       }
       onRefresh();
     } catch (err) {
@@ -105,28 +239,253 @@ export function MockGatewayPage({
     }
   };
 
-  const saveConfig = async (protocol: ProtocolType, override?: Partial<MockGatewayConfig>) => {
-    setSavingProto(protocol);
+  const saveConfig = async (
+    m: MockGatewayConfig,
+    override?: Partial<MockGatewayConfig>
+  ) => {
+    const id = m.id ?? m.protocol;
+    setSavingId(id);
     try {
-      const d = drafts[protocol];
+      const d = drafts[id] ?? buildDraftFromMock(m);
       const payload: Partial<MockGatewayConfig> =
         override ??
-        (d
-          ? {
-              submitDelayMs: d.submitDelayMs,
-              submitFailRate: Math.min(1, Math.max(0, d.submitFailPct / 100)),
-              reportDelayMs: d.reportDelayMs,
-              reportFailRate: Math.min(1, Math.max(0, d.reportFailPct / 100)),
-              maxTps: d.maxTps,
-            }
-          : {});
-      await api.updateMock(protocol, payload);
-      pushToast('success', `${PROTOCOL_META[protocol].label} 网关模拟参数已生效`);
+        {
+          submitDelayMs: Number.isFinite(d.submitDelayMs) ? d.submitDelayMs : 0,
+          submitDelayJitterMs: Number.isFinite(d.submitDelayJitterMs) ? d.submitDelayJitterMs : 0,
+          slowResponseRate: Math.min(1, Math.max(0, (d.slowResponsePct || 0) / 100)),
+          slowResponseDelayMs: Number.isFinite(d.slowResponseDelayMs) ? d.slowResponseDelayMs : 300,
+          submitFailRate: Math.min(1, Math.max(0, (d.submitFailPct || 0) / 100)),
+          reportDelayMs: Number.isFinite(d.reportDelayMs) ? d.reportDelayMs : 60,
+          reportFailRate: Math.min(1, Math.max(0, (d.reportFailPct || 0) / 100)),
+          maxTps: Number.isFinite(d.maxTps) ? d.maxTps : 0,
+          ...(m.protocol === 'sgip12'
+            ? {
+                sgipCallbackPoolSize: Math.max(
+                  1,
+                  Math.min(16, Math.round(d.sgipCallbackPoolSize || 1))
+                ),
+              }
+            : {}),
+        };
+      await api.updateStubInstance(id, payload);
+      if (override) {
+        setDrafts((p) => {
+          const base = p[id] ?? buildDraftFromMock(m);
+          return {
+            ...p,
+            [id]: {
+              ...base,
+              ...(override.submitDelayMs !== undefined ? { submitDelayMs: override.submitDelayMs } : {}),
+              ...(override.submitDelayJitterMs !== undefined ? { submitDelayJitterMs: override.submitDelayJitterMs } : {}),
+              ...(override.slowResponseRate !== undefined ? { slowResponsePct: Math.round(override.slowResponseRate * 100) } : {}),
+              ...(override.slowResponseDelayMs !== undefined ? { slowResponseDelayMs: override.slowResponseDelayMs } : {}),
+              ...(override.submitFailRate !== undefined ? { submitFailPct: Math.round(override.submitFailRate * 100) } : {}),
+              ...(override.reportDelayMs !== undefined ? { reportDelayMs: override.reportDelayMs } : {}),
+              ...(override.reportFailRate !== undefined ? { reportFailPct: Math.round(override.reportFailRate * 100) } : {}),
+              ...(override.maxTps !== undefined ? { maxTps: override.maxTps } : {}),
+              ...(override.sgipCallbackPoolSize !== undefined ? { sgipCallbackPoolSize: override.sgipCallbackPoolSize } : {}),
+            },
+          };
+        });
+      }
+      pushToast('success', `${m.name} 挡板参数已生效`);
       onRefresh();
     } catch (err) {
       pushToast('error', err instanceof Error ? err.message : String(err));
     } finally {
-      setSavingProto(null);
+      setSavingId(null);
+    }
+  };
+
+  const handleCreateInstance = async () => {
+    if (!newInstForm.name.trim() || !newInstForm.port) {
+      pushToast('error', '请填写挡板名称与监听端口');
+      return;
+    }
+    try {
+      await api.createStubInstance({
+        protocol: newInstForm.protocol,
+        name: newInstForm.name.trim(),
+        host: newInstForm.host.trim() || '0.0.0.0',
+        port: Number(newInstForm.port),
+        authMode: newInstForm.authMode,
+        performanceMode: newInstForm.performanceMode,
+        sgipCallbackHost: newInstForm.protocol === 'sgip12' ? newInstForm.sgipCallbackHost.trim() || 'auto' : undefined,
+        sgipCallbackPort: newInstForm.protocol === 'sgip12' ? Number(newInstForm.sgipCallbackPort || 8802) : undefined,
+      });
+      pushToast('success', `已创建并启动挡板端口 :${newInstForm.port}`);
+      setNewInstanceOpen(false);
+      onRefresh();
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleDeleteInstance = async (m: MockGatewayConfig) => {
+    const id = m.id ?? m.protocol;
+    try {
+      await api.deleteStubInstance(id);
+      pushToast('info', `已移除自定义挡板「${m.name}」`);
+      onRefresh();
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleBindHostAll = async (host: string) => {
+    try {
+      await api.setStubBindHost(host);
+      pushToast(
+        'success',
+        host === '0.0.0.0'
+          ? '全部挡板已切换为 0.0.0.0（允许跨主机外部压测客户端连接）'
+          : '全部挡板已切回 127.0.0.1 仅本机监听'
+      );
+      onRefresh();
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleCreateRule = async () => {
+    if (!ruleForm.name.trim()) {
+      pushToast('error', '请填写规则名称');
+      return;
+    }
+    try {
+      await api.createStubRule({
+        name: ruleForm.name.trim(),
+        instanceId: ruleForm.instanceId || '*',
+        priority: Number(ruleForm.priority) || 100,
+        enabled: true,
+        phonePattern: ruleForm.phonePattern.trim() || undefined,
+        contentKeyword: ruleForm.contentKeyword.trim() || undefined,
+        accountPattern: ruleForm.accountPattern.trim() || undefined,
+        submitAction: ruleForm.submitAction,
+        submitErrorCode: ruleForm.submitAction === 'reject' ? Number(ruleForm.submitErrorCode || 8) : undefined,
+        submitDelayMs: ruleForm.submitDelayMs.trim() ? Number(ruleForm.submitDelayMs) : undefined,
+        reportAction: ruleForm.reportAction,
+        reportStat: ruleForm.reportAction === 'fail' ? ruleForm.reportStat.trim() || 'UNDELIV' : undefined,
+        reportErrorCode: ruleForm.reportAction === 'fail' ? Number(ruleForm.reportErrorCode || 10) : undefined,
+        reportDelayMs: ruleForm.reportDelayMs.trim() ? Number(ruleForm.reportDelayMs) : undefined,
+      });
+      pushToast('success', `已添加挡板规则「${ruleForm.name}」`);
+      setRuleForm((p) => ({ ...p, name: '', phonePattern: '', contentKeyword: '', accountPattern: '' }));
+      await loadStubGovernance();
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleQuickRulePreset = async (preset: 'throttle' | 'blacklist' | 'timeout' | 'drop_report') => {
+    const presets = {
+      throttle: {
+        name: '13800001* 流控拒收 (Code 8)',
+        phonePattern: '13800001*',
+        submitAction: 'reject' as const,
+        submitErrorCode: 8,
+        reportAction: 'deliver' as const,
+      },
+      blacklist: {
+        name: '13800002* 黑名单回执 (BLACKLT)',
+        phonePattern: '13800002*',
+        submitAction: 'accept' as const,
+        reportAction: 'fail' as const,
+        reportStat: 'BLACKLT',
+        reportErrorCode: 10,
+      },
+      timeout: {
+        name: '13800003* 提交不回包超时模拟',
+        phonePattern: '13800003*',
+        submitAction: 'timeout' as const,
+        reportAction: 'drop' as const,
+      },
+      drop_report: {
+        name: '13800004* 静默丢弃状态回执',
+        phonePattern: '13800004*',
+        submitAction: 'accept' as const,
+        reportAction: 'drop' as const,
+      },
+    }[preset];
+    try {
+      await api.createStubRule({
+        ...presets,
+        instanceId: '*',
+        priority: 20,
+        enabled: true,
+      });
+      pushToast('success', `已注入预设规则「${presets.name}」`);
+      await loadStubGovernance();
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleToggleRule = async (r: StubRule) => {
+    try {
+      await api.updateStubRule(r.id, { ...r, enabled: !r.enabled });
+      await loadStubGovernance();
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleDeleteRule = async (id: string) => {
+    try {
+      await api.deleteStubRule(id);
+      pushToast('info', '已删除规则');
+      await loadStubGovernance();
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleCreateAccount = async () => {
+    if (!accountForm.account.trim()) {
+      pushToast('error', '请填写 SP 登录账号');
+      return;
+    }
+    try {
+      await api.createStubAccount({
+        instanceId: accountForm.instanceId || '*',
+        account: accountForm.account.trim(),
+        password: accountForm.password,
+        maxConnections: Math.max(0, Number(accountForm.maxConnections) || 0),
+        allowedIps: accountForm.allowedIpsText
+          .split(/[\s,;]+/)
+          .map((s) => s.trim())
+          .filter(Boolean),
+        sgipCallbackHost: accountForm.sgipCallbackHost.trim() || undefined,
+        sgipCallbackPort: accountForm.sgipCallbackPort.trim()
+          ? Number(accountForm.sgipCallbackPort)
+          : undefined,
+        enabled: true,
+        description: accountForm.description.trim() || undefined,
+      });
+      pushToast('success', `已新增 SP 鉴权账号「${accountForm.account}」`);
+      setAccountForm((p) => ({ ...p, account: '', password: '', description: '' }));
+      await loadStubGovernance();
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleToggleAccount = async (a: StubAccount) => {
+    try {
+      await api.updateStubAccount(a.id, { ...a, enabled: !a.enabled });
+      await loadStubGovernance();
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleDeleteAccount = async (id: string) => {
+    try {
+      await api.deleteStubAccount(id);
+      pushToast('info', '已删除 SP 账号');
+      await loadStubGovernance();
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -155,215 +514,964 @@ export function MockGatewayPage({
     }
   };
 
+  const allPublic = mocks.length > 0 && mocks.every((m) => m.host === '0.0.0.0');
+  const allPerf = mocks.length > 0 && mocks.every((m) => Boolean(m.performanceMode));
+
+  const handleTogglePerfAll = async () => {
+    try {
+      await api.setStubPerformanceMode(!allPerf);
+      pushToast(
+        'success',
+        !allPerf
+          ? '已开启全部挡板高速压测模式（跳过逐帧抓包与收件箱重组）'
+          : '已恢复全部挡板全抓包调试模式'
+      );
+      onRefresh();
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const filteredInbox =
     filterProto === 'all' ? inbox : inbox.filter((i) => i.protocol === filterProto);
   const filteredMoInbox =
     filterProto === 'all' ? moInbox : moInbox.filter((i) => i.protocol === filterProto);
 
   return (
-    <div className="space-y-6">
-      {/* 2x2 Carrier Simulator Rack Matrix */}
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        {mocks.map((m) => {
-          const d = drafts[m.protocol] ?? {};
-          const meta = PROTOCOL_META[m.protocol];
-          return (
-            <section
-              key={m.protocol}
-              className="rounded-[10px] border border-line bg-panel p-4 shadow-panel space-y-3.5"
-              style={{ borderLeftWidth: '4px', borderLeftColor: meta.color }}
+    <div className="space-y-5">
+      {/* Carrier Stub Service Telemetry & Action Strip */}
+      <section className="rounded-[10px] border border-line bg-panel p-4 shadow-panel space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h1 className="text-base font-semibold text-ink">
+              运营商挡板服务工作台
+            </h1>
+            <p className="text-xs text-ink-3">
+              内置四大运营商协议端口默认已作为对外 0.0.0.0 规则挡板服务运行，可直接对接外部压测客户端或本平台压测引擎
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <button
+              type="button"
+              onClick={() => handleBindHostAll(allPublic ? '127.0.0.1' : '0.0.0.0')}
+              className={`inline-flex h-8 items-center gap-1.5 rounded-[5px] border px-3 font-medium transition-colors ${
+                allPublic
+                  ? 'border-ok/40 bg-ok/10 text-ok hover:bg-ok/15'
+                  : 'border-line-strong bg-bench text-ink-2 hover:border-brand hover:text-brand'
+              }`}
             >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <div className="flex items-center gap-2.5">
-                    <ProtocolBadge protocol={m.protocol} showCarrier />
-                    <h2 className="text-sm font-semibold text-ink">
-                      {GATEWAY_ROLE_NAME[m.protocol]}
-                    </h2>
-                    <span
-                      className={`inline-flex items-center gap-1 text-xs font-medium ${
-                        m.running ? 'text-ok' : 'text-ink-3'
+              <Globe className="h-3.5 w-3.5" />
+              <span>{allPublic ? '已对外监听 0.0.0.0' : '开放外部监听 (0.0.0.0)'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleTogglePerfAll}
+              className={`inline-flex h-8 items-center gap-1.5 rounded-[5px] border px-3 font-medium transition-colors ${
+                allPerf
+                  ? 'border-brand/45 bg-brand/10 text-brand hover:bg-brand/15'
+                  : 'border-line-strong bg-bench text-ink-2 hover:border-brand hover:text-brand'
+              }`}
+            >
+              <Zap className="h-3.5 w-3.5" />
+              <span>{allPerf ? '已开启全量高速模式' : '一键高速挡板模式'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={async () => {
+                try {
+                  await api.resetStubStats();
+                  await loadStubGovernance();
+                  onRefresh();
+                  pushToast('info', '已重置全部挡板流量与规则命中计数');
+                } catch (err) {
+                  pushToast('error', err instanceof Error ? err.message : String(err));
+                }
+              }}
+              className="inline-flex h-8 items-center gap-1.5 rounded-[5px] border border-line-strong bg-bench px-3 font-medium text-ink-2 hover:text-ink"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              <span>重置统计</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setGuideOpen(true)}
+              className="inline-flex h-8 items-center gap-1.5 rounded-[5px] border border-line-strong bg-bench px-3 font-medium text-ink-2 hover:border-brand hover:text-brand"
+            >
+              <BookOpen className="h-3.5 w-3.5" />
+              <span>外部接入指南</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setNewInstanceOpen(true)}
+              className="inline-flex h-8 items-center gap-1.5 rounded-[5px] bg-brand px-3 font-semibold text-white hover:bg-brand-hover"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span>新增挡板端口</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Sub-workbench Tabs */}
+        <div className="flex flex-wrap items-center gap-1 rounded-[6px] border border-line bg-well p-1 text-xs w-fit">
+          <button
+            type="button"
+            onClick={() => setWorkspaceTab('instances')}
+            className={`inline-flex items-center gap-1.5 rounded-[4px] px-3 py-1.5 font-medium transition-colors ${
+              workspaceTab === 'instances'
+                ? 'bg-panel text-ink shadow-xs'
+                : 'text-ink-2 hover:text-ink'
+            }`}
+          >
+            <Power className="h-3.5 w-3.5" />
+            <span>挡板实例与收件箱 ({mocks.length})</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setWorkspaceTab('rules')}
+            className={`inline-flex items-center gap-1.5 rounded-[4px] px-3 py-1.5 font-medium transition-colors ${
+              workspaceTab === 'rules'
+                ? 'bg-panel text-ink shadow-xs'
+                : 'text-ink-2 hover:text-ink'
+            }`}
+          >
+            <SlidersHorizontal className="h-3.5 w-3.5" />
+            <span>响应规则引擎 ({rules.length})</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setWorkspaceTab('accounts')}
+            className={`inline-flex items-center gap-1.5 rounded-[4px] px-3 py-1.5 font-medium transition-colors ${
+              workspaceTab === 'accounts'
+                ? 'bg-panel text-ink shadow-xs'
+                : 'text-ink-2 hover:text-ink'
+            }`}
+          >
+            <KeyRound className="h-3.5 w-3.5" />
+            <span>SP 鉴权账号 ({accounts.length})</span>
+          </button>
+        </div>
+      </section>
+
+      {workspaceTab === 'rules' && (
+        <section className="rounded-[10px] border border-line bg-panel p-5 shadow-panel space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold text-ink">
+                按手机号 / 关键词 / SP账号规则化挡板引擎
+              </h2>
+              <p className="text-xs text-ink-3">
+                支持精确手机号、`138000*` 前缀、`/regex/` 正则及短信关键词匹配，按优先级从小到大匹配第一条生效
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5 text-xs">
+              <span className="text-ink-3">一键注入典型场景：</span>
+              <button
+                type="button"
+                onClick={() => handleQuickRulePreset('throttle')}
+                className="rounded-[4px] border border-line bg-bench px-2.5 py-1 text-ink-2 hover:border-brand hover:text-brand"
+              >
+                流控拒收
+              </button>
+              <button
+                type="button"
+                onClick={() => handleQuickRulePreset('blacklist')}
+                className="rounded-[4px] border border-line bg-bench px-2.5 py-1 text-ink-2 hover:border-brand hover:text-brand"
+              >
+                黑名单回执失败
+              </button>
+              <button
+                type="button"
+                onClick={() => handleQuickRulePreset('timeout')}
+                className="rounded-[4px] border border-line bg-bench px-2.5 py-1 text-ink-2 hover:border-brand hover:text-brand"
+              >
+                提交超时不回包
+              </button>
+              <button
+                type="button"
+                onClick={() => handleQuickRulePreset('drop_report')}
+                className="rounded-[4px] border border-line bg-bench px-2.5 py-1 text-ink-2 hover:border-brand hover:text-brand"
+              >
+                静默丢弃回执
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    await api.resetStubRuleHits();
+                    await loadStubGovernance();
+                    pushToast('info', '已清空规则命中统计');
+                  } catch (err) {
+                    pushToast('error', err instanceof Error ? err.message : String(err));
+                  }
+                }}
+                className="rounded-[4px] border border-line-strong bg-panel px-2.5 py-1 text-ink-2 hover:text-ink"
+              >
+                清空命中计数
+              </button>
+            </div>
+          </div>
+
+          {/* New Rule Form */}
+          <div className="grid grid-cols-1 gap-3 rounded-[8px] border border-line bg-bench p-4 text-xs sm:grid-cols-2 lg:grid-cols-6">
+            <div>
+              <label className="mb-1 block text-ink-2">规则名称</label>
+              <input
+                value={ruleForm.name}
+                onChange={(e) => setRuleForm((p) => ({ ...p, name: e.target.value }))}
+                placeholder="例如：测试号段必超时"
+                className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2.5 text-ink"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-ink-2">作用域 (实例/协议)</label>
+              <select
+                value={ruleForm.instanceId}
+                onChange={(e) => setRuleForm((p) => ({ ...p, instanceId: e.target.value }))}
+                className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2 text-ink"
+              >
+                <option value="*">全部挡板 (*)</option>
+                <option value="cmpp2">全部 CMPP 2.0</option>
+                <option value="cmpp3">全部 CMPP 3.0</option>
+                <option value="sgip12">全部 SGIP 1.2</option>
+                <option value="smgp3">全部 SMGP 3.0</option>
+                {mocks.map((m) => (
+                  <option key={m.id ?? m.protocol} value={m.id ?? m.protocol}>
+                    {m.name} (:{m.port})
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="mb-1 block text-ink-2">手机号匹配 (支持*与正则)</label>
+              <input
+                value={ruleForm.phonePattern}
+                onChange={(e) => setRuleForm((p) => ({ ...p, phonePattern: e.target.value }))}
+                placeholder="1380001* 或精确号码"
+                className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2.5 font-mono text-ink"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-ink-2">短信内容关键词</label>
+              <input
+                value={ruleForm.contentKeyword}
+                onChange={(e) => setRuleForm((p) => ({ ...p, contentKeyword: e.target.value }))}
+                placeholder="例如：超时测试"
+                className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2.5 text-ink"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-ink-2">提交阶段动作</label>
+              <div className="flex gap-1.5">
+                <select
+                  value={ruleForm.submitAction}
+                  onChange={(e) =>
+                    setRuleForm((p) => ({ ...p, submitAction: e.target.value as StubSubmitAction }))
+                  }
+                  className="h-8 flex-1 rounded-[5px] border border-line-strong bg-panel px-2 text-ink"
+                >
+                  <option value="accept">正常受理</option>
+                  <option value="reject">拒收报错</option>
+                  <option value="timeout">不回包(超时)</option>
+                </select>
+                {ruleForm.submitAction === 'reject' && (
+                  <input
+                    type="number"
+                    value={ruleForm.submitErrorCode}
+                    onChange={(e) =>
+                      setRuleForm((p) => ({ ...p, submitErrorCode: Number(e.target.value) }))
+                    }
+                    title="Submit 错误码"
+                    className="h-8 w-16 rounded-[5px] border border-line-strong bg-panel px-2 font-mono text-ink tabular-nums"
+                  />
+                )}
+              </div>
+            </div>
+            <div>
+              <label className="mb-1 block text-ink-2">回执阶段动作</label>
+              <div className="flex gap-1.5">
+                <select
+                  value={ruleForm.reportAction}
+                  onChange={(e) =>
+                    setRuleForm((p) => ({ ...p, reportAction: e.target.value as StubReportAction }))
+                  }
+                  className="h-8 flex-1 rounded-[5px] border border-line-strong bg-panel px-2 text-ink"
+                >
+                  <option value="deliver">正常 DELIVRD</option>
+                  <option value="fail">回执失败</option>
+                  <option value="drop">丢弃无回执</option>
+                </select>
+                {ruleForm.reportAction === 'fail' && (
+                  <input
+                    value={ruleForm.reportStat}
+                    maxLength={7}
+                    onChange={(e) => setRuleForm((p) => ({ ...p, reportStat: e.target.value }))}
+                    placeholder="UNDELIV"
+                    className="h-8 w-20 rounded-[5px] border border-line-strong bg-panel px-2 font-mono text-ink"
+                  />
+                )}
+              </div>
+            </div>
+            <div>
+              <label className="mb-1 block text-ink-2">优先级 (越小越先)</label>
+              <input
+                type="number"
+                min={1}
+                value={ruleForm.priority}
+                onChange={(e) => setRuleForm((p) => ({ ...p, priority: Number(e.target.value) }))}
+                className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2.5 font-mono text-ink tabular-nums"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-ink-2">SP 账号过滤</label>
+              <input
+                value={ruleForm.accountPattern}
+                onChange={(e) => setRuleForm((p) => ({ ...p, accountPattern: e.target.value }))}
+                placeholder="可选，如 100001*"
+                className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2.5 font-mono text-ink"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-ink-2">覆盖提交延迟 (ms)</label>
+              <input
+                type="number"
+                min={0}
+                value={ruleForm.submitDelayMs}
+                onChange={(e) => setRuleForm((p) => ({ ...p, submitDelayMs: e.target.value }))}
+                placeholder="留空沿用网关默认"
+                className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2.5 font-mono text-ink"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-ink-2">覆盖回执延迟 (ms)</label>
+              <input
+                type="number"
+                min={0}
+                value={ruleForm.reportDelayMs}
+                onChange={(e) => setRuleForm((p) => ({ ...p, reportDelayMs: e.target.value }))}
+                placeholder="留空沿用网关默认"
+                className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2.5 font-mono text-ink"
+              />
+            </div>
+            <div className="flex items-end lg:col-span-2">
+              <button
+                type="button"
+                onClick={handleCreateRule}
+                className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-[5px] bg-brand px-4 font-semibold text-white hover:bg-brand-hover"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>添加规则到挡板引擎</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Rules Table */}
+          <div className="overflow-x-auto rounded-[8px] border border-line">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-line bg-bench text-ink-2">
+                <tr>
+                  <th className="py-2.5 pl-4 pr-2 font-medium">优先级</th>
+                  <th className="px-2 py-2.5 font-medium">规则名称</th>
+                  <th className="px-2 py-2.5 font-medium">作用域</th>
+                  <th className="px-2 py-2.5 font-medium">匹配条件</th>
+                  <th className="px-2 py-2.5 font-medium">响应动作</th>
+                  <th className="px-2 py-2.5 font-medium">命中次数</th>
+                  <th className="py-2.5 pl-2 pr-4 text-right font-medium">状态 / 操作</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-line">
+                {rules.length === 0 ? (
+                  <tr>
+                    <td colSpan={7} className="py-10 text-center text-ink-3">
+                      暂无自定义挡板规则，当前全部请求走上方各网关默认延迟与概率参数
+                    </td>
+                  </tr>
+                ) : (
+                  rules.map((r) => (
+                    <tr key={r.id} className="hover:bg-hover">
+                      <td className="py-2.5 pl-4 pr-2 font-mono text-ink-2 tabular-nums">
+                        #{r.priority}
+                      </td>
+                      <td className="px-2 py-2.5 font-medium text-ink">{r.name}</td>
+                      <td className="px-2 py-2.5 font-mono text-ink-2">{r.instanceId}</td>
+                      <td className="px-2 py-2.5 font-mono text-[11px] text-ink-2">
+                        {[
+                          r.phonePattern ? `手机=${r.phonePattern}` : '',
+                          r.contentKeyword ? `关键词="${r.contentKeyword}"` : '',
+                          r.accountPattern ? `账号=${r.accountPattern}` : '',
+                        ]
+                          .filter(Boolean)
+                          .join(' · ') || '全流量匹配'}
+                      </td>
+                      <td className="px-2 py-2.5 font-mono text-[11px]">
+                        <span
+                          className={
+                            r.submitAction === 'accept'
+                              ? 'text-ok'
+                              : r.submitAction === 'timeout'
+                                ? 'text-warn'
+                                : 'text-danger'
+                          }
+                        >
+                          SUBMIT:{r.submitAction}
+                          {r.submitAction === 'reject' ? `(${r.submitErrorCode ?? 8})` : ''}
+                        </span>
+                        <span className="mx-1.5 text-ink-3">|</span>
+                        <span
+                          className={
+                            r.reportAction === 'deliver'
+                              ? 'text-brand'
+                              : r.reportAction === 'drop'
+                                ? 'text-ink-3'
+                                : 'text-danger'
+                          }
+                        >
+                          RPT:{r.reportAction}
+                          {r.reportAction === 'fail' ? `(${r.reportStat ?? 'UNDELIV'})` : ''}
+                        </span>
+                      </td>
+                      <td className="px-2 py-2.5 font-mono font-semibold text-brand tabular-nums">
+                        {r.hitCount ?? 0}
+                      </td>
+                      <td className="py-2.5 pl-2 pr-4 text-right">
+                        <div className="inline-flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => handleToggleRule(r)}
+                            className={`rounded-[4px] border px-2 py-0.5 text-[11px] font-medium ${
+                              r.enabled
+                                ? 'border-ok/35 bg-ok/10 text-ok'
+                                : 'border-line bg-well text-ink-3'
+                            }`}
+                          >
+                            {r.enabled ? '启用' : '停用'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteRule(r.id)}
+                            title="删除规则"
+                            className="rounded-[4px] p-1 text-ink-3 hover:bg-danger/10 hover:text-danger"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
+      {workspaceTab === 'accounts' && (
+        <section className="rounded-[10px] border border-line bg-panel p-5 shadow-panel space-y-4">
+          <div>
+            <h2 className="text-sm font-semibold text-ink">
+              外部压测端 SP 鉴权账号、IP 白名单与 SGIP 多回调路由
+            </h2>
+            <p className="text-xs text-ink-3">
+              当网关开启「严格鉴权」时，仅允许此处已启用的账号通过 CMPP/SGIP/SMGP MD5 或密码校验，并校验来源 IP 与单账号并发连接上限
+            </p>
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 rounded-[8px] border border-line bg-bench p-4 text-xs sm:grid-cols-2 lg:grid-cols-4">
+            <div>
+              <label className="mb-1 block text-ink-2">SP 登录账号</label>
+              <input
+                value={accountForm.account}
+                onChange={(e) => setAccountForm((p) => ({ ...p, account: e.target.value }))}
+                placeholder="例如：ext_client_01"
+                className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2.5 font-mono text-ink"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-ink-2">鉴权密钥 (SharedSecret)</label>
+              <input
+                value={accountForm.password}
+                onChange={(e) => setAccountForm((p) => ({ ...p, password: e.target.value }))}
+                placeholder="例如：prod-secret-123"
+                className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2.5 font-mono text-ink"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-ink-2">适用挡板作用域</label>
+              <select
+                value={accountForm.instanceId}
+                onChange={(e) => setAccountForm((p) => ({ ...p, instanceId: e.target.value }))}
+                className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2 text-ink"
+              >
+                <option value="*">全部挡板 (*)</option>
+                {mocks.map((m) => (
+                  <option key={m.id ?? m.protocol} value={m.id ?? m.protocol}>
+                    {m.name} (:{m.port})
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="mb-1 block text-ink-2">最大连接数 (0=不限)</label>
+              <input
+                type="number"
+                min={0}
+                value={accountForm.maxConnections}
+                onChange={(e) =>
+                  setAccountForm((p) => ({ ...p, maxConnections: Number(e.target.value) }))
+                }
+                className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2.5 font-mono text-ink tabular-nums"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-ink-2">来源 IP 白名单 (逗号分隔)</label>
+              <input
+                value={accountForm.allowedIpsText}
+                onChange={(e) => setAccountForm((p) => ({ ...p, allowedIpsText: e.target.value }))}
+                placeholder="留空不限，如 127.0.0.1,10.0.0.5"
+                className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2.5 font-mono text-ink"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-ink-2">SGIP 专属回调 Host</label>
+              <input
+                value={accountForm.sgipCallbackHost}
+                onChange={(e) =>
+                  setAccountForm((p) => ({ ...p, sgipCallbackHost: e.target.value }))
+                }
+                placeholder="留空默认 / auto 取对端 IP"
+                className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2.5 font-mono text-ink"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-ink-2">SGIP 专属回调端口</label>
+              <input
+                type="number"
+                min={0}
+                value={accountForm.sgipCallbackPort}
+                onChange={(e) =>
+                  setAccountForm((p) => ({ ...p, sgipCallbackPort: e.target.value }))
+                }
+                placeholder="例如：8812"
+                className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2.5 font-mono text-ink"
+              />
+            </div>
+            <div className="flex items-end">
+              <button
+                type="button"
+                onClick={handleCreateAccount}
+                className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-[5px] bg-brand px-4 font-semibold text-white hover:bg-brand-hover"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>保存 SP 账号</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="overflow-x-auto rounded-[8px] border border-line">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-line bg-bench text-ink-2">
+                <tr>
+                  <th className="py-2.5 pl-4 pr-2 font-medium">SP 账号</th>
+                  <th className="px-2 py-2.5 font-medium">作用域</th>
+                  <th className="px-2 py-2.5 font-medium">密钥</th>
+                  <th className="px-2 py-2.5 font-medium">最大连接</th>
+                  <th className="px-2 py-2.5 font-medium">IP 白名单</th>
+                  <th className="px-2 py-2.5 font-medium">SGIP 回调路由</th>
+                  <th className="py-2.5 pl-2 pr-4 text-right font-medium">状态 / 操作</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-line">
+                {accounts.length === 0 ? (
+                  <tr>
+                    <td colSpan={7} className="py-10 text-center text-ink-3">
+                      暂无 SP 账号，请添加后在挡板卡片开启「严格鉴权」校验外部接入方身份
+                    </td>
+                  </tr>
+                ) : (
+                  accounts.map((a) => (
+                    <tr key={a.id} className="hover:bg-hover">
+                      <td className="py-2.5 pl-4 pr-2 font-mono font-semibold text-ink">
+                        {a.account}
+                      </td>
+                      <td className="px-2 py-2.5 font-mono text-ink-2">{a.instanceId}</td>
+                      <td className="px-2 py-2.5 font-mono text-ink-2">{a.password}</td>
+                      <td className="px-2 py-2.5 font-mono text-ink-2 tabular-nums">
+                        {a.maxConnections > 0 ? a.maxConnections : '不限'}
+                      </td>
+                      <td className="px-2 py-2.5 font-mono text-ink-2">
+                        {a.allowedIps.length > 0 ? a.allowedIps.join(', ') : '全部 IP'}
+                      </td>
+                      <td className="px-2 py-2.5 font-mono text-ink-2">
+                        {a.sgipCallbackHost || a.sgipCallbackPort
+                          ? `${a.sgipCallbackHost || 'default'}:${a.sgipCallbackPort || 'default'}`
+                          : '-'}
+                      </td>
+                      <td className="py-2.5 pl-2 pr-4 text-right">
+                        <div className="inline-flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => handleToggleAccount(a)}
+                            className={`rounded-[4px] border px-2 py-0.5 text-[11px] font-medium ${
+                              a.enabled
+                                ? 'border-ok/35 bg-ok/10 text-ok'
+                                : 'border-line bg-well text-ink-3'
+                            }`}
+                          >
+                            {a.enabled ? '启用' : '停用'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteAccount(a.id)}
+                            title="删除 SP 账号"
+                            className="rounded-[4px] p-1 text-ink-3 hover:bg-danger/10 hover:text-danger"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
+      {workspaceTab === 'instances' && (
+        <>
+          <StubMonitorPanel
+            telemetry={stubTelemetry}
+            telemetryUnavailable={telemetryUnavailable}
+            mocks={mocks}
+            rulesCount={rules.filter((r) => r.enabled).length}
+            accountsCount={accounts.filter((a) => a.enabled).length}
+          />
+
+          {/* Carrier Simulator / Stub Rack Matrix */}
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+            {mocks.map((m) => {
+              const id = m.id ?? m.protocol;
+              const d = drafts[id] ?? {
+                submitDelayMs: m.submitDelayMs,
+                submitDelayJitterMs: m.submitDelayJitterMs ?? 0,
+                slowResponsePct: Math.round((m.slowResponseRate ?? 0) * 100),
+                slowResponseDelayMs: m.slowResponseDelayMs ?? 300,
+                submitFailPct: Math.round((m.submitFailRate ?? 0) * 100),
+                reportDelayMs: m.reportDelayMs,
+                reportFailPct: Math.round((m.reportFailRate ?? 0) * 100),
+                maxTps: m.maxTps,
+              };
+              const meta = PROTOCOL_META[m.protocol];
+              const isStrict = m.authMode === 'strict';
+              const isPerf = Boolean(m.performanceMode);
+              const sessionsOpen = expandedSessionsId === id;
+
+              return (
+                <section
+                  key={id}
+                  className="rounded-[10px] border border-line bg-panel p-4 shadow-panel space-y-3.5"
+                  style={{ borderLeftWidth: '4px', borderLeftColor: meta.color }}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <ProtocolBadge protocol={m.protocol} showCarrier />
+                        <h2 className="truncate text-sm font-semibold text-ink">
+                          {m.isBuiltin === false ? m.name : GATEWAY_ROLE_NAME[m.protocol]}
+                        </h2>
+                        <span
+                          className={`inline-flex items-center gap-1 text-xs font-medium ${
+                            m.running ? 'text-ok' : 'text-ink-3'
+                          }`}
+                        >
+                          <span
+                            className={`h-1.5 w-1.5 rounded-full ${
+                              m.running ? 'bg-ok' : 'bg-line-strong'
+                            }`}
+                          />
+                          {m.running ? '运行中' : '已停止'}
+                        </span>
+                      </div>
+                      <div className="mt-1 flex flex-wrap items-center gap-3 font-mono text-xs text-ink-3 tabular-nums">
+                        <span>
+                          监听 {m.host}:{m.port}
+                        </span>
+                        {m.sgipCallbackPort !== undefined && m.sgipCallbackPort > 0 && (
+                          <span>
+                            回调 {m.sgipCallbackHost || '127.0.0.1'}:{m.sgipCallbackPort}
+                            {(m.sgipCallbackPoolSize ?? 1) > 1
+                              ? ` (池×${m.sgipCallbackPoolSize})`
+                              : ''}
+                          </span>
+                        )}
+                        {m.workerIsolated && (
+                          <span className="rounded bg-brand/10 px-1.5 py-0.5 text-[10px] font-medium text-brand">
+                            Worker 隔离
+                          </span>
+                        )}
+                        {(m.totalBackpressureDropped ?? 0) > 0 && (
+                          <span className="text-danger">
+                            背压丢弃 {m.totalBackpressureDropped}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1.5">
+                      {!m.isBuiltin && (
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteInstance(m)}
+                          title="删除自定义挡板"
+                          className="inline-flex h-8 items-center rounded-[5px] border border-line bg-bench px-2 text-ink-3 hover:border-danger hover:text-danger"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                      <button
+                        onClick={() => toggleMock(m)}
+                        className={`inline-flex items-center gap-1.5 rounded-[5px] border px-3 py-1.5 text-xs font-medium transition-colors ${
+                          m.running
+                            ? 'border-line-strong bg-panel text-ink-2 hover:border-danger hover:text-danger'
+                            : 'border-brand bg-brand text-white hover:bg-brand-hover'
+                        }`}
+                      >
+                        <Power className="h-3.5 w-3.5" />
+                        <span>{m.running ? '停止网关' : '启动网关'}</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Mode Switches */}
+                  <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        saveConfig(m, { authMode: isStrict ? 'permissive' : 'strict' })
+                      }
+                      className={`inline-flex items-center gap-1 rounded-[4px] border px-2 py-0.5 font-medium transition-colors ${
+                        isStrict
+                          ? 'border-warn/45 bg-warn/12 text-warn'
+                          : 'border-line bg-bench text-ink-2 hover:border-brand'
                       }`}
                     >
-                      <span
-                        className={`h-1.5 w-1.5 rounded-full ${
-                          m.running ? 'bg-ok' : 'bg-line-strong'
-                        }`}
-                      />
-                      {m.running ? '运行中' : '已停止'}
-                    </span>
-                  </div>
-                  <div className="mt-1 flex flex-wrap gap-3 font-mono text-xs text-ink-3 tabular-nums">
-                    <span>
-                      监听 {m.host}:{m.port}
-                    </span>
-                    {m.sgipCallbackPort && <span>回执推往 127.0.0.1:{m.sgipCallbackPort}</span>}
-                  </div>
-                </div>
-
-                <button
-                  onClick={() => toggleMock(m)}
-                  className={`inline-flex items-center gap-1.5 rounded-[5px] border px-3 py-1.5 text-xs font-medium transition-colors ${
-                    m.running
-                      ? 'border-line-strong bg-panel text-ink-2 hover:border-danger hover:text-danger'
-                      : 'border-brand bg-brand text-white hover:bg-brand-hover'
-                  }`}
-                >
-                  <Power className="h-3.5 w-3.5" />
-                  <span>{m.running ? '停止网关' : '启动网关'}</span>
-                </button>
-              </div>
-
-              {/* Counters Ledger */}
-              <div className="grid grid-cols-3 divide-x divide-line rounded-[6px] border border-line bg-bench text-center">
-                <div className="py-2">
-                  <div className="text-[11px] text-ink-3">活动会话</div>
-                  <div className="mt-0.5 font-mono text-sm font-semibold text-brand tabular-nums">
-                    {m.activeSessions}
-                  </div>
-                </div>
-                <div className="py-2">
-                  <div className="text-[11px] text-ink-3">接收 / 拒收</div>
-                  <div className="mt-0.5 font-mono text-sm font-semibold tabular-nums">
-                    <span className="text-ok">{m.totalReceived}</span>
-                    <span className="mx-1 text-line-strong">/</span>
-                    <span className="text-danger">{m.totalFailed}</span>
-                  </div>
-                </div>
-                <div className="py-2">
-                  <div className="text-[11px] text-ink-3">已推回执</div>
-                  <div className="mt-0.5 font-mono text-sm font-semibold text-ink tabular-nums">
-                    {m.totalReportsSent}
-                  </div>
-                </div>
-              </div>
-
-              {/* 5 Parameter Inputs */}
-              <div className="grid grid-cols-2 items-end gap-2.5 sm:grid-cols-3 xl:grid-cols-5">
-                <div>
-                  <label className="mb-1 block text-[11px] text-ink-2">
-                    Submit 延迟 (ms)
-                  </label>
-                  <input
-                    type="number"
-                    min={0}
-                    value={d.submitDelayMs ?? 0}
-                    onChange={(e) =>
-                      setDrafts((p) => ({
-                        ...p,
-                        [m.protocol]: { ...p[m.protocol], submitDelayMs: Number(e.target.value) },
-                      }))
-                    }
-                    className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2 font-mono text-[13px] tabular-nums"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block text-[11px] text-ink-2">
-                    Submit 失败率 (%)
-                  </label>
-                  <input
-                    type="number"
-                    min={0}
-                    max={100}
-                    value={d.submitFailPct ?? 0}
-                    onChange={(e) =>
-                      setDrafts((p) => ({
-                        ...p,
-                        [m.protocol]: {
-                          ...p[m.protocol],
-                          submitFailPct: Math.min(100, Math.max(0, Number(e.target.value))),
-                        },
-                      }))
-                    }
-                    className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2 font-mono text-[13px] tabular-nums"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block text-[11px] text-ink-2">
-                    回执延迟 (ms)
-                  </label>
-                  <input
-                    type="number"
-                    min={0}
-                    value={d.reportDelayMs ?? 0}
-                    onChange={(e) =>
-                      setDrafts((p) => ({
-                        ...p,
-                        [m.protocol]: { ...p[m.protocol], reportDelayMs: Number(e.target.value) },
-                      }))
-                    }
-                    className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2 font-mono text-[13px] tabular-nums"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block text-[11px] text-ink-2">
-                    回执失败率 (%)
-                  </label>
-                  <input
-                    type="number"
-                    min={0}
-                    max={100}
-                    value={d.reportFailPct ?? 0}
-                    onChange={(e) =>
-                      setDrafts((p) => ({
-                        ...p,
-                        [m.protocol]: {
-                          ...p[m.protocol],
-                          reportFailPct: Math.min(100, Math.max(0, Number(e.target.value))),
-                        },
-                      }))
-                    }
-                    className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2 font-mono text-[13px] tabular-nums"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block text-[11px] text-ink-2">
-                    限速上限 (TPS)
-                  </label>
-                  <input
-                    type="number"
-                    min={0}
-                    value={d.maxTps ?? 0}
-                    onChange={(e) =>
-                      setDrafts((p) => ({
-                        ...p,
-                        [m.protocol]: { ...p[m.protocol], maxTps: Number(e.target.value) },
-                      }))
-                    }
-                    className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2 font-mono text-[13px] tabular-nums"
-                  />
-                </div>
-              </div>
-
-              {/* Combined Footer */}
-              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="text-[11px] text-ink-3">快捷注入：</span>
-                  {FAULT_PRESETS.map((preset) => (
-                    <button
-                      key={preset.label}
-                      onClick={() => saveConfig(m.protocol, preset.patch)}
-                      disabled={savingProto === m.protocol}
-                      className="rounded-[4px] border border-line bg-bench px-2 py-0.5 text-[11px] text-ink-2 hover:border-brand hover:text-brand"
-                    >
-                      {preset.label}
+                      <KeyRound className="h-3 w-3" />
+                      <span>{isStrict ? '严格鉴权模式' : '宽松全放行'}</span>
                     </button>
-                  ))}
-                </div>
+                    <button
+                      type="button"
+                      onClick={() => saveConfig(m, { performanceMode: !isPerf })}
+                      className={`inline-flex items-center gap-1 rounded-[4px] border px-2 py-0.5 font-medium transition-colors ${
+                        isPerf
+                          ? 'border-brand/45 bg-brand/12 text-brand'
+                          : 'border-line bg-bench text-ink-2 hover:border-brand'
+                      }`}
+                      title="关闭逐帧抓包解析与收件箱重组，大幅提升挡板承载外部高并发 TPS"
+                    >
+                      <Zap className="h-3 w-3" />
+                      <span>{isPerf ? '高速挡板模式 ON' : '全抓包调试模式'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setExpandedSessionsId(sessionsOpen ? null : id)}
+                      className="inline-flex items-center gap-1 rounded-[4px] border border-line bg-bench px-2 py-0.5 font-medium text-ink-2 hover:border-brand hover:text-brand"
+                    >
+                      <Users className="h-3 w-3" />
+                      <span>客户端会话 ({m.activeSessions})</span>
+                    </button>
+                    <span className="ml-auto font-mono text-ink-3 tabular-nums">
+                      入站 {m.inboundSubmitTps ?? 0}/s · 回执 {m.outboundReportTps ?? 0}/s
+                    </span>
+                  </div>
 
-                <button
-                  onClick={() => saveConfig(m.protocol)}
-                  disabled={savingProto === m.protocol}
-                  className="inline-flex items-center gap-1.5 rounded-[5px] border border-line-strong bg-bench px-3 py-1.5 text-xs font-medium text-ink hover:border-brand hover:bg-panel hover:text-brand"
-                >
-                  <Save className="h-3.5 w-3.5 text-brand" />
-                  <span>应用模拟参数</span>
-                </button>
-              </div>
-            </section>
-          );
-        })}
-      </div>
+                  {sessionsOpen && (
+                    <div className="rounded-[6px] border border-line bg-bench p-2.5 text-[11px]">
+                      {!m.sessions || m.sessions.length === 0 ? (
+                        <div className="text-ink-3">当前无活动客户端 TCP 连接</div>
+                      ) : (
+                        <div className="space-y-1 font-mono">
+                          {m.sessions.map((s) => (
+                            <div
+                              key={s.sessionId}
+                              className="flex flex-wrap items-center justify-between gap-2 text-ink-2"
+                            >
+                              <span>
+                                {s.remoteIp}:{s.remotePort} · 账号{' '}
+                                <strong className="text-ink">{s.account || '(未鉴权)'}</strong>
+                              </span>
+                              <span>
+                                收 {s.receivedCount} / 拒 {s.failedCount}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Counters Ledger */}
+                  <div className="grid grid-cols-3 divide-x divide-line rounded-[6px] border border-line bg-bench text-center">
+                    <div className="py-2">
+                      <div className="text-[11px] text-ink-3">活动会话</div>
+                      <div className="mt-0.5 font-mono text-sm font-semibold text-brand tabular-nums">
+                        {m.activeSessions}
+                      </div>
+                    </div>
+                    <div className="py-2">
+                      <div className="text-[11px] text-ink-3">接收 / 拒收</div>
+                      <div className="mt-0.5 font-mono text-sm font-semibold tabular-nums">
+                        <span className="text-ok">{m.totalReceived}</span>
+                        <span className="mx-1 text-line-strong">/</span>
+                        <span className="text-danger">{m.totalFailed}</span>
+                      </div>
+                    </div>
+                    <div className="py-2">
+                      <div className="text-[11px] text-ink-3">已推回执</div>
+                      <div className="mt-0.5 font-mono text-sm font-semibold text-ink tabular-nums">
+                        {m.totalReportsSent}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Parameter Inputs */}
+                  <div className="grid grid-cols-2 items-end gap-2.5 sm:grid-cols-3 xl:grid-cols-6">
+                    <div>
+                      <label className="mb-1 block text-[11px] text-ink-2">
+                        Submit 延迟 (ms)
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={d.submitDelayMs ?? 0}
+                        onChange={(e) => patchDraft(m, { submitDelayMs: Number(e.target.value) })}
+                        className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2 font-mono text-[13px] tabular-nums"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] text-ink-2">
+                        延迟抖动 ±(ms)
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={d.submitDelayJitterMs ?? 0}
+                        onChange={(e) =>
+                          patchDraft(m, { submitDelayJitterMs: Number(e.target.value) })
+                        }
+                        className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2 font-mono text-[13px] tabular-nums"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] text-ink-2">
+                        Submit 失败率 (%)
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={100}
+                        value={d.submitFailPct ?? 0}
+                        onChange={(e) =>
+                          patchDraft(m, {
+                            submitFailPct: Math.min(100, Math.max(0, Number(e.target.value))),
+                          })
+                        }
+                        className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2 font-mono text-[13px] tabular-nums"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] text-ink-2">
+                        回执延迟 (ms)
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={d.reportDelayMs ?? 0}
+                        onChange={(e) => patchDraft(m, { reportDelayMs: Number(e.target.value) })}
+                        className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2 font-mono text-[13px] tabular-nums"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] text-ink-2">
+                        回执失败率 (%)
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={100}
+                        value={d.reportFailPct ?? 0}
+                        onChange={(e) =>
+                          patchDraft(m, {
+                            reportFailPct: Math.min(100, Math.max(0, Number(e.target.value))),
+                          })
+                        }
+                        className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2 font-mono text-[13px] tabular-nums"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] text-ink-2">
+                        限速上限 (TPS)
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={d.maxTps ?? 0}
+                        onChange={(e) => patchDraft(m, { maxTps: Number(e.target.value) })}
+                        className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2 font-mono text-[13px] tabular-nums"
+                      />
+                    </div>
+                    {m.protocol === 'sgip12' && (
+                      <div>
+                        <label className="mb-1 block text-[11px] text-ink-2">
+                          回调连接池 (1-16)
+                        </label>
+                        <input
+                          type="number"
+                          min={1}
+                          max={16}
+                          value={d.sgipCallbackPoolSize ?? 1}
+                          onChange={(e) =>
+                            patchDraft(m, {
+                              sgipCallbackPoolSize: Math.max(
+                                1,
+                                Math.min(16, Number(e.target.value) || 1)
+                              ),
+                            })
+                          }
+                          className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2 font-mono text-[13px] tabular-nums"
+                        />
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Combined Footer */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[11px] text-ink-3">快捷注入：</span>
+                      {FAULT_PRESETS.map((preset) => (
+                        <button
+                          key={preset.label}
+                          onClick={() => saveConfig(m, preset.patch)}
+                          disabled={savingId === id}
+                          className="rounded-[4px] border border-line bg-bench px-2 py-0.5 text-[11px] text-ink-2 hover:border-brand hover:text-brand"
+                        >
+                          {preset.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    <button
+                      onClick={() => saveConfig(m)}
+                      disabled={savingId === id}
+                      className="inline-flex items-center gap-1.5 rounded-[5px] border border-line-strong bg-bench px-3 py-1.5 text-xs font-medium text-ink hover:border-brand hover:bg-panel hover:text-brand"
+                    >
+                      <Save className="h-3.5 w-3.5 text-brand" />
+                      <span>应用模拟参数</span>
+                    </button>
+                  </div>
+                </section>
+              );
+            })}
+          </div>
 
       {/* MO Uplink Simulator */}
       <section className="rounded-[10px] border border-line bg-panel p-4 shadow-panel space-y-3">
@@ -482,14 +1590,18 @@ export function MockGatewayPage({
             </select>
             <button
               onClick={async () => {
-                if (inboxTab === 'mt') {
-                  await api.clearMockInbox();
-                  pushToast('info', '已清空 Mock 下行收件箱');
-                } else {
-                  await api.clearMoInbox();
-                  pushToast('info', '已清空上行 MO 记录');
+                try {
+                  if (inboxTab === 'mt') {
+                    await api.clearMockInbox();
+                    pushToast('info', '已清空 Mock 下行收件箱');
+                  } else {
+                    await api.clearMoInbox();
+                    pushToast('info', '已清空上行 MO 记录');
+                  }
+                  onRefresh();
+                } catch (err) {
+                  pushToast('error', err instanceof Error ? err.message : String(err));
                 }
-                onRefresh();
               }}
               className="inline-flex items-center gap-1 rounded-[5px] border border-line-strong bg-panel px-3 py-1.5 text-xs text-ink-2 hover:bg-bench"
             >
@@ -598,20 +1710,20 @@ export function MockGatewayPage({
 
                   {expanded && (
                     <div className="mt-3 space-y-2 pl-5">
-                      {item.segments.map((seg) => (
+                      {item.segments.map((seg, idx) => (
                         <div
-                          key={seg.seq}
-                          className="rounded-[5px] border border-scope-line bg-scope p-2.5 font-mono text-[11px] text-[#E6EDF5]"
+                          key={`${seg.seq}-${idx}`}
+                          className="rounded-[5px] border border-scope-line bg-scope-canvas p-2.5 font-mono text-[11px] text-scope-ink"
                         >
-                          <div className="flex flex-wrap gap-3 text-[#94A3B8]">
-                            <span className="font-semibold text-[#7DD3FC]">
+                          <div className="flex flex-wrap gap-3 text-scope-ink-3">
+                            <span className="font-semibold text-scope-sky">
                               分片 {seg.seq}/{seg.total} ({seg.rawLength}B)
                             </span>
                             {seg.udhHex && (
-                              <span className="text-[#FBBF24]">UDH {seg.udhHex}</span>
+                              <span className="text-scope-warn">UDH {seg.udhHex}</span>
                             )}
                           </div>
-                          <div className="mt-1 break-all text-[#34D399]">{seg.bodyHex}</div>
+                          <div className="mt-1 break-all text-scope-ok">{seg.bodyHex}</div>
                         </div>
                       ))}
                     </div>
@@ -623,6 +1735,209 @@ export function MockGatewayPage({
         </div>
         )}
       </section>
+        </>
+      )}
+
+      {/* New Stub Instance Modal */}
+      {newInstanceOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[1px]">
+          <div className="w-full max-w-md rounded-[10px] border border-line bg-panel shadow-2xl">
+            <div className="flex items-center justify-between border-b border-line px-5 py-3.5">
+              <h2 className="text-sm font-semibold text-ink">新增自定义运营商挡板端口</h2>
+              <button
+                type="button"
+                onClick={() => setNewInstanceOpen(false)}
+                className="rounded-[5px] p-1 text-ink-3 hover:bg-well hover:text-ink"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="space-y-3 p-5 text-xs">
+              <div>
+                <label className="mb-1 block text-ink-2">挡板名称</label>
+                <input
+                  value={newInstForm.name}
+                  onChange={(e) => setNewInstForm((p) => ({ ...p, name: e.target.value }))}
+                  className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2.5 text-ink"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="mb-1 block text-ink-2">协议</label>
+                  <select
+                    value={newInstForm.protocol}
+                    onChange={(e) =>
+                      setNewInstForm((p) => ({
+                        ...p,
+                        protocol: e.target.value as ProtocolType,
+                      }))
+                    }
+                    className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2 text-ink"
+                  >
+                    <option value="cmpp2">CMPP 2.0</option>
+                    <option value="cmpp3">CMPP 3.0</option>
+                    <option value="sgip12">SGIP 1.2</option>
+                    <option value="smgp3">SMGP 3.0</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block text-ink-2">监听端口</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={65535}
+                    value={newInstForm.port}
+                    onChange={(e) =>
+                      setNewInstForm((p) => ({ ...p, port: Number(e.target.value) }))
+                    }
+                    className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2.5 font-mono text-ink tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-ink-2">绑定地址 Host</label>
+                  <input
+                    value={newInstForm.host}
+                    onChange={(e) => setNewInstForm((p) => ({ ...p, host: e.target.value }))}
+                    className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2.5 font-mono text-ink"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-ink-2">鉴权模式</label>
+                  <select
+                    value={newInstForm.authMode}
+                    onChange={(e) =>
+                      setNewInstForm((p) => ({
+                        ...p,
+                        authMode: e.target.value as 'permissive' | 'strict',
+                      }))
+                    }
+                    className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2 text-ink"
+                  >
+                    <option value="permissive">宽松全放行</option>
+                    <option value="strict">严格 SP 鉴权</option>
+                  </select>
+                </div>
+              </div>
+              {newInstForm.protocol === 'sgip12' && (
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="mb-1 block text-ink-2">SGIP 回调 Host</label>
+                    <input
+                      value={newInstForm.sgipCallbackHost}
+                      onChange={(e) =>
+                        setNewInstForm((p) => ({ ...p, sgipCallbackHost: e.target.value }))
+                      }
+                      className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2.5 font-mono text-ink"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-ink-2">SGIP 回调端口</label>
+                    <input
+                      type="number"
+                      value={newInstForm.sgipCallbackPort}
+                      onChange={(e) =>
+                        setNewInstForm((p) => ({
+                          ...p,
+                          sgipCallbackPort: Number(e.target.value),
+                        }))
+                      }
+                      className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2.5 font-mono text-ink tabular-nums"
+                    />
+                  </div>
+                </div>
+              )}
+              <label className="flex items-center gap-2 pt-1 text-ink">
+                <input
+                  type="checkbox"
+                  checked={newInstForm.performanceMode}
+                  onChange={(e) =>
+                    setNewInstForm((p) => ({ ...p, performanceMode: e.target.checked }))
+                  }
+                  className="rounded border-line-strong"
+                />
+                <span>开启高速压测挡板模式（关闭逐帧抓包与收件箱重组）</span>
+              </label>
+            </div>
+            <div className="flex justify-end gap-2 border-t border-line bg-bench px-5 py-3">
+              <button
+                type="button"
+                onClick={() => setNewInstanceOpen(false)}
+                className="h-8 rounded-[5px] border border-line-strong bg-panel px-3 text-xs text-ink-2 hover:text-ink"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={handleCreateInstance}
+                className="h-8 rounded-[5px] bg-brand px-4 text-xs font-semibold text-white hover:bg-brand-hover"
+              >
+                创建并启动
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* External Integration Guide Modal */}
+      {guideOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[1px]">
+          <div className="max-h-[85vh] w-full max-w-2xl overflow-y-auto rounded-[10px] border border-line bg-panel shadow-2xl">
+            <div className="flex items-center justify-between border-b border-line px-5 py-3.5">
+              <h2 className="text-sm font-semibold text-ink">
+                外部压测客户端接入运营商挡板指南
+              </h2>
+              <button
+                type="button"
+                onClick={() => setGuideOpen(false)}
+                className="rounded-[5px] p-1 text-ink-3 hover:bg-well hover:text-ink"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="space-y-4 p-5 text-xs leading-relaxed text-ink-2">
+              <div>
+                <h3 className="mb-1.5 font-semibold text-ink">1. 当前在线协议挡板接入端点</h3>
+                <div className="space-y-1 rounded-[6px] border border-line bg-bench p-3 font-mono text-[11px]">
+                  {mocks.map((m) => (
+                    <div key={m.id ?? m.protocol} className="flex justify-between gap-2">
+                      <span>
+                        [{m.protocol.toUpperCase()}] {m.name}
+                      </span>
+                      <span className="text-ink">
+                        {m.host}:{m.port} ({m.authMode === 'strict' ? '严格鉴权' : '宽松放行'})
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+              <div>
+                <h3 className="mb-1.5 font-semibold text-ink">2. 跨机器压测 / 纯挡板部署要点</h3>
+                <ul className="list-disc space-y-1 pl-4">
+                  <li>点击上方「开放外部监听 (0.0.0.0)」或以环境变量 <code className="text-ink">SMS_LAB_MOCK_HOST=0.0.0.0</code> 启动。</li>
+                  <li>使用 <code className="text-ink">SMS_LAB_MODE=stub</code>（或 <code className="text-ink">node backend/dist/index.js --stub-only</code>）即以纯挡板模式自动开放 <code className="text-ink">0.0.0.0</code>。</li>
+                  <li>若外部客户端校验网关回签（如 Java CMPP SDK），请在「SP 鉴权账号」录入双方约定的密钥或保持默认密钥 <code className="text-ink">mock-secret</code>。</li>
+                  <li>压测 &gt; 5,000 TPS 时建议在挡板卡片开启「高速挡板模式 ON」，避免逐帧抓包与收件箱占用 CPU。</li>
+                </ul>
+              </div>
+              <div>
+                <h3 className="mb-1.5 font-semibold text-ink">3. 自动化压测编排 REST API</h3>
+                <pre className="overflow-x-auto rounded-[6px] border border-scope-line bg-scope-canvas p-3 font-mono text-[11px] text-scope-ink">{`# 清零统计与规则命中计数
+POST /api/stub/reset-stats
+
+# 动态注入按手机号规则（例如 13800003* 超时不回包）
+POST /api/stub/rules
+
+# 实时采集外部压测入站 TPS 与活动会话
+GET  /api/stub/telemetry
+GET  /metrics
+
+# 自动化断言挡板是否收到指定手机号或关键字短信
+GET  /api/stub/inbox/search?phone=13800138001&keyword=验证码`}</pre>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -173,6 +173,9 @@ export function encodeCmppConnect(params: {
 }
 
 export function decodeCmppConnect(buf: Buffer): CmppConnectMsg {
+  if (buf.length < 39) {
+    throw new Error(`Truncated CMPP_CONNECT frame: ${buf.length} < 39`);
+  }
   return {
     sequenceId: buf.readUInt32BE(8),
     sourceAddr: readFixedString(buf, 12, 6),
@@ -331,6 +334,10 @@ export function decodeCmppSubmit(
   const destCount = buf.readUInt8(off++);
 
   const destWidth = version === 'cmpp3' ? 32 : 21;
+  const tailAfterDests = (version === 'cmpp3' ? 1 + 1 + 20 : 1 + 8);
+  if (off + destCount * destWidth + tailAfterDests > buf.length) {
+    throw new Error(`Truncated CMPP_SUBMIT destinations: buf=${buf.length}, destCount=${destCount}`);
+  }
   const destTerminalIds: string[] = [];
   for (let i = 0; i < destCount; i++) {
     destTerminalIds.push(readFixedString(buf, off, destWidth));
@@ -342,6 +349,10 @@ export function decodeCmppSubmit(
   }
 
   const msgLen = buf.readUInt8(off++);
+  const reserveLen = version === 'cmpp3' ? 20 : 8;
+  if (off + msgLen + reserveLen > buf.length) {
+    throw new Error(`Truncated CMPP_SUBMIT body: buf=${buf.length}, need=${off + msgLen + reserveLen}`);
+  }
   const msgContent = Buffer.from(buf.subarray(off, off + msgLen));
   off += msgLen;
 
@@ -374,6 +385,74 @@ export function decodeCmppSubmit(
     destTerminalType,
     msgContent,
     reserveOrLinkId,
+  };
+}
+
+export interface CmppSubmitFast {
+  sequenceId: number;
+  registeredDelivery: number;
+  serviceId: string;
+  srcId: string;
+  destTerminalIds: string[];
+  tpUdhi: number;
+  msgFmt: number;
+  contentOffset: number;
+  contentLength: number;
+}
+
+/**
+ * Zero-copy fast decoder for high-throughput stub hot path.
+ * Skips Msg_Id, fee/validity strings, reserve and msgContent allocation.
+ */
+export function decodeCmppSubmitFast(
+  buf: Buffer,
+  version: CmppVersion
+): CmppSubmitFast {
+  const minPrefix = version === 'cmpp3' ? 141 : 129;
+  if (buf.length < minPrefix) {
+    throw new Error(`Truncated CMPP_SUBMIT frame: ${buf.length} < ${minPrefix}`);
+  }
+  const sequenceId = buf.readUInt32BE(8);
+  const registeredDelivery = buf.readUInt8(22);
+  const serviceId = readFixedString(buf, 24, 10);
+  // Skip feeUserType (1) + feeTerminalId (32+1 or 21)
+  let off = version === 'cmpp3' ? 68 : 56;
+  off++; // tpPid
+  const tpUdhi = buf.readUInt8(off++);
+  const msgFmt = buf.readUInt8(off++);
+  // Skip msgSrc(6) + feeType(2) + feeCode(6) + validTime(17) + atTime(17)
+  off += 48;
+  const srcId = readFixedString(buf, off, 21);
+  off += 21;
+  const destCount = buf.readUInt8(off++);
+  const destWidth = version === 'cmpp3' ? 32 : 21;
+  const reserveLen = version === 'cmpp3' ? 20 : 8;
+  const tailMeta = version === 'cmpp3' ? 2 + reserveLen : 1 + reserveLen;
+  if (off + destCount * destWidth + tailMeta > buf.length) {
+    throw new Error(`Truncated CMPP_SUBMIT destinations: buf=${buf.length}, destCount=${destCount}`);
+  }
+  const destTerminalIds: string[] = [];
+  for (let i = 0; i < destCount; i++) {
+    destTerminalIds.push(readFixedString(buf, off, destWidth));
+    off += destWidth;
+  }
+  if (version === 'cmpp3') {
+    off++; // destTerminalType
+  }
+  const contentLength = buf.readUInt8(off++);
+  if (off + contentLength + reserveLen > buf.length) {
+    throw new Error(`Truncated CMPP_SUBMIT body: buf=${buf.length}, need=${off + contentLength + reserveLen}`);
+  }
+  return {
+    sequenceId,
+    registeredDelivery,
+    serviceId,
+    srcId,
+    destTerminalIds,
+    tpUdhi,
+    msgFmt,
+    contentOffset: off,
+    contentLength,
   };
 }
 
@@ -577,29 +656,32 @@ export function encodeCmppActiveTestResp(sequenceId: number, reserved = 0): Buff
 }
 
 let msgIdSeqCounter = 0;
+let cachedCmppSecEpoch = -1;
+let cachedCmppDatePrefix = 0n;
 
 export function generateCmppMsgId(ismgCode = 1): Buffer {
-  const now = new Date();
-  const mm = now.getMonth() + 1;
-  const dd = now.getDate();
-  const hh = now.getHours();
-  const mi = now.getMinutes();
-  const ss = now.getSeconds();
+  const secEpoch = Math.floor(Date.now() / 1000);
+  if (secEpoch !== cachedCmppSecEpoch) {
+    const now = new Date(secEpoch * 1000);
+    cachedCmppSecEpoch = secEpoch;
+    cachedCmppDatePrefix =
+      (BigInt((now.getMonth() + 1) & 0xf) << 60n) |
+      (BigInt(now.getDate() & 0x1f) << 55n) |
+      (BigInt(now.getHours() & 0x1f) << 50n) |
+      (BigInt(now.getMinutes() & 0x3f) << 44n) |
+      (BigInt(now.getSeconds() & 0x3f) << 38n);
+  }
   msgIdSeqCounter = (msgIdSeqCounter + 1) & 0xffff;
 
   // Standard 64-bit CMPP Msg_Id packing:
   // bits 63..60: Month (4), 59..55: Day (5), 54..50: Hour (5), 49..44: Min (6), 43..38: Sec (6),
   // bits 37..16: ISMG_Code (22), bits 15..0: Seq (16)
   const val =
-    (BigInt(mm & 0xf) << 60n) |
-    (BigInt(dd & 0x1f) << 55n) |
-    (BigInt(hh & 0x1f) << 50n) |
-    (BigInt(mi & 0x3f) << 44n) |
-    (BigInt(ss & 0x3f) << 38n) |
+    cachedCmppDatePrefix |
     (BigInt(ismgCode & 0x3fffff) << 16n) |
     BigInt(msgIdSeqCounter);
 
-  const buf = Buffer.alloc(8);
+  const buf = Buffer.allocUnsafe(8);
   buf.writeBigUInt64BE(val, 0);
   return buf;
 }

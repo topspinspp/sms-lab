@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { CapturedPacket, ChannelConfig, TestRunRecord } from '@sms-lab/shared';
 import {
   ArrowDownLeft,
@@ -74,31 +74,33 @@ export function PacketInspectorPage({
     }
   }
 
-  const filtered = packets.filter((p) => {
-    if (protoFilter !== 'all' && p.protocol !== protoFilter) return false;
-    if (dirFilter !== 'all' && p.direction !== dirFilter) return false;
-    if (selectedChannelIds.length > 0) {
-      const matchMock = selectedChannelIds.includes('__mock__') && p.source === 'mock';
-      const matchChannel = p.channelId ? selectedChannelIds.includes(p.channelId) : false;
-      if (!matchMock && !matchChannel) return false;
-    }
-    if (cmdSearch) {
-      const q = cmdSearch.toLowerCase();
-      const matched =
-        p.commandName.toLowerCase().includes(q) ||
-        p.summary.toLowerCase().includes(q) ||
-        (p.channelName ?? '').toLowerCase().includes(q) ||
-        String(p.sequenceId).includes(q) ||
-        p.rawHex.toLowerCase().includes(q) ||
-        JSON.stringify(p.fields).toLowerCase().includes(q);
-      if (!matched) {
-        return false;
+  const filtered = useMemo(() => {
+    const q = cmdSearch.trim().toLowerCase();
+    return packets.filter((p) => {
+      if (protoFilter !== 'all' && p.protocol !== protoFilter) return false;
+      if (dirFilter !== 'all' && p.direction !== dirFilter) return false;
+      if (selectedChannelIds.length > 0) {
+        const matchMock = selectedChannelIds.includes('__mock__') && p.source === 'mock';
+        const matchChannel = p.channelId ? selectedChannelIds.includes(p.channelId) : false;
+        if (!matchMock && !matchChannel) return false;
       }
-    }
-    return true;
-  });
+      if (q) {
+        const matched =
+          p.commandName.toLowerCase().includes(q) ||
+          p.summary.toLowerCase().includes(q) ||
+          (p.channelName ?? '').toLowerCase().includes(q) ||
+          String(p.sequenceId).includes(q) ||
+          p.rawHex.toLowerCase().includes(q) ||
+          JSON.stringify(p.fields).toLowerCase().includes(q);
+        if (!matched) {
+          return false;
+        }
+      }
+      return true;
+    });
+  }, [packets, protoFilter, dirFilter, selectedChannelIds, cmdSearch]);
 
-  const visiblePackets = filtered.slice(0, 200);
+  const visiblePackets = useMemo(() => filtered.slice(0, 200), [filtered]);
 
   useEffect(() => {
     if (
@@ -215,10 +217,14 @@ export function PacketInspectorPage({
             </button>
             <button
               onClick={async () => {
-                await api.clearPackets();
-                setSelectedId(null);
-                onClear();
-                pushToast('info', '已清空抓包缓冲区');
+                try {
+                  await api.clearPackets();
+                  setSelectedId(null);
+                  onClear();
+                  pushToast('info', '已清空抓包缓冲区');
+                } catch (err) {
+                  pushToast('error', err instanceof Error ? err.message : String(err));
+                }
               }}
               className="inline-flex h-8 items-center gap-1.5 rounded-[5px] border border-line-strong bg-panel px-3 text-xs text-ink-2 hover:bg-bench"
             >
@@ -298,7 +304,7 @@ export function PacketInspectorPage({
                 : 'border-line bg-bench text-ink-2 hover:border-line-strong hover:text-ink'
             }`}
           >
-            <span>Mock 网关回环帧</span>
+            <span>运营商挡板帧</span>
             <span className="font-mono text-[10px] text-ink-3 tabular-nums">
               ({mockSideCount})
             </span>
@@ -341,7 +347,7 @@ export function PacketInspectorPage({
                     visiblePackets.map((pkt) => {
                       const selected = activePacket?.id === pkt.id;
                       const channelLabel =
-                        pkt.channelName || (pkt.source === 'mock' ? 'Mock 网关' : '-');
+                        pkt.channelName || (pkt.source === 'mock' ? '运营商挡板' : '-');
                       return (
                         <tr
                           key={pkt.id}

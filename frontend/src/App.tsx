@@ -8,6 +8,7 @@ import type {
   MockGatewayConfig,
   MockInboxItem,
   SmsTemplate,
+  StubTelemetrySnapshot,
   TestRunRecord,
 } from '@sms-lab/shared';
 import { api } from './api/client.ts';
@@ -65,6 +66,8 @@ export default function App() {
   const [channels, setChannels] = useState<ChannelConfig[]>([]);
   const [templates, setTemplates] = useState<SmsTemplate[]>([]);
   const [mocks, setMocks] = useState<MockGatewayConfig[]>([]);
+  const [stubTelemetry, setStubTelemetry] = useState<StubTelemetrySnapshot | null>(null);
+  const [stubTelemetryError, setStubTelemetryError] = useState(false);
   const [inbox, setInbox] = useState<MockInboxItem[]>([]);
   const [moInbox, setMoInbox] = useState<MoMessageItem[]>([]);
   const [packets, setPackets] = useState<CapturedPacket[]>([]);
@@ -118,8 +121,19 @@ export default function App() {
     );
   }, []);
 
+  const refreshStubTelemetry = useCallback(async () => {
+    try {
+      const telemetry = await api.getStubTelemetry();
+      setStubTelemetry(telemetry);
+      setMocks(telemetry.instances);
+      setStubTelemetryError(false);
+    } catch {
+      setStubTelemetryError(true);
+    }
+  }, []);
+
   const refreshStatic = useCallback(async () => {
-    const [chs, tpls, mks, ibx, moIbx, pkts, act, runs] = await Promise.all([
+    const [chs, tpls, mks, ibx, moIbx, pkts, act, runs, telemetry] = await Promise.all([
       api.listChannels().catch(() => []),
       api.listTemplates().catch(() => []),
       api.listMocks().catch(() => []),
@@ -128,13 +142,22 @@ export default function App() {
       api.listPackets({ limit: 150 }).catch(() => []),
       api.getActiveLoadTest().catch(() => ({ running: false, run: null, latestSnapshot: null })),
       api.listRuns().catch(() => []),
+      api.getStubTelemetry().catch(() => null),
     ]);
     setChannels(chs);
     setTemplates(tpls);
     setMocks(mks);
+    if (telemetry) {
+      setStubTelemetry(telemetry);
+      setStubTelemetryError(false);
+    } else {
+      setStubTelemetryError(true);
+    }
     setInbox(ibx);
     setMoInbox(moIbx);
-    setPackets(pkts);
+    if (!pausedRef.current) {
+      setPackets(pkts);
+    }
     setActiveRun(act.run);
     setLatestHistoryRun(runs[0] ?? null);
 
@@ -146,12 +169,24 @@ export default function App() {
     }
   }, []);
 
-  const handleLoadLastReport = useCallback(async () => {
-    if (!latestHistoryRun) return;
-    const detail = await api.getRunDetail(latestHistoryRun.id);
-    if (detail.snapshots.length > 0) {
-      setHistorySeries(detail.snapshots);
-      setLatestSnapshot(detail.run.summary ?? detail.snapshots[detail.snapshots.length - 1]);
+  useEffect(() => {
+    if (activeTab === 'mock') {
+      void refreshStubTelemetry();
+    }
+  }, [activeTab, refreshStubTelemetry]);
+
+  const handleLoadLastReport = useCallback(async (): Promise<boolean> => {
+    if (!latestHistoryRun) return false;
+    try {
+      const detail = await api.getRunDetail(latestHistoryRun.id);
+      if (detail.snapshots.length > 0) {
+        setHistorySeries(detail.snapshots);
+        setLatestSnapshot(detail.run.summary ?? detail.snapshots[detail.snapshots.length - 1]);
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
     }
   }, [latestHistoryRun]);
 
@@ -167,11 +202,18 @@ export default function App() {
     let ws: WebSocket | null = null;
     let reconnectTimer: number | null = null;
     let disposed = false;
+    let hasConnectedOnce = false;
 
     const connectWs = () => {
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       ws = new WebSocket(`${proto}//${window.location.host}/ws`);
-      ws.onopen = () => setWsConnected(true);
+      ws.onopen = () => {
+        setWsConnected(true);
+        if (hasConnectedOnce) {
+          void refreshStatic();
+        }
+        hasConnectedOnce = true;
+      };
       ws.onclose = () => {
         setWsConnected(false);
         if (!disposed) {
@@ -213,7 +255,30 @@ export default function App() {
             });
           } else if (msg.type === 'packet_batch' && !pausedRef.current) {
             const batch = msg.payload as CapturedPacket[];
-            setPackets((prev) => [...batch.reverse(), ...prev].slice(0, 300));
+            const reversed = [...batch].reverse();
+            setPackets((prev) => [...reversed, ...prev].slice(0, 300));
+          } else if (msg.type === 'stub_telemetry') {
+            const incoming = msg.payload as StubTelemetrySnapshot;
+            setStubTelemetryError(false);
+            setMocks(incoming.instances);
+            setStubTelemetry((prev) => {
+              const prevHist = prev?.history ?? [];
+              const wasReset =
+                prev !== null &&
+                (incoming.totalReceived < prev.totalReceived ||
+                  (incoming.totalReceived === 0 &&
+                    incoming.peakInboundTps === 0 &&
+                    prev.peakInboundTps > 0));
+              if (wasReset) {
+                return { ...incoming, history: incoming.history };
+              }
+              const seen = new Set(prevHist.map((pt) => pt.timestamp));
+              const appended = incoming.history.filter((pt) => !seen.has(pt.timestamp));
+              return {
+                ...incoming,
+                history: [...prevHist, ...appended].slice(-120),
+              };
+            });
           }
         } catch {
           // ignore
@@ -227,7 +292,7 @@ export default function App() {
       if (reconnectTimer) clearTimeout(reconnectTimer);
       ws?.close();
     };
-  }, []);
+  }, [refreshStatic]);
 
   return (
     <ToastProvider>
@@ -275,10 +340,13 @@ export default function App() {
         {activeTab === 'mock' && (
           <MockGatewayPage
             mocks={mocks}
+            stubTelemetry={stubTelemetry}
+            telemetryUnavailable={stubTelemetryError && !stubTelemetry}
             inbox={inbox}
             moInbox={moInbox}
             onRefresh={() => {
               api.listMocks().then(setMocks).catch(() => {});
+              void refreshStubTelemetry();
               api.listMockInbox().then(setInbox).catch(() => {});
               api.listMoInbox().then(setMoInbox).catch(() => {});
             }}

@@ -218,14 +218,78 @@ export interface CapturedPacket {
   summary: string;
 }
 
+export type StubAuthMode = 'permissive' | 'strict';
+export type StubSubmitAction = 'accept' | 'reject' | 'timeout';
+export type StubReportAction = 'deliver' | 'fail' | 'drop';
+
+export interface StubSessionInfo {
+  sessionId: string;
+  remoteIp: string;
+  remotePort: number;
+  account: string;
+  authenticated: boolean;
+  connectedAt: string;
+  lastActiveAt: string;
+  receivedCount: number;
+  failedCount: number;
+}
+
+export interface StubAccount {
+  id: string;
+  instanceId: string; // '*' | mock instanceId | protocol
+  account: string;
+  password: string;
+  spId?: string;
+  maxConnections: number; // 0 = unlimited
+  allowedIps: string[]; // empty = any IP allowed
+  sgipCallbackHost?: string;
+  sgipCallbackPort?: number;
+  enabled: boolean;
+  description?: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface StubRule {
+  id: string;
+  name: string;
+  instanceId: string; // '*' | mock instanceId | protocol
+  priority: number; // lower = evaluated first
+  enabled: boolean;
+  phonePattern?: string; // exact, prefix*, or /regex/flags
+  contentKeyword?: string; // case-insensitive substring or /regex/flags
+  accountPattern?: string; // exact, prefix*, or /regex/flags
+  submitAction: StubSubmitAction;
+  submitErrorCode?: number;
+  submitDelayMs?: number;
+  submitDelayJitterMs?: number;
+  reportAction: StubReportAction;
+  reportStat?: string;
+  reportErrorCode?: number;
+  reportDelayMs?: number;
+  reportDelayJitterMs?: number;
+  hitCount?: number;
+  description?: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
 export interface MockGatewayConfig {
+  id?: string;
+  isBuiltin?: boolean;
   protocol: ProtocolType;
   name: string;
   host: string;
   port: number;
   enabled: boolean;
   running: boolean;
+  authMode?: StubAuthMode;
+  defaultSecret?: string;
+  performanceMode?: boolean;
   submitDelayMs: number;
+  submitDelayJitterMs?: number;
+  slowResponseRate?: number; // 0..1
+  slowResponseDelayMs?: number;
   submitFailRate: number; // 0..1
   submitErrorCode: number;
   reportDelayMs: number;
@@ -234,10 +298,20 @@ export interface MockGatewayConfig {
   maxTps: number; // 0 = unlimited
   sgipCallbackHost?: string;
   sgipCallbackPort?: number;
+  sgipCallbackPoolSize?: number;
+  maxWriteBufferBytes?: number;
   activeSessions: number;
   totalReceived: number;
   totalFailed: number;
   totalReportsSent: number;
+  totalThrottled?: number;
+  totalDropped?: number;
+  totalBackpressureDropped?: number;
+  inboundSubmitTps?: number;
+  outboundReportTps?: number;
+  workerIsolated?: boolean;
+  errorCodeCounts?: Record<string, number>;
+  sessions?: StubSessionInfo[];
   lastError?: string;
 }
 
@@ -389,4 +463,72 @@ export interface SingleSendResult {
   mockInboxItem?: MockInboxItem;
   exactMatch?: boolean;
   error?: string;
+}
+
+export type CarrierKey = 'cmcc' | 'cucc' | 'ctcc';
+
+export interface StubCarrierSummary {
+  carrier: CarrierKey;
+  label: string;
+  protocols: ProtocolType[];
+  runningInstances: number;
+  totalInstances: number;
+  activeSessions: number;
+  inboundSubmitTps: number;
+  outboundReportTps: number;
+  peakInboundTps: number;
+  totalReceived: number;
+  totalAccepted: number;
+  totalFailed: number;
+  totalThrottled: number;
+  totalDropped: number;
+  totalReportsSent: number;
+  acceptRatePct: number;
+  errorCodeCounts: Record<string, number>;
+}
+
+export interface StubTelemetryPoint {
+  timestamp: string;
+  timeLabel: string;
+  totalInboundTps: number;
+  totalOutboundReportTps: number;
+  totalSessions: number;
+  cmccInboundTps: number;
+  cuccInboundTps: number;
+  ctccInboundTps: number;
+  cmccReportTps: number;
+  cuccReportTps: number;
+  ctccReportTps: number;
+  perProtocol: Record<
+    ProtocolType,
+    { inboundTps: number; reportTps: number; sessions: number }
+  >;
+  perInstance: Record<
+    string,
+    { inboundTps: number; reportTps: number; sessions: number }
+  >;
+}
+
+export interface StubTelemetrySnapshot {
+  timestamp: string;
+  totalSessions: number;
+  runningInstances: number;
+  totalInstances: number;
+  totalInboundTps: number;
+  totalOutboundReportTps: number;
+  peakInboundTps: number;
+  totalReceived: number;
+  totalAccepted: number;
+  totalFailed: number;
+  totalReportsSent: number;
+  totalThrottled: number;
+  totalDropped: number;
+  acceptRatePct: number;
+  rulesCount: number;
+  totalRuleHits: number;
+  accountsCount: number;
+  errorCodeCounts: Record<string, number>;
+  carriers: StubCarrierSummary[];
+  instances: MockGatewayConfig[];
+  history: StubTelemetryPoint[];
 }

@@ -60,6 +60,7 @@ describe('Security, Concurrency & Robustness Verification', () => {
     appCtx = await createSmsLabApp({
       port: 0,
       dbPath: ':memory:',
+      mockHost: '127.0.0.1',
       basePortOffset: PORT_OFFSET,
       sgipCallbackPort: SGIP_CB_PORT,
     });

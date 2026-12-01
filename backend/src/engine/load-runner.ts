@@ -96,7 +96,7 @@ export class LoadRunner {
   }
 
   async stopRun(): Promise<void> {
-    if (!this.activeRun) return;
+    if (!this.activeRun && !this.starting) return;
     this.stopRequested = true;
     if (this.activeLoopPromise) {
       await this.activeLoopPromise;
@@ -108,6 +108,7 @@ export class LoadRunner {
       throw new Error('已有压测任务正在运行，请先停止后再启动新任务');
     }
     this.starting = true;
+    this.stopRequested = false;
     try {
 
     const allChannels = this.deps.db.listChannels();
@@ -170,6 +171,7 @@ export class LoadRunner {
           windowSize: config.windowSize || ch.windowSize || 32,
         };
         const clients: ISmsClient[] = [];
+        pools.push({ config: effectiveCfg, clients, rrIndex: 0 });
         for (let i = 0; i < connsPerChannel; i++) {
           const client = createSmsClient(effectiveCfg);
           client.onPacket = (pkt) => this.deps.packetCapture.record(pkt);
@@ -184,10 +186,9 @@ export class LoadRunner {
               rpt.destPhone
             );
           };
-          await client.connect();
           clients.push(client);
+          await client.connect();
         }
-        pools.push({ config: effectiveCfg, clients, rrIndex: 0 });
       }
     } catch (err) {
       for (const p of pools) {
@@ -196,6 +197,15 @@ export class LoadRunner {
         }
       }
       throw err;
+    }
+
+    if (this.stopRequested) {
+      for (const p of pools) {
+        for (const c of p.clients) {
+          await c.disconnect().catch(() => {});
+        }
+      }
+      throw new Error('压测任务在启动期间被中止');
     }
 
     this.deps.db.insertTestRun(runRecord);
@@ -333,12 +343,29 @@ export class LoadRunner {
           const primaryPhone = phones[0];
           const rawText = expandTemplate(pickContent(), seqCounter, primaryPhone);
           const refNum = refNumGen.next(primaryPhone, config.udhMode);
-          const split = prepareSmsSegments(rawText, {
-            encodingMode: config.encodingMode,
-            udhMode: config.udhMode,
-            normalizeCrlf: config.normalizeCrlf,
-            refNum,
-          });
+          let split: ReturnType<typeof prepareSmsSegments>;
+          try {
+            split = prepareSmsSegments(rawText, {
+              encodingMode: config.encodingMode,
+              udhMode: config.udhMode,
+              normalizeCrlf: config.normalizeCrlf,
+              refNum,
+            });
+          } catch (err) {
+            metrics.recordLogicalSent(pool.config.id);
+            metrics.recordPduDispatched(pool.config.id);
+            metrics.recordSubmitFailure(
+              pool.config.id,
+              pool.config.protocol,
+              'ENCODE_ERROR',
+              false,
+              {
+                phone: primaryPhone,
+                message: err instanceof Error ? err.message : String(err),
+              }
+            );
+            continue;
+          }
 
           let stopBatchForPduBudget = false;
           if (config.rateLimitUnit === 'pdu' && split.chunks.length > 1) {

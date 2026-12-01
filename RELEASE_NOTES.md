@@ -1,34 +1,49 @@
-# SMS-Lab v1.0.0 正式发布说明 (Release Notes)
+# SMS-Lab v1.1.0 正式发布说明 (Release Notes)
 
-**发布版本**：`v1.0.0`  
+**发布版本**：`v1.1.0`  
 **运行要求**：Node.js `v22.13+` / `v24+`（推荐使用 Node.js v24 LTS，零原生 C++ 编译依赖）  
-**构建入口**：`backend/dist/index.js`（已内嵌前端静态产物 `frontend/dist` 与共享编码库 `shared/dist`）
+**构建入口**：`backend/dist/index.js`（已内嵌前端静态产物 `frontend/dist`、Worker 线程模块 `backend/dist/mock/stub-worker.js` 与共享编码库 `shared/dist`）
 
 ---
 
-## 1. 版本定位与能力矩阵
+## 1. 版本亮点与能力矩阵
 
-`v1.0.0` 为 SMS-Lab 首个正式封版版本，提供覆盖中国三大运营商主流短信接入协议的压测、调试、仿真与运维审计全闭环能力：
+`v1.1.0` 在 `v1.0.0` 全链路短信压测平台基础上，正式交付 **企业级三大运营商协议挡板服务**、**总/分运营商实时监控大盘**、**全站明暗自适应示波器** 以及 **万级 TPS 挡板性能优化（含多核 Worker 线程隔离）**，并完成全项目深度代码审查与关键缺陷修复：
 
-| 能力域 | v1.0.0 交付能力 |
+| 能力域 | v1.1.0 交付能力 |
 | :--- | :--- |
-| **三大运营商协议栈** | 中国移动 CMPP 2.0 / 3.0、中国联通 SGIP 1.2（双向长连接与回调重建）、中国电信 SMGP 3.0（TLV + 10B 二进制 MsgID）；支持单包群发（1..100）、`+86` 规范化、扩展码后缀拼接 |
-| **编码与合规实验室** | `Auto` / `UCS-2` / `GB18030` / `GBK` / `ASCII`；6B / 7B UDH（UCS-2 偶对齐 132B）；商业计费条数估算；140B 分片刻度尺；12 套内置场景 + 自定义模板 CRUD + 一键全场景合规验收 |
-| **高并发压测引擎** | `constant` / `step` / `burst` / `fixed_count` 四模式；逻辑短信/s 与底层 PDU/s 双口径限速；运行中动态调速；方案保存/复用；号码池粘贴与 `.txt`/`.csv` 导入；SLA 自动熔断 + 失败留样 + 钉钉/企微/飞书/通用 Webhook |
-| **Mock 网关与 MO 仿真** | 4 协议开箱 Mock；热更新延迟、失败率、流控 `maxTps`；MT 收件箱（200 条）长短信重组；上行 MO 反向推送与长上行 UDH 重组 |
-| **审计、监控与报告** | 500 帧报文捕获、全字段/Hex 检索、按压测通道过滤与联动、JSON/TXT 导出；双报告对比与一键复压；JSON / CSV（防注入+BOM）/ 离线 HTML 导出；Prometheus `GET /metrics` |
-| **生产运维与容灾** | `node:sqlite` WAL 持久化与旧库自动迁移；`SIGINT`/`SIGTERM` 优雅停机；启动自动恢复宕机残留任务 (`recoverInterruptedRuns`)；`Dockerfile` 与 `docker-compose.yml` |
+| **三大运营商协议栈** | 中国移动 CMPP 2.0 / 3.0、中国联通 SGIP 1.2（双向长连接、多连接反向回调池与断链自愈）、中国电信 SMGP 3.0（TLV + 10B 二进制 MsgID）；严格帧长边界校验与多连接回调精确归属路由 |
+| **运营商挡板工作台** | 4 个内置端口默认 `0.0.0.0` 对外提供挡板服务；支持多端口自定义实例扩展、`SMS_LAB_MODE=stub` 纯挡板模式；**优先级规则引擎**（精确/前缀/安全正则手机号、关键词、账号，支持拒收/超时不回包/回执失败/丢弃回执/延迟抖动）；**SP 鉴权账号与 IP 白名单**（预置 4 组默认账号，支持 SGIP 多客户端独立回调路由） |
+| **分运营商挡板监控** | 1 秒相位锁定 TPS 采样 + 120 秒环形历史 + WebSocket `stub_telemetry` 实时推送；总监控示波器（总吞吐 / 三网对比 / 双图并排）+ 移动/联通/电信三网专属监控下钻（实例表、协议拆解曲线、错误码分布、外部 TCP 会话） |
+| **万级 TPS 挡板引擎** | $O(N)$ 零拷贝游标分帧 (`pushInto`)、10ms 分桶时间轮 (`DelayWheel`) + `socket.cork()` 批写、高速快解码与时间戳/MsgID 缓存、规则预编译索引、TCP 写缓冲背压保护 (`maxWriteBufferBytes`)、SGIP 回调连接池 (`sgipCallbackPoolSize`) 与可选 **`SMS_LAB_STUB_WORKERS=1` 多核 Worker 线程隔离** |
+| **明暗自适应监控主题** | 监控大盘、挡板监控示波器、抓包字段解码器与 Hex 转储、历史报告回放、场景实验室 Hex 与 API 代码块全面适配浅色/深色主题；吞吐图与分协议对比图升级 `<ComposedChart>` 确保目标线与拆解曲线准确渲染 |
+| **压测、审计与运维** | 4 模式压测曲线、SLA 熔断与 Webhook、500 帧抓包全链路检索与导出、双报告对比、JSON/CSV/HTML 离线报告、14 项 Prometheus `/metrics` 指标、`node:sqlite` WAL 无损迁移与跨平台离线打包 |
 
 ---
 
-## 2. 发布包产物清单与校验
+## 2. 实测性能基准 (`npm run bench:stub`)
 
-执行 `npm run release` 后，所有交付物统一生成在 `release/` 目录下：
+在同机本机环回环境下运行编译产物 `node backend/dist/scripts/bench-stub.js`（`performanceMode=ON`、`submitDelayMs=0`、`reportDelayMs=10`，**含完整 `SUBMIT_RESP` + 异步状态回执 `DELIVER`/`REPORT` + 客户端回执确认**）：
+
+| 协议 | 运行模式 | 发送总量 | 实测吞吐 (Submit & Report TPS) | 耗时 | Resp P50 / P95 / P99 |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| **CMPP 2.0** | `in-process`（单进程） | 20,000 | **38,378 TPS** | 521.1 ms | 28.66 / 44.77 / 54.14 ms |
+| **CMPP 2.0** | `worker-isolated`（Worker 隔离） | 20,000 | **65,816 TPS** | 303.9 ms | 182.29 / 249.19 / 250.01 ms |
+| **SMGP 3.0** | `in-process`（单进程） | 20,000 | **30,932 TPS** | 646.6 ms | 34.78 / 76.54 / 90.07 ms |
+| **SMGP 3.0** | `worker-isolated`（Worker 隔离） | 20,000 | **43,670 TPS** | 458.0 ms | 64.55 / 436.56 / 437.51 ms |
+| **SGIP 1.2** | `in-process`（双回调池） | 10,000 | **39,485 TPS** | 253.3 ms | 8.61 / 35.44 / 45.25 ms |
+| **SGIP 1.2** | `worker-isolated`（双回调池） | 10,000 | **39,676 TPS** | 252.0 ms | 40.00 / 80.09 / 80.94 ms |
+
+---
+
+## 3. 发布包产物清单与校验
+
+执行 `npm run release` 后，交付物统一生成在 `release/` 目录下：
 
 | 文件名 | 用途说明 |
 | :--- | :--- |
-| `sms-lab-v1.0.0.tar.gz` | Linux / macOS / Docker 离线独立部署包（仅包含编译产物与生产运行依赖，不含源码测试与开发依赖） |
-| `sms-lab-v1.0.0.zip` | Windows 服务器离线独立部署包（解压后双击 `start.bat` 或执行 `./start.ps1` 即刻启动） |
+| `sms-lab-v1.1.0.tar.gz` | Linux / macOS 离线独立部署包（内置可执行 `start.sh`，支持透传 `--stub-only --stub-workers` 参数） |
+| `sms-lab-v1.1.0.zip` | Windows 服务器离线独立部署包（解压后支持 `start.bat` / `start.ps1` 透传启动参数） |
 | `SHA256SUMS.txt` | 两个发布压缩包的 SHA-256 完整性校验摘要 |
 
 ### 完整性校验方法
@@ -40,23 +55,22 @@ sha256sum -c SHA256SUMS.txt
 
 **Windows PowerShell：**
 ```powershell
-Get-FileHash sms-lab-v1.0.0.zip -Algorithm SHA256
+Get-FileHash sms-lab-v1.1.0.zip -Algorithm SHA256
 Get-Content SHA256SUMS.txt
 ```
 
 ---
 
-## 3. 安全、协议与稳定性关键加固记录
+## 4. 全面代码审查关键修复摘要
 
-1. **CMPP SUBMIT 协议帧长严格对齐**：修正 CMPP 2.0 / 3.0 编码长度公式（`138 + 21*N + msgLen` / `163 + 32*N + msgLen`），消除尾部冗余零字节。
-2. **异步滑动窗口并发锁严控**：三网客户端全面引入同步 `windowReserved` 槽位预留，彻底消除突发 `Promise.all` 并发越过 `windowSize` 的竞态。
-3. **SGIP 并发监听与反向链路自愈**：`SgipCallbackServer.retain()` 并发去重防 `EADDRINUSE`，Mock 重启后反向回调连接自动重新 `BIND`。
-4. **SLA 误报消除与长短信流控平滑**：SLA 成功率分母改为已完成 PDU 数，防止在途报文造成假熔断；`DynamicRateLimiter` 限制负令牌深度并按群发人数精确追踪待回执计数。
-5. **全栈安全基线**：CSV 防公式注入、HTML 防 XSS 单引号转义、Webhook `http(s)://` 协议白名单、内置通道/模板 API 防删校验、畸形 JSON/TCP 帧优雅隔离、WebSocket 连接背压保护。
+1. **SGIP 多连接并发回调精确路由**：消除 `connectionsPerChannel > 1` 时的回执/MO/抓包重复放大问题。
+2. **SGIP 反向连接池健壮性**：修复对端提前关闭引起的 Promise 永久挂起、校验 `BIND_RESP` 结果码、停机彻底释放未完成握手套接字。
+3. **协议与规则引擎安全基线**：补齐三网快/全解码帧长越界校验、规则 `/regex/` ReDoS 静态拦截、`maxTps` 流控优先执行、内置通道/模板 API 防覆盖保护、Prometheus 多实例标签防重与转义。
+4. **Worker 与服务生命周期**：Worker RPC 串行化 + `epoch` 防陈旧遥测回写 + 超时保护；Express 5 兜底 JSON 错误中间件；`server.listen` 失败回滚与优雅停机即时释放保活连接。
+5. **前端渲染与状态可靠性**：修复 `<AreaChart>` 内 `<Line>` 不渲染、`<StrictMode>` 就地反转、WS 重连覆盖暂停状态、异步竞态取消与暗黑主题对比度问题。
 
 ---
 
-## 4. 升级兼容性说明
+## 5. 升级与兼容性
 
-- 针对已有旧版 SQLite 数据库文件（`backend/data/sms-lab.db`），服务首次启动时会自动执行 `ensureColumn()` 补齐 `channels.auto_prefix_86`、`channels.ext_code`、`test_runs.failed_samples_json` 列并创建 `test_plans` 表，保留全部已有通道、模板与历史压测报告。
-- 升级前仍建议按 [运维文档 (docs/OPERATIONS.md)](docs/OPERATIONS.md) 第 3.1 节执行在线热备份。
+从 `v1.0.0` 升级至 `v1.1.0` 时数据库表结构自动平滑迁移，请先阅读 [升级指南 (docs/UPGRADE.md)](docs/UPGRADE.md) 了解默认监听地址切换为 `0.0.0.0`、预置 SP 账号及 Prometheus 指标标签变化。

@@ -2,6 +2,8 @@ import {
   createContext,
   useCallback,
   useContext,
+  useEffect,
+  useRef,
   useState,
   type ReactNode,
 } from 'react';
@@ -27,17 +29,35 @@ let nextToastId = 1;
 
 export function ToastProvider({ children }: { children: ReactNode }) {
   const [items, setItems] = useState<ToastItem[]>([]);
+  const timersRef = useRef<Map<number, number>>(new Map());
+
+  useEffect(() => {
+    const timers = timersRef.current;
+    return () => {
+      for (const t of timers.values()) {
+        window.clearTimeout(t);
+      }
+      timers.clear();
+    };
+  }, []);
 
   const dismiss = useCallback((id: number) => {
+    const t = timersRef.current.get(id);
+    if (t !== undefined) {
+      window.clearTimeout(t);
+      timersRef.current.delete(id);
+    }
     setItems((prev) => prev.filter((item) => item.id !== id));
   }, []);
 
   const pushToast = useCallback((kind: ToastKind, message: string) => {
     const id = nextToastId++;
     setItems((prev) => [...prev.slice(-3), { id, kind, message }]);
-    window.setTimeout(() => {
+    const timerId = window.setTimeout(() => {
+      timersRef.current.delete(id);
       setItems((prev) => prev.filter((item) => item.id !== id));
     }, 3200);
+    timersRef.current.set(id, timerId);
   }, []);
 
   return (

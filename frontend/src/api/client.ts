@@ -15,6 +15,9 @@ import type {
   SingleSendRequest,
   SingleSendResult,
   SmsTemplate,
+  StubAccount,
+  StubRule,
+  StubTelemetrySnapshot,
   TestRunRecord,
   UdhMode,
 } from '@sms-lab/shared';
@@ -28,7 +31,16 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
     let msg = `HTTP ${res.status}`;
     try {
       const data = await res.json();
-      msg = typeof data.error === 'string' ? data.error : JSON.stringify(data.error ?? data);
+      if (typeof data.error === 'string') {
+        msg = data.error;
+      } else if (data.error?.fieldErrors) {
+        const parts = Object.entries(data.error.fieldErrors as Record<string, string[]>)
+          .filter(([, arr]) => Array.isArray(arr) && arr.length > 0)
+          .map(([k, arr]) => `${k}: ${arr.join(', ')}`);
+        msg = parts.length > 0 ? parts.join('；') : JSON.stringify(data.error);
+      } else {
+        msg = JSON.stringify(data.error ?? data);
+      }
     } catch {
       // ignore
     }
@@ -41,8 +53,17 @@ export const api = {
   health: () =>
     request<{
       ok: boolean;
+      version?: string;
+      mode?: 'full' | 'stub';
+      timestamp?: string;
       runningLoadTest: boolean;
-      mockGateways: Array<{ protocol: ProtocolType; running: boolean; port: number }>;
+      mockGateways: Array<{
+        id?: string;
+        protocol: ProtocolType;
+        running: boolean;
+        host?: string;
+        port: number;
+      }>;
     }>('/api/health'),
 
   // Channels
@@ -193,10 +214,120 @@ export const api = {
     request<MoMessageItem[]>(`/api/mo-inbox${protocol ? `?protocol=${protocol}` : ''}`),
   clearMoInbox: () => request<{ ok: boolean }>('/api/mo-inbox', { method: 'DELETE' }),
 
+  // Carrier Stub Instances, Accounts & Rule Engine
+  listStubInstances: () => request<MockGatewayConfig[]>('/api/stub/instances'),
+  createStubInstance: (body: {
+    id?: string;
+    protocol: ProtocolType;
+    name: string;
+    host?: string;
+    port: number;
+    enabled?: boolean;
+    authMode?: 'permissive' | 'strict';
+    defaultSecret?: string;
+    performanceMode?: boolean;
+    submitDelayMs?: number;
+    submitDelayJitterMs?: number;
+    slowResponseRate?: number;
+    slowResponseDelayMs?: number;
+    submitFailRate?: number;
+    submitErrorCode?: number;
+    reportDelayMs?: number;
+    reportFailRate?: number;
+    reportErrorStat?: string;
+    maxTps?: number;
+    sgipCallbackHost?: string;
+    sgipCallbackPort?: number;
+    sgipCallbackPoolSize?: number;
+    maxWriteBufferBytes?: number;
+  }) =>
+    request<MockGatewayConfig>('/api/stub/instances', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  updateStubInstance: (id: string, patch: Partial<MockGatewayConfig>) =>
+    request<MockGatewayConfig>(`/api/stub/instances/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    }),
+  deleteStubInstance: (id: string) =>
+    request<{ ok: boolean }>(`/api/stub/instances/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  startStubInstance: (id: string) =>
+    request<MockGatewayConfig>(`/api/stub/instances/${encodeURIComponent(id)}/start`, {
+      method: 'POST',
+    }),
+  stopStubInstance: (id: string) =>
+    request<MockGatewayConfig>(`/api/stub/instances/${encodeURIComponent(id)}/stop`, {
+      method: 'POST',
+    }),
+  resetStubStats: (id?: string) =>
+    request<{ ok: boolean }>(
+      id ? `/api/stub/instances/${encodeURIComponent(id)}/reset-stats` : '/api/stub/reset-stats',
+      { method: 'POST' }
+    ),
+  setStubBindHost: (host: string) =>
+    request<MockGatewayConfig[]>('/api/stub/bind-host', {
+      method: 'POST',
+      body: JSON.stringify({ host }),
+    }),
+  setStubPerformanceMode: (enabled: boolean) =>
+    request<MockGatewayConfig[]>('/api/stub/performance-mode', {
+      method: 'POST',
+      body: JSON.stringify({ enabled }),
+    }),
+  getStubTelemetry: () => request<StubTelemetrySnapshot>('/api/stub/telemetry'),
+  searchStubInbox: (params?: {
+    protocol?: ProtocolType;
+    phone?: string;
+    keyword?: string;
+    limit?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.protocol) qs.set('protocol', params.protocol);
+    if (params?.phone) qs.set('phone', params.phone);
+    if (params?.keyword) qs.set('keyword', params.keyword);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    return request<MockInboxItem[]>(`/api/stub/inbox/search?${qs.toString()}`);
+  },
+  listStubAccounts: () => request<StubAccount[]>('/api/stub/accounts'),
+  createStubAccount: (body: Omit<StubAccount, 'id' | 'createdAt' | 'updatedAt'>) =>
+    request<StubAccount>('/api/stub/accounts', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  updateStubAccount: (id: string, body: Omit<StubAccount, 'id' | 'createdAt' | 'updatedAt'>) =>
+    request<StubAccount>(`/api/stub/accounts/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  deleteStubAccount: (id: string) =>
+    request<{ ok: boolean }>(`/api/stub/accounts/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  listStubRules: () => request<StubRule[]>('/api/stub/rules'),
+  createStubRule: (body: Omit<StubRule, 'id' | 'hitCount' | 'createdAt' | 'updatedAt'>) =>
+    request<StubRule>('/api/stub/rules', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  updateStubRule: (id: string, body: Omit<StubRule, 'id' | 'hitCount' | 'createdAt' | 'updatedAt'>) =>
+    request<StubRule>(`/api/stub/rules/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  deleteStubRule: (id: string) =>
+    request<{ ok: boolean }>(`/api/stub/rules/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  resetStubRuleHits: () => request<{ ok: boolean }>('/api/stub/rules/reset-hits', { method: 'POST' }),
+
   // Packets
   listPackets: (params?: {
     protocol?: string;
     direction?: string;
+    source?: 'client' | 'mock';
     channelId?: string;
     channelIds?: string[];
     command?: string;
@@ -206,6 +337,7 @@ export const api = {
     const qs = new URLSearchParams();
     if (params?.protocol) qs.set('protocol', params.protocol);
     if (params?.direction) qs.set('direction', params.direction);
+    if (params?.source) qs.set('source', params.source);
     if (params?.channelId) qs.set('channelId', params.channelId);
     if (params?.channelIds && params.channelIds.length > 0) {
       qs.set('channelIds', params.channelIds.join(','));
@@ -220,6 +352,7 @@ export const api = {
     params?: {
       protocol?: string;
       direction?: string;
+      source?: 'client' | 'mock';
       channelId?: string;
       channelIds?: string[];
       command?: string;
@@ -229,6 +362,7 @@ export const api = {
     const qs = new URLSearchParams({ format });
     if (params?.protocol) qs.set('protocol', params.protocol);
     if (params?.direction) qs.set('direction', params.direction);
+    if (params?.source) qs.set('source', params.source);
     if (params?.channelId) qs.set('channelId', params.channelId);
     if (params?.channelIds && params.channelIds.length > 0) {
       qs.set('channelIds', params.channelIds.join(','));

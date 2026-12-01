@@ -1,33 +1,72 @@
 import type { LoadRunner } from '../engine/load-runner.js';
 import type { MockManager } from '../mock/mock-manager.js';
 
+function escapeLabelValue(val: string): string {
+  return val.replace(/\\/g, '\\\\').replace(/\n/g, '\\n').replace(/"/g, '\\"');
+}
+
 export function formatPrometheusMetrics(deps: {
   mockManager: MockManager;
   loadRunner: LoadRunner;
 }): string {
   const lines: string[] = [];
+  const statuses = deps.mockManager.getStatuses();
+  const stubLabels = (m: (typeof statuses)[number]) =>
+    `id="${escapeLabelValue(m.id ?? m.protocol)}",protocol="${escapeLabelValue(m.protocol)}",port="${m.port}"`;
 
   lines.push('# HELP sms_lab_mock_gateway_up Mock gateway running state (1=up, 0=down)');
   lines.push('# TYPE sms_lab_mock_gateway_up gauge');
-  for (const m of deps.mockManager.getStatuses()) {
-    lines.push(
-      `sms_lab_mock_gateway_up{protocol="${m.protocol}",port="${m.port}"} ${m.running ? 1 : 0}`
-    );
+  for (const m of statuses) {
+    lines.push(`sms_lab_mock_gateway_up{${stubLabels(m)}} ${m.running ? 1 : 0}`);
   }
 
   lines.push('# HELP sms_lab_mock_received_total Total MT PDUs received by mock gateway');
   lines.push('# TYPE sms_lab_mock_received_total counter');
-  for (const m of deps.mockManager.getStatuses()) {
-    lines.push(
-      `sms_lab_mock_received_total{protocol="${m.protocol}"} ${m.totalReceived}`
-    );
+  for (const m of statuses) {
+    lines.push(`sms_lab_mock_received_total{${stubLabels(m)}} ${m.totalReceived}`);
   }
 
   lines.push('# HELP sms_lab_mock_reports_sent_total Total delivery reports sent by mock gateway');
   lines.push('# TYPE sms_lab_mock_reports_sent_total counter');
-  for (const m of deps.mockManager.getStatuses()) {
+  for (const m of statuses) {
+    lines.push(`sms_lab_mock_reports_sent_total{${stubLabels(m)}} ${m.totalReportsSent}`);
+  }
+
+  lines.push('# HELP sms_lab_stub_inbound_submit_tps Current inbound SUBMIT TPS per stub instance');
+  lines.push('# TYPE sms_lab_stub_inbound_submit_tps gauge');
+  for (const m of statuses) {
+    lines.push(`sms_lab_stub_inbound_submit_tps{${stubLabels(m)}} ${m.inboundSubmitTps ?? 0}`);
+  }
+
+  lines.push('# HELP sms_lab_stub_outbound_report_tps Current outbound REPORT TPS per stub instance');
+  lines.push('# TYPE sms_lab_stub_outbound_report_tps gauge');
+  for (const m of statuses) {
+    lines.push(`sms_lab_stub_outbound_report_tps{${stubLabels(m)}} ${m.outboundReportTps ?? 0}`);
+  }
+
+  lines.push('# HELP sms_lab_stub_active_sessions Active client TCP sessions per stub instance');
+  lines.push('# TYPE sms_lab_stub_active_sessions gauge');
+  for (const m of statuses) {
+    lines.push(`sms_lab_stub_active_sessions{${stubLabels(m)}} ${m.activeSessions}`);
+  }
+
+  lines.push('# HELP sms_lab_stub_throttled_total Total throttled requests per stub instance');
+  lines.push('# TYPE sms_lab_stub_throttled_total counter');
+  for (const m of statuses) {
+    lines.push(`sms_lab_stub_throttled_total{${stubLabels(m)}} ${m.totalThrottled ?? 0}`);
+  }
+
+  lines.push('# HELP sms_lab_stub_dropped_total Total dropped timeout/report requests per stub instance');
+  lines.push('# TYPE sms_lab_stub_dropped_total counter');
+  for (const m of statuses) {
+    lines.push(`sms_lab_stub_dropped_total{${stubLabels(m)}} ${m.totalDropped ?? 0}`);
+  }
+
+  lines.push('# HELP sms_lab_stub_backpressure_dropped_total Total frames dropped due to TCP write buffer backpressure');
+  lines.push('# TYPE sms_lab_stub_backpressure_dropped_total counter');
+  for (const m of statuses) {
     lines.push(
-      `sms_lab_mock_reports_sent_total{protocol="${m.protocol}"} ${m.totalReportsSent}`
+      `sms_lab_stub_backpressure_dropped_total{${stubLabels(m)}} ${m.totalBackpressureDropped ?? 0}`
     );
   }
 

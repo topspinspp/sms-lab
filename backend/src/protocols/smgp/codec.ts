@@ -228,6 +228,9 @@ export function encodeSmgpLogin(params: {
 }
 
 export function decodeSmgpLogin(buf: Buffer): SmgpLoginMsg {
+  if (buf.length < 42) {
+    throw new Error(`Truncated SMGP_LOGIN frame: ${buf.length} < 42`);
+  }
   return {
     sequenceId: buf.readUInt32BE(8),
     clientId: readFixedString(buf, 12, 8),
@@ -323,12 +326,18 @@ export function decodeSmgpSubmit(buf: Buffer): SmgpSubmitMsg {
   const chargeTermId = readFixedString(buf, off, 21);
   off += 21;
   const destCount = buf.readUInt8(off++);
+  if (off + destCount * 21 + 9 > buf.length) {
+    throw new Error(`Truncated SMGP_SUBMIT destinations: buf=${buf.length}, destCount=${destCount}`);
+  }
   const destTermIds: string[] = [];
   for (let i = 0; i < destCount; i++) {
     destTermIds.push(readFixedString(buf, off, 21));
     off += 21;
   }
   const msgLen = buf.readUInt8(off++);
+  if (off + msgLen + 8 > buf.length) {
+    throw new Error(`Truncated SMGP_SUBMIT body: buf=${buf.length}, need=${off + msgLen + 8}`);
+  }
   const msgContent = Buffer.from(buf.subarray(off, off + msgLen));
   off += msgLen;
   const reserve = readFixedString(buf, off, 8);
@@ -353,6 +362,73 @@ export function decodeSmgpSubmit(buf: Buffer): SmgpSubmitMsg {
     msgContent,
     reserve,
     tlvs,
+  };
+}
+
+export interface SmgpSubmitFast {
+  sequenceId: number;
+  needReport: number;
+  msgFormat: number;
+  srcTermId: string;
+  destTermIds: string[];
+  udhi: number;
+  contentOffset: number;
+  contentLength: number;
+}
+
+/**
+ * Zero-copy fast decoder for SMGP 3.0 stub hot path.
+ * Avoids decoding billing/time strings and parses TP_UDHI TLV inline.
+ */
+export function decodeSmgpSubmitFast(buf: Buffer): SmgpSubmitFast {
+  if (buf.length < 126) {
+    throw new Error(`Truncated SMGP_SUBMIT frame: ${buf.length} < 126`);
+  }
+  const sequenceId = buf.readUInt32BE(8);
+  const needReport = buf.readUInt8(13);
+  const msgFormat = buf.readUInt8(39);
+  const srcTermId = readFixedString(buf, 74, 21);
+  let off = 116; // 74 + srcTermId(21) + chargeTermId(21)
+  const destCount = buf.readUInt8(off++);
+  if (off + destCount * 21 + 9 > buf.length) {
+    throw new Error(`Truncated SMGP_SUBMIT destinations: buf=${buf.length}, destCount=${destCount}`);
+  }
+  const destTermIds: string[] = [];
+  for (let i = 0; i < destCount; i++) {
+    destTermIds.push(readFixedString(buf, off, 21));
+    off += 21;
+  }
+  const contentLength = buf.readUInt8(off++);
+  const contentOffset = off;
+  if (contentOffset + contentLength + 8 > buf.length) {
+    throw new Error(
+      `Truncated SMGP_SUBMIT body: buf=${buf.length}, need=${contentOffset + contentLength + 8}`
+    );
+  }
+  off += contentLength + 8; // skip msgContent + reserve
+
+  let udhi = 0;
+  while (off + 4 <= buf.length) {
+    const tag = buf.readUInt16BE(off);
+    const len = buf.readUInt16BE(off + 2);
+    off += 4;
+    if (off + len > buf.length) break;
+    if (tag === SMGP_TLV_TAG.TP_UDHI && len >= 1) {
+      udhi = buf.readUInt8(off);
+      break;
+    }
+    off += len;
+  }
+
+  return {
+    sequenceId,
+    needReport,
+    msgFormat,
+    srcTermId,
+    destTermIds,
+    udhi,
+    contentOffset,
+    contentLength,
   };
 }
 
@@ -534,23 +610,36 @@ export function encodeSmgpEmptyBody(requestId: number, sequenceId: number): Buff
 }
 
 let smgpMsgSeq = 0;
+let cachedSmgpMinEpoch = -1;
+let cachedSmgpMm = 0;
+let cachedSmgpDd = 0;
+let cachedSmgpHh = 0;
+let cachedSmgpMi = 0;
 
 /**
  * Generate 10-byte BCD/binary SMGP MsgID:
  * [3B GW_Code(BCD/bytes)] + [4B MMDDHHMM(BCD)] + [3B Seq]
  */
 export function generateSmgpMsgId(gwCode = 1): Buffer {
-  const now = new Date();
-  const toBcd = (n: number) => (((Math.floor(n / 10) % 10) << 4) | (n % 10)) & 0xff;
+  const minEpoch = Math.floor(Date.now() / 60000);
+  if (minEpoch !== cachedSmgpMinEpoch) {
+    const now = new Date(minEpoch * 60000);
+    const toBcd = (n: number) => (((Math.floor(n / 10) % 10) << 4) | (n % 10)) & 0xff;
+    cachedSmgpMinEpoch = minEpoch;
+    cachedSmgpMm = toBcd(now.getMonth() + 1);
+    cachedSmgpDd = toBcd(now.getDate());
+    cachedSmgpHh = toBcd(now.getHours());
+    cachedSmgpMi = toBcd(now.getMinutes());
+  }
   smgpMsgSeq = (smgpMsgSeq + 1) & 0xffffff;
-  const buf = Buffer.alloc(10);
+  const buf = Buffer.allocUnsafe(10);
   buf.writeUInt8((gwCode >> 16) & 0xff, 0);
   buf.writeUInt8((gwCode >> 8) & 0xff, 1);
   buf.writeUInt8(gwCode & 0xff, 2);
-  buf.writeUInt8(toBcd(now.getMonth() + 1), 3);
-  buf.writeUInt8(toBcd(now.getDate()), 4);
-  buf.writeUInt8(toBcd(now.getHours()), 5);
-  buf.writeUInt8(toBcd(now.getMinutes()), 6);
+  buf.writeUInt8(cachedSmgpMm, 3);
+  buf.writeUInt8(cachedSmgpDd, 4);
+  buf.writeUInt8(cachedSmgpHh, 5);
+  buf.writeUInt8(cachedSmgpMi, 6);
   buf.writeUInt8((smgpMsgSeq >> 16) & 0xff, 7);
   buf.writeUInt8((smgpMsgSeq >> 8) & 0xff, 8);
   buf.writeUInt8(smgpMsgSeq & 0xff, 9);

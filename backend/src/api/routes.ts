@@ -1,11 +1,17 @@
 import crypto from 'node:crypto';
 import express, { type Router } from 'express';
 import { z } from 'zod';
-import type { LoadTestPlan, ProtocolType } from '@sms-lab/shared';
+import type {
+  LoadTestPlan,
+  ProtocolType,
+  StubAccount,
+  StubRule,
+} from '@sms-lab/shared';
 import type { SmsLabDatabase } from '../db/database.js';
 import type { LoadRunner } from '../engine/load-runner.js';
 import type { PacketCaptureBuffer } from '../engine/packet-capture.js';
 import type { MockManager } from '../mock/mock-manager.js';
+import { isSafeRegexPattern } from '../mock/stub-engine.js';
 import { prepareSmsSegments } from '../protocols/codec-helper.js';
 import {
   exportRunAsCsv,
@@ -50,7 +56,7 @@ const TemplateSchema = z.object({
     'boundary',
     'mixed',
   ]),
-  content: z.string().min(1),
+  content: z.string().min(1).max(16000),
   encodingMode: EncodingSchema.default('auto'),
   udhMode: UdhSchema.default('6byte'),
   description: z.string().default(''),
@@ -83,7 +89,7 @@ const LoadTestSchema = z.object({
       z.object({
         templateId: z.string(),
         weight: z.number().min(1).default(1),
-        customContent: z.string().optional(),
+        customContent: z.string().max(16000).optional(),
       })
     )
     .min(1),
@@ -132,6 +138,7 @@ export function createApiRouter(deps: {
   packetCapture: PacketCaptureBuffer;
   loadRunner: LoadRunner;
   version?: string;
+  mode?: 'full' | 'stub';
 }): Router {
   const router = express.Router();
 
@@ -139,11 +146,14 @@ export function createApiRouter(deps: {
     res.json({
       ok: true,
       version: deps.version ?? 'unknown',
+      mode: deps.mode ?? 'full',
       timestamp: new Date().toISOString(),
       runningLoadTest: deps.loadRunner.isRunning(),
       mockGateways: deps.mockManager.getStatuses().map((m) => ({
+        id: m.id,
         protocol: m.protocol,
         running: m.running,
+        host: m.host,
         port: m.port,
       })),
     });
@@ -161,7 +171,11 @@ export function createApiRouter(deps: {
       return;
     }
     const id = parsed.data.id ?? `ch-${crypto.randomBytes(4).toString('hex')}`;
-    const saved = deps.db.upsertChannel({ ...parsed.data, id });
+    if (parsed.data.id && deps.db.getChannel(parsed.data.id)) {
+      res.status(409).json({ error: `通道 ID "${parsed.data.id}" 已存在` });
+      return;
+    }
+    const saved = deps.db.upsertChannel({ ...parsed.data, id, isBuiltinMock: false });
     res.status(201).json(saved);
   });
 
@@ -179,6 +193,7 @@ export function createApiRouter(deps: {
     const saved = deps.db.upsertChannel({
       ...parsed.data,
       id: req.params.id,
+      isBuiltinMock: existing.isBuiltinMock,
       createdAt: existing.createdAt,
     });
     res.json(saved);
@@ -220,6 +235,10 @@ export function createApiRouter(deps: {
       return;
     }
     const id = parsed.data.id ?? `tpl-${crypto.randomBytes(4).toString('hex')}`;
+    if (parsed.data.id && deps.db.listTemplates().some((t) => t.id === parsed.data.id)) {
+      res.status(409).json({ error: `模板 ID "${parsed.data.id}" 已存在` });
+      return;
+    }
     const saved = deps.db.upsertTemplate({ ...parsed.data, id, isBuiltin: false });
     res.status(201).json(saved);
   });
@@ -497,26 +516,36 @@ export function createApiRouter(deps: {
     res.json(cfg);
   });
 
+  const StubInstancePatchSchema = z.object({
+    name: z.string().min(1).optional(),
+    host: z.string().min(1).optional(),
+    port: z.number().int().min(1).max(65535).optional(),
+    authMode: z.enum(['permissive', 'strict']).optional(),
+    defaultSecret: z.string().max(64).optional(),
+    performanceMode: z.boolean().optional(),
+    submitDelayMs: z.number().int().min(0).max(10000).optional(),
+    submitDelayJitterMs: z.number().int().min(0).max(5000).optional(),
+    slowResponseRate: z.number().min(0).max(1).optional(),
+    slowResponseDelayMs: z.number().int().min(0).max(15000).optional(),
+    submitFailRate: z.number().min(0).max(1).optional(),
+    submitErrorCode: z.number().int().min(0).max(255).optional(),
+    reportDelayMs: z.number().int().min(0).max(30000).optional(),
+    reportFailRate: z.number().min(0).max(1).optional(),
+    reportErrorStat: z.string().max(7).optional(),
+    maxTps: z.number().int().min(0).max(1000000).optional(),
+    sgipCallbackHost: z.string().optional(),
+    sgipCallbackPort: z.number().int().min(0).max(65535).optional(),
+    sgipCallbackPoolSize: z.number().int().min(1).max(16).optional(),
+    maxWriteBufferBytes: z.number().int().min(0).max(134217728).optional(),
+  });
+
   router.put('/mock/:protocol', async (req, res) => {
     const parsed = ProtocolSchema.safeParse(req.params.protocol);
     if (!parsed.success) {
       res.status(400).json({ error: '不支持的协议' });
       return;
     }
-    const patchSchema = z.object({
-      host: z.string().optional(),
-      port: z.number().int().min(1).max(65535).optional(),
-      submitDelayMs: z.number().int().min(0).max(10000).optional(),
-      submitFailRate: z.number().min(0).max(1).optional(),
-      submitErrorCode: z.number().int().min(0).max(255).optional(),
-      reportDelayMs: z.number().int().min(0).max(30000).optional(),
-      reportFailRate: z.number().min(0).max(1).optional(),
-      reportErrorStat: z.string().max(7).optional(),
-      maxTps: z.number().int().min(0).max(100000).optional(),
-      sgipCallbackHost: z.string().optional(),
-      sgipCallbackPort: z.number().int().min(1).max(65535).optional(),
-    });
-    const bodyParsed = patchSchema.safeParse(req.body);
+    const bodyParsed = StubInstancePatchSchema.safeParse(req.body);
     if (!bodyParsed.success) {
       res.status(400).json({ error: bodyParsed.error.flatten() });
       return;
@@ -527,6 +556,272 @@ export function createApiRouter(deps: {
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
     }
+  });
+
+  // Carrier Stub Service Management (/api/stub/*)
+  router.get('/stub/instances', (_req, res) => {
+    res.json(deps.mockManager.getStatuses());
+  });
+
+  router.post('/stub/instances', async (req, res) => {
+    const schema = z.object({
+      id: z.string().min(1).optional(),
+      protocol: ProtocolSchema,
+      name: z.string().min(1),
+      host: z.string().min(1).default('0.0.0.0'),
+      port: z.number().int().min(1).max(65535),
+      enabled: z.boolean().default(true),
+      authMode: z.enum(['permissive', 'strict']).default('permissive'),
+      defaultSecret: z.string().max(64).default('mock-secret'),
+      performanceMode: z.boolean().default(false),
+      submitDelayMs: z.number().int().min(0).max(10000).default(5),
+      submitDelayJitterMs: z.number().int().min(0).max(5000).default(0),
+      slowResponseRate: z.number().min(0).max(1).default(0),
+      slowResponseDelayMs: z.number().int().min(0).max(15000).default(0),
+      submitFailRate: z.number().min(0).max(1).default(0),
+      submitErrorCode: z.number().int().min(0).max(255).optional(),
+      reportDelayMs: z.number().int().min(0).max(30000).default(60),
+      reportFailRate: z.number().min(0).max(1).default(0),
+      reportErrorStat: z.string().max(7).default('UNDELIV'),
+      maxTps: z.number().int().min(0).max(1000000).default(0),
+      sgipCallbackHost: z.string().optional(),
+      sgipCallbackPort: z.number().int().min(0).max(65535).optional(),
+      sgipCallbackPoolSize: z.number().int().min(1).max(16).optional(),
+      maxWriteBufferBytes: z.number().int().min(0).max(134217728).optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.flatten() });
+      return;
+    }
+    try {
+      const created = await deps.mockManager.createInstance(parsed.data);
+      res.status(201).json(created);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  router.put('/stub/instances/:id', async (req, res) => {
+    const parsed = StubInstancePatchSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.flatten() });
+      return;
+    }
+    try {
+      const updated = await deps.mockManager.updateInstance(req.params.id, parsed.data);
+      res.json(updated);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(msg.includes('Unknown') ? 404 : 400).json({ error: msg });
+    }
+  });
+
+  router.delete('/stub/instances/:id', async (req, res) => {
+    try {
+      const ok = await deps.mockManager.deleteInstance(req.params.id);
+      if (!ok) {
+        res.status(404).json({ error: '挡板实例不存在' });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  router.post('/stub/instances/:id/start', async (req, res) => {
+    try {
+      res.json(await deps.mockManager.startInstance(req.params.id));
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  router.post('/stub/instances/:id/stop', async (req, res) => {
+    try {
+      res.json(await deps.mockManager.stopInstance(req.params.id));
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  router.post('/stub/instances/:id/reset-stats', (req, res) => {
+    deps.mockManager.resetStats(req.params.id);
+    res.json({ ok: true });
+  });
+
+  router.post('/stub/reset-stats', (_req, res) => {
+    deps.mockManager.resetStats();
+    res.json({ ok: true });
+  });
+
+  router.post('/stub/bind-host', async (req, res) => {
+    const schema = z.object({ host: z.string().min(1) });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.flatten() });
+      return;
+    }
+    try {
+      const list = await deps.mockManager.setAllBindHost(parsed.data.host.trim());
+      res.json(list);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  router.post('/stub/performance-mode', (req, res) => {
+    const schema = z.object({ enabled: z.boolean() });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.flatten() });
+      return;
+    }
+    res.json(deps.mockManager.setAllPerformanceMode(parsed.data.enabled));
+  });
+
+  router.get('/stub/telemetry', (_req, res) => {
+    res.json(deps.mockManager.getTelemetry());
+  });
+
+  const StubAccountSchema = z.object({
+    id: z.string().min(1).optional(),
+    instanceId: z.string().min(1).default('*'),
+    account: z.string().min(1).max(32),
+    password: z.string().max(64).default(''),
+    spId: z.string().max(32).optional(),
+    maxConnections: z.number().int().min(0).max(512).default(0),
+    allowedIps: z.array(z.string().min(1)).default([]),
+    sgipCallbackHost: z.string().optional(),
+    sgipCallbackPort: z.number().int().min(0).max(65535).optional(),
+    enabled: z.boolean().default(true),
+    description: z.string().max(200).optional(),
+  });
+
+  router.get('/stub/accounts', (_req, res) => {
+    res.json(deps.mockManager.listAccounts());
+  });
+
+  router.post('/stub/accounts', (req, res) => {
+    const parsed = StubAccountSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.flatten() });
+      return;
+    }
+    const id = parsed.data.id ?? `acc-${crypto.randomBytes(4).toString('hex')}`;
+    const saved = deps.mockManager.upsertAccount({ ...parsed.data, id } as StubAccount);
+    res.status(201).json(saved);
+  });
+
+  router.put('/stub/accounts/:id', (req, res) => {
+    const parsed = StubAccountSchema.safeParse({ ...req.body, id: req.params.id });
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.flatten() });
+      return;
+    }
+    const existing = deps.mockManager.listAccounts().find((a) => a.id === req.params.id);
+    if (!existing) {
+      res.status(404).json({ error: 'SP 账号不存在' });
+      return;
+    }
+    const saved = deps.mockManager.upsertAccount({
+      ...parsed.data,
+      id: req.params.id,
+      createdAt: existing.createdAt,
+    } as StubAccount);
+    res.json(saved);
+  });
+
+  router.delete('/stub/accounts/:id', (req, res) => {
+    res.json({ ok: deps.mockManager.deleteAccount(req.params.id) });
+  });
+
+  const safePatternField = (maxLen: number) =>
+    z
+      .string()
+      .max(maxLen)
+      .refine((v) => isSafeRegexPattern(v), '无效或不安全的正则表达式（禁止嵌套量词、反向引用或超长正则）')
+      .optional();
+
+  const StubRuleSchema = z.object({
+    id: z.string().min(1).optional(),
+    name: z.string().min(1),
+    instanceId: z.string().min(1).default('*'),
+    priority: z.number().int().min(1).max(10000).default(100),
+    enabled: z.boolean().default(true),
+    phonePattern: safePatternField(120),
+    contentKeyword: safePatternField(200),
+    accountPattern: safePatternField(120),
+    submitAction: z.enum(['accept', 'reject', 'timeout']).default('accept'),
+    submitErrorCode: z.number().int().min(0).max(255).optional(),
+    submitDelayMs: z.number().int().min(0).max(10000).optional(),
+    submitDelayJitterMs: z.number().int().min(0).max(5000).optional(),
+    reportAction: z.enum(['deliver', 'fail', 'drop']).default('deliver'),
+    reportStat: z.string().max(7).optional(),
+    reportErrorCode: z.number().int().min(0).max(255).optional(),
+    reportDelayMs: z.number().int().min(0).max(30000).optional(),
+    reportDelayJitterMs: z.number().int().min(0).max(5000).optional(),
+    description: z.string().max(200).optional(),
+  });
+
+  router.get('/stub/rules', (_req, res) => {
+    res.json(deps.mockManager.listRules());
+  });
+
+  router.post('/stub/rules', (req, res) => {
+    const parsed = StubRuleSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.flatten() });
+      return;
+    }
+    const id = parsed.data.id ?? `rule-${crypto.randomBytes(4).toString('hex')}`;
+    const saved = deps.mockManager.upsertRule({ ...parsed.data, id } as StubRule);
+    res.status(201).json(saved);
+  });
+
+  router.put('/stub/rules/:id', (req, res) => {
+    const parsed = StubRuleSchema.safeParse({ ...req.body, id: req.params.id });
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.flatten() });
+      return;
+    }
+    const existing = deps.mockManager.listRules().find((r) => r.id === req.params.id);
+    if (!existing) {
+      res.status(404).json({ error: '挡板规则不存在' });
+      return;
+    }
+    const saved = deps.mockManager.upsertRule({
+      ...parsed.data,
+      id: req.params.id,
+      createdAt: existing.createdAt,
+    } as StubRule);
+    res.json(saved);
+  });
+
+  router.delete('/stub/rules/:id', (req, res) => {
+    res.json({ ok: deps.mockManager.deleteRule(req.params.id) });
+  });
+
+  router.post('/stub/rules/reset-hits', (_req, res) => {
+    deps.mockManager.resetRuleHits();
+    res.json({ ok: true });
+  });
+
+  router.get('/stub/inbox/search', (req, res) => {
+    let protocol: ProtocolType | undefined;
+    if (req.query.protocol !== undefined && String(req.query.protocol) !== '') {
+      const protoCheck = ProtocolSchema.safeParse(String(req.query.protocol));
+      if (!protoCheck.success) {
+        res.status(400).json({ error: '不支持的协议参数' });
+        return;
+      }
+      protocol = protoCheck.data;
+    }
+    const phone = req.query.phone ? String(req.query.phone) : undefined;
+    const keyword = req.query.keyword ? String(req.query.keyword) : undefined;
+    const limit = parseBoundedLimit(req.query.limit, 100);
+    res.json(deps.mockManager.searchInbox({ protocol, phone, keyword, limit }));
   });
 
   router.get('/mock/inbox', (req, res) => {
@@ -548,7 +843,7 @@ export function createApiRouter(deps: {
     const bodySchema = z.object({
       srcPhone: z.string().min(3),
       destId: z.string().min(1).default('10690000'),
-      content: z.string().min(1),
+      content: z.string().min(1).max(16000),
       encodingMode: EncodingSchema.default('auto'),
       udhMode: UdhSchema.default('6byte'),
     });

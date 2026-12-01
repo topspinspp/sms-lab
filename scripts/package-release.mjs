@@ -74,6 +74,8 @@ function main() {
         description: rootPkg.description,
         scripts: {
           start: 'node backend/dist/index.js',
+          'start:stub': 'node backend/dist/index.js --stub-only --stub-workers',
+          'bench:stub': 'node backend/dist/scripts/bench-stub.js',
         },
       },
       null,
@@ -111,8 +113,8 @@ function main() {
     });
   }
 
-  // 4. Copy docs, container configs, and release notes
-  for (const docFile of ['README.md', 'CHANGELOG.md', 'RELEASE_NOTES.md', 'Dockerfile', 'docker-compose.yml', '.dockerignore']) {
+  // 4. Copy docs and release notes
+  for (const docFile of ['README.md', 'CHANGELOG.md', 'RELEASE_NOTES.md']) {
     const src = path.join(rootDir, docFile);
     if (fs.existsSync(src)) {
       fs.copyFileSync(src, path.join(stageDir, docFile));
@@ -122,7 +124,7 @@ function main() {
     copyTreeFiltered(path.join(rootDir, 'docs'), path.join(stageDir, 'docs'));
   }
 
-  // 5. Cross-platform launcher scripts
+  // 5. Cross-platform launcher scripts (forward CLI flags like --stub-only --stub-workers)
   fs.writeFileSync(
     path.join(stageDir, 'start.bat'),
     [
@@ -137,7 +139,7 @@ function main() {
       'if "%PORT%"=="" set PORT=3100',
       'if "%SMS_LAB_DB_PATH%"=="" set SMS_LAB_DB_PATH=%~dp0backend\\data\\sms-lab.db',
       'echo [SMS-Lab] Starting server on http://127.0.0.1:%PORT%',
-      'node backend/dist/index.js',
+      'node backend/dist/index.js %*',
       '',
     ].join('\r\n'),
     'utf8'
@@ -152,14 +154,15 @@ function main() {
       'if (-not $env:PORT) { $env:PORT = "3100" }',
       'if (-not $env:SMS_LAB_DB_PATH) { $env:SMS_LAB_DB_PATH = Join-Path $Root "backend\\data\\sms-lab.db" }',
       'Write-Host "[SMS-Lab] Starting server on http://127.0.0.1:$($env:PORT)" -ForegroundColor Cyan',
-      'node backend/dist/index.js',
+      'node backend/dist/index.js @args',
       '',
     ].join('\r\n'),
     'utf8'
   );
 
+  const startShPath = path.join(stageDir, 'start.sh');
   fs.writeFileSync(
-    path.join(stageDir, 'start.sh'),
+    startShPath,
     [
       '#!/usr/bin/env sh',
       'set -eu',
@@ -168,11 +171,16 @@ function main() {
       'export PORT="${PORT:-3100}"',
       'export SMS_LAB_DB_PATH="${SMS_LAB_DB_PATH:-$DIR/backend/data/sms-lab.db}"',
       'echo "[SMS-Lab] Starting server on http://127.0.0.1:${PORT}"',
-      'exec node backend/dist/index.js',
+      'exec node backend/dist/index.js "$@"',
       '',
     ].join('\n'),
     'utf8'
   );
+  try {
+    fs.chmodSync(startShPath, 0o755);
+  } catch {
+    // Ignore chmod errors on non-POSIX filesystems
+  }
 
   // 6. Write release manifest
   const buildInfo = {
@@ -199,7 +207,24 @@ function main() {
   fs.rmSync(zipPath, { force: true });
 
   execFileSync('tar', ['-czf', tgzName, '-C', releaseDir, releaseName], { cwd: releaseDir });
-  execFileSync('tar', ['-a', '-cf', zipName, '-C', releaseDir, releaseName], { cwd: releaseDir });
+  if (process.platform === 'win32') {
+    execFileSync('tar', ['-a', '-cf', zipName, '-C', releaseDir, releaseName], { cwd: releaseDir });
+  } else {
+    try {
+      execFileSync('zip', ['-rq', zipName, releaseName], { cwd: releaseDir });
+    } catch {
+      execFileSync(
+        'python3',
+        [
+          '-c',
+          'import os, sys, zipfile; root, out = sys.argv[1], sys.argv[2]; z = zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED); [z.write(os.path.join(dp, f)) for dp, _, fs in os.walk(root) for f in fs]; z.close()',
+          releaseName,
+          zipName,
+        ],
+        { cwd: releaseDir }
+      );
+    }
+  }
 
   const tgzSum = sha256File(tgzPath);
   const zipSum = sha256File(zipPath);

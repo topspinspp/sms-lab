@@ -1,0 +1,992 @@
+import { useMemo, useState } from 'react';
+import type {
+  CarrierKey,
+  MockGatewayConfig,
+  StubCarrierSummary,
+  StubTelemetryPoint,
+  StubTelemetrySnapshot,
+} from '@sms-lab/shared';
+import {
+  Activity,
+  AlertTriangle,
+  ArrowRight,
+  ChevronDown,
+  ChevronUp,
+  Layers,
+  ShieldCheck,
+  Users,
+} from 'lucide-react';
+import {
+  Area,
+  AreaChart,
+  CartesianGrid,
+  ComposedChart,
+  Legend,
+  Line,
+  LineChart,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
+import { ProtocolBadge } from './StatusBadge.tsx';
+
+type MonitorScope = 'all' | CarrierKey;
+type AllChartMode = 'total' | 'carriers' | 'split';
+
+const CARRIER_UI: Record<
+  CarrierKey,
+  {
+    shortLabel: string;
+    color: string;
+    scopeLineColor: string;
+    protocolText: string;
+  }
+> = {
+  cmcc: {
+    shortLabel: '中国移动 CMPP',
+    color: '#0284C7',
+    scopeLineColor: 'var(--scope-cmcc)',
+    protocolText: 'CMPP 2.0 / 3.0',
+  },
+  cucc: {
+    shortLabel: '中国联通 SGIP',
+    color: '#E11D48',
+    scopeLineColor: 'var(--scope-cucc)',
+    protocolText: 'SGIP 1.2',
+  },
+  ctcc: {
+    shortLabel: '中国电信 SMGP',
+    color: '#059669',
+    scopeLineColor: 'var(--scope-ctcc)',
+    protocolText: 'SMGP 3.0',
+  },
+};
+
+function protocolCarrier(proto: MockGatewayConfig['protocol']): CarrierKey {
+  if (proto === 'sgip12') return 'cucc';
+  if (proto === 'smgp3') return 'ctcc';
+  return 'cmcc';
+}
+
+function buildFallbackTelemetry(
+  mocks: MockGatewayConfig[],
+  rulesCount: number,
+  accountsCount: number
+): StubTelemetrySnapshot {
+  const buckets: Record<CarrierKey, MockGatewayConfig[]> = { cmcc: [], cucc: [], ctcc: [] };
+  const errMap: Record<string, number> = {};
+  let totalSessions = 0;
+  let runningInstances = 0;
+  let totalInboundTps = 0;
+  let totalOutboundReportTps = 0;
+  let totalReceived = 0;
+  let totalFailed = 0;
+  let totalReportsSent = 0;
+  let totalThrottled = 0;
+  let totalDropped = 0;
+
+  for (const m of mocks) {
+    if (m.running) runningInstances++;
+    totalSessions += m.activeSessions;
+    totalInboundTps += m.inboundSubmitTps ?? 0;
+    totalOutboundReportTps += m.outboundReportTps ?? 0;
+    totalReceived += m.totalReceived;
+    totalFailed += m.totalFailed;
+    totalReportsSent += m.totalReportsSent;
+    totalThrottled += m.totalThrottled ?? 0;
+    totalDropped += m.totalDropped ?? 0;
+    for (const [k, v] of Object.entries(m.errorCodeCounts ?? {})) {
+      errMap[k] = (errMap[k] ?? 0) + v;
+    }
+    buckets[protocolCarrier(m.protocol)].push(m);
+  }
+
+  const totalAccepted = Math.max(0, totalReceived - totalFailed);
+  const metaList: Array<{ carrier: CarrierKey; label: string; protocols: MockGatewayConfig['protocol'][] }> = [
+    { carrier: 'cmcc', label: '中国移动 (CMPP)', protocols: ['cmpp2', 'cmpp3'] },
+    { carrier: 'cucc', label: '中国联通 (SGIP)', protocols: ['sgip12'] },
+    { carrier: 'ctcc', label: '中国电信 (SMGP)', protocols: ['smgp3'] },
+  ];
+
+  const carriers: StubCarrierSummary[] = metaList.map((meta) => {
+    const list = buckets[meta.carrier];
+    let rx = 0;
+    let fail = 0;
+    let inTps = 0;
+    let rptTps = 0;
+    let sess = 0;
+    let running = 0;
+    let throttled = 0;
+    let dropped = 0;
+    let rpts = 0;
+    const cErr: Record<string, number> = {};
+    for (const m of list) {
+      if (m.running) running++;
+      sess += m.activeSessions;
+      inTps += m.inboundSubmitTps ?? 0;
+      rptTps += m.outboundReportTps ?? 0;
+      rx += m.totalReceived;
+      fail += m.totalFailed;
+      throttled += m.totalThrottled ?? 0;
+      dropped += m.totalDropped ?? 0;
+      rpts += m.totalReportsSent;
+      for (const [k, v] of Object.entries(m.errorCodeCounts ?? {})) {
+        cErr[k] = (cErr[k] ?? 0) + v;
+      }
+    }
+    const acc = Math.max(0, rx - fail);
+    return {
+      carrier: meta.carrier,
+      label: meta.label,
+      protocols: meta.protocols,
+      runningInstances: running,
+      totalInstances: list.length,
+      activeSessions: sess,
+      inboundSubmitTps: inTps,
+      outboundReportTps: rptTps,
+      peakInboundTps: inTps,
+      totalReceived: rx,
+      totalAccepted: acc,
+      totalFailed: fail,
+      totalThrottled: throttled,
+      totalDropped: dropped,
+      totalReportsSent: rpts,
+      acceptRatePct: rx > 0 ? Number(((acc / rx) * 100).toFixed(2)) : 100,
+      errorCodeCounts: cErr,
+    };
+  });
+
+  const perProtocol: StubTelemetryPoint['perProtocol'] = {
+    cmpp2: { inboundTps: 0, reportTps: 0, sessions: 0 },
+    cmpp3: { inboundTps: 0, reportTps: 0, sessions: 0 },
+    sgip12: { inboundTps: 0, reportTps: 0, sessions: 0 },
+    smgp3: { inboundTps: 0, reportTps: 0, sessions: 0 },
+  };
+  for (const m of mocks) {
+    perProtocol[m.protocol].inboundTps += m.inboundSubmitTps ?? 0;
+    perProtocol[m.protocol].reportTps += m.outboundReportTps ?? 0;
+    perProtocol[m.protocol].sessions += m.activeSessions;
+  }
+
+  const now = new Date();
+  const pt: StubTelemetryPoint = {
+    timestamp: now.toISOString(),
+    timeLabel: now.toLocaleTimeString('zh-CN', { hour12: false }),
+    totalInboundTps,
+    totalOutboundReportTps,
+    totalSessions,
+    cmccInboundTps: carriers[0].inboundSubmitTps,
+    cuccInboundTps: carriers[1].inboundSubmitTps,
+    ctccInboundTps: carriers[2].inboundSubmitTps,
+    cmccReportTps: carriers[0].outboundReportTps,
+    cuccReportTps: carriers[1].outboundReportTps,
+    ctccReportTps: carriers[2].outboundReportTps,
+    perProtocol,
+    perInstance: {},
+  };
+
+  return {
+    timestamp: pt.timestamp,
+    totalSessions,
+    runningInstances,
+    totalInstances: mocks.length,
+    totalInboundTps,
+    totalOutboundReportTps,
+    peakInboundTps: totalInboundTps,
+    totalReceived,
+    totalAccepted,
+    totalFailed,
+    totalReportsSent,
+    totalThrottled,
+    totalDropped,
+    acceptRatePct:
+      totalReceived > 0 ? Number(((totalAccepted / totalReceived) * 100).toFixed(2)) : 100,
+    rulesCount,
+    totalRuleHits: 0,
+    accountsCount,
+    errorCodeCounts: errMap,
+    carriers,
+    instances: mocks,
+    history: [pt],
+  };
+}
+
+function ErrorCodeList({
+  counts,
+  emptyText,
+}: {
+  counts: Record<string, number>;
+  emptyText: string;
+}) {
+  const entries = Object.entries(counts).sort((a, b) => b[1] - a[1]);
+  const total = entries.reduce((acc, [, v]) => acc + v, 0);
+
+  if (entries.length === 0) {
+    return (
+      <div className="flex h-36 flex-col items-center justify-center text-center text-xs text-ink-3">
+        <ShieldCheck className="mb-1.5 h-5 w-5 text-ok" />
+        <span>{emptyText}</span>
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-2.5 p-4">
+      {entries.map(([code, count]) => {
+        const pct = total > 0 ? Math.round((count / total) * 100) : 0;
+        return (
+          <div key={code} className="space-y-1 text-xs">
+            <div className="flex items-center justify-between font-mono tabular-nums">
+              <span className="font-medium text-ink">{code}</span>
+              <span className="text-danger">
+                {count} 次 ({pct}%)
+              </span>
+            </div>
+            <div className="h-1.5 overflow-hidden rounded-full bg-well">
+              <div
+                className="h-full bg-danger transition-all"
+                style={{ width: `${Math.max(4, pct)}%` }}
+              />
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+export function StubMonitorPanel({
+  telemetry,
+  telemetryUnavailable = false,
+  mocks,
+  rulesCount,
+  accountsCount,
+}: {
+  telemetry: StubTelemetrySnapshot | null;
+  telemetryUnavailable?: boolean;
+  mocks: MockGatewayConfig[];
+  rulesCount: number;
+  accountsCount: number;
+}) {
+  const [scope, setScope] = useState<MonitorScope>('all');
+  const [chartMode, setChartMode] = useState<AllChartMode>('total');
+  const [collapsed, setCollapsed] = useState(false);
+
+  const data = useMemo(
+    () => telemetry ?? buildFallbackTelemetry(mocks, rulesCount, accountsCount),
+    [telemetry, mocks, rulesCount, accountsCount]
+  );
+
+  const chartSeries = useMemo(() => {
+    const pts = data.history.length > 0 ? data.history : buildFallbackTelemetry(mocks, rulesCount, accountsCount).history;
+    return pts.map((p) => ({
+      t: p.timeLabel,
+      totalIn: p.totalInboundTps,
+      totalRpt: p.totalOutboundReportTps,
+      cmccIn: p.cmccInboundTps,
+      cuccIn: p.cuccInboundTps,
+      ctccIn: p.ctccInboundTps,
+      cmccRpt: p.cmccReportTps,
+      cuccRpt: p.cuccReportTps,
+      ctccRpt: p.ctccReportTps,
+      cmpp2In: p.perProtocol?.cmpp2?.inboundTps ?? 0,
+      cmpp3In: p.perProtocol?.cmpp3?.inboundTps ?? 0,
+    }));
+  }, [data.history, mocks, rulesCount, accountsCount]);
+
+  const activeCarrier: StubCarrierSummary | null =
+    scope === 'all' ? null : data.carriers.find((c) => c.carrier === scope) ?? null;
+
+  const scopedInstances = useMemo(() => {
+    const list = data.instances.length > 0 ? data.instances : mocks;
+    if (scope === 'all') return list;
+    return list.filter((m) => protocolCarrier(m.protocol) === scope);
+  }, [data.instances, mocks, scope]);
+
+  const activeSessionsList = useMemo(() => {
+    const rows: Array<{
+      instanceId: string;
+      instanceName: string;
+      protocol: MockGatewayConfig['protocol'];
+      port: number;
+      sessionId: string;
+      remoteIp: string;
+      remotePort: number;
+      account: string;
+      authenticated: boolean;
+      receivedCount: number;
+      failedCount: number;
+    }> = [];
+    for (const inst of scopedInstances) {
+      for (const s of inst.sessions ?? []) {
+        rows.push({
+          instanceId: inst.id ?? inst.protocol,
+          instanceName: inst.name,
+          protocol: inst.protocol,
+          port: inst.port,
+          sessionId: s.sessionId,
+          remoteIp: s.remoteIp,
+          remotePort: s.remotePort,
+          account: s.account,
+          authenticated: s.authenticated,
+          receivedCount: s.receivedCount,
+          failedCount: s.failedCount,
+        });
+      }
+    }
+    return rows;
+  }, [scopedInstances]);
+
+  const scopedErrorCounts =
+    scope === 'all' ? data.errorCodeCounts : activeCarrier?.errorCodeCounts ?? {};
+
+  return (
+    <section
+      aria-label="运营商挡板监控面板"
+      className="space-y-4 rounded-[10px] border border-line bg-panel p-4 shadow-panel"
+    >
+      {/* Scope Switcher Bar */}
+      {telemetryUnavailable && (
+        <div className="flex items-center gap-2 rounded-[6px] border border-warn/40 bg-warn/10 px-3 py-2 text-xs text-warn">
+          <AlertTriangle className="h-4 w-4 shrink-0" />
+          <span>
+            未检测到新版挡板遥测接口 (/api/stub/telemetry)，若本地后端仍运行旧进程，请重启后端服务 (npm start) 后刷新页面。
+          </span>
+        </div>
+      )}
+
+      <div className="flex flex-wrap items-center justify-between gap-2.5">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setScope('all')}
+            className={`inline-flex h-8 items-center gap-1.5 rounded-[5px] border px-3 text-xs font-medium transition-colors ${
+              scope === 'all'
+                ? 'border-brand bg-brand text-white'
+                : 'border-line bg-bench text-ink-2 hover:border-brand hover:text-ink'
+            }`}
+          >
+            <Activity className="h-3.5 w-3.5" />
+            <span>总监控面板</span>
+            <span
+              className={`rounded px-1.5 py-0.5 font-mono text-[10px] tabular-nums ${
+                scope === 'all' ? 'bg-white/20 text-white' : 'bg-well text-ink-2'
+              }`}
+            >
+              {data.totalInboundTps}/s
+            </span>
+          </button>
+
+          {data.carriers.map((c) => {
+            const ui = CARRIER_UI[c.carrier];
+            const active = scope === c.carrier;
+            return (
+              <button
+                key={c.carrier}
+                type="button"
+                onClick={() => setScope(c.carrier)}
+                className={`inline-flex h-8 items-center gap-1.5 rounded-[5px] border px-3 text-xs font-medium transition-colors ${
+                  active
+                    ? 'border-brand bg-brand text-white'
+                    : 'border-line bg-bench text-ink-2 hover:border-line-strong hover:text-ink'
+                }`}
+              >
+                <span
+                  className="h-2 w-2 rounded-full"
+                  style={{ backgroundColor: active ? '#ffffff' : ui.color }}
+                />
+                <span>{ui.shortLabel}</span>
+                <span
+                  className={`rounded px-1.5 py-0.5 font-mono text-[10px] tabular-nums ${
+                    active ? 'bg-white/20 text-white' : 'bg-well text-ink-3'
+                  }`}
+                >
+                  {c.inboundSubmitTps}/s
+                </span>
+              </button>
+            );
+          })}
+        </div>
+
+        <button
+          type="button"
+          onClick={() => setCollapsed((v) => !v)}
+          className="inline-flex h-8 items-center gap-1 rounded-[5px] border border-line bg-bench px-2.5 text-xs text-ink-2 hover:text-ink"
+        >
+          {collapsed ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronUp className="h-3.5 w-3.5" />}
+          <span>{collapsed ? '展开监控波形' : '收起监控面板'}</span>
+        </button>
+      </div>
+
+      {!collapsed && (
+        <>
+          {/* Theme-aware Oscilloscope */}
+          <div className="scope-surface overflow-hidden rounded-[8px] border border-scope-line bg-scope text-scope-ink">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-scope-line bg-scope-bar px-4 py-2.5">
+              <div className="flex flex-wrap items-center gap-3">
+                <span className="text-xs font-semibold text-scope-ink">
+                  {scope === 'all'
+                    ? '三网运营商挡板总吞吐示波器'
+                    : `${activeCarrier?.label ?? ''} 专属运行监控`}
+                </span>
+                <span className="rounded-[4px] border border-scope-line bg-scope px-2 py-0.5 font-mono text-[11px] text-scope-ink-2 tabular-nums">
+                  {scope === 'all'
+                    ? `在线实例 ${data.runningInstances}/${data.totalInstances}`
+                    : `在线实例 ${activeCarrier?.runningInstances ?? 0}/${activeCarrier?.totalInstances ?? 0} · ${CARRIER_UI[scope].protocolText}`}
+                </span>
+                <span className="font-mono text-[11px] text-scope-ink-3 tabular-nums">
+                  采样窗口 {chartSeries.length}s
+                </span>
+              </div>
+
+              {scope === 'all' && (
+                <div className="flex items-center rounded-[5px] border border-scope-line bg-scope p-0.5 text-xs">
+                  {(
+                    [
+                      { id: 'total', label: '总吞吐波形' },
+                      { id: 'carriers', label: '三网对比' },
+                      { id: 'split', label: '双图并排' },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setChartMode(opt.id)}
+                      className={`rounded-[4px] px-2.5 py-1 font-medium transition-colors ${
+                        chartMode === opt.id
+                          ? 'bg-scope-pill text-scope-ink'
+                          : 'text-scope-ink-3 hover:text-scope-ink'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_310px]">
+              {/* Left Chart Area */}
+              <div className="min-w-0 p-4">
+                {scope === 'all' ? (
+                  <div
+                    className={`grid gap-4 ${
+                      chartMode === 'split' ? 'grid-cols-1 xl:grid-cols-2' : 'grid-cols-1'
+                    }`}
+                  >
+                    {(chartMode === 'total' || chartMode === 'split') && (
+                      <div className="h-[244px] rounded-[6px] border border-scope-line bg-scope-canvas p-2">
+                        <ResponsiveContainer width="100%" height="100%">
+                          <AreaChart data={chartSeries}>
+                            <defs>
+                              <linearGradient id="stubTotalInGrad" x1="0" y1="0" x2="0" y2="1">
+                                <stop offset="5%" stopColor="var(--scope-sky)" stopOpacity={0.3} />
+                                <stop offset="95%" stopColor="var(--scope-sky)" stopOpacity={0} />
+                              </linearGradient>
+                            </defs>
+                            <CartesianGrid strokeDasharray="2 4" stroke="var(--scope-grid)" />
+                            <XAxis dataKey="t" stroke="var(--scope-axis)" fontSize={11} />
+                            <YAxis stroke="var(--scope-axis)" fontSize={11} />
+                            <Tooltip
+                              contentStyle={{
+                                backgroundColor: 'var(--scope-tooltip-bg)',
+                                borderColor: 'var(--scope-tooltip-border)',
+                                borderRadius: '6px',
+                                fontSize: '12px',
+                                color: 'var(--scope-tooltip-ink)',
+                              }}
+                            />
+                            <Legend wrapperStyle={{ fontSize: '11px' }} />
+                            <Area
+                              type="monotone"
+                              dataKey="totalIn"
+                              name="总入站 SUBMIT/s"
+                              stroke="var(--scope-sky)"
+                              fill="url(#stubTotalInGrad)"
+                              strokeWidth={2}
+                              isAnimationActive={false}
+                            />
+                            <Area
+                              type="monotone"
+                              dataKey="totalRpt"
+                              name="总出站 REPORT/s"
+                              stroke="var(--scope-ok)"
+                              fill="transparent"
+                              strokeWidth={1.8}
+                              isAnimationActive={false}
+                            />
+                          </AreaChart>
+                        </ResponsiveContainer>
+                      </div>
+                    )}
+
+                    {(chartMode === 'carriers' || chartMode === 'split') && (
+                      <div className="h-[244px] rounded-[6px] border border-scope-line bg-scope-canvas p-2">
+                        <ResponsiveContainer width="100%" height="100%">
+                          <LineChart data={chartSeries}>
+                            <CartesianGrid strokeDasharray="2 4" stroke="var(--scope-grid)" />
+                            <XAxis dataKey="t" stroke="var(--scope-axis)" fontSize={11} />
+                            <YAxis stroke="var(--scope-axis)" fontSize={11} />
+                            <Tooltip
+                              contentStyle={{
+                                backgroundColor: 'var(--scope-tooltip-bg)',
+                                borderColor: 'var(--scope-tooltip-border)',
+                                borderRadius: '6px',
+                                fontSize: '12px',
+                                color: 'var(--scope-tooltip-ink)',
+                              }}
+                            />
+                            <Legend wrapperStyle={{ fontSize: '11px' }} />
+                            <Line
+                              type="monotone"
+                              dataKey="cmccIn"
+                              name="移动 CMPP 入站/s"
+                              stroke="var(--scope-cmcc)"
+                              dot={false}
+                              strokeWidth={2}
+                              isAnimationActive={false}
+                            />
+                            <Line
+                              type="monotone"
+                              dataKey="cuccIn"
+                              name="联通 SGIP 入站/s"
+                              stroke="var(--scope-cucc)"
+                              dot={false}
+                              strokeWidth={2}
+                              isAnimationActive={false}
+                            />
+                            <Line
+                              type="monotone"
+                              dataKey="ctccIn"
+                              name="电信 SMGP 入站/s"
+                              stroke="var(--scope-ctcc)"
+                              dot={false}
+                              strokeWidth={2}
+                              isAnimationActive={false}
+                            />
+                          </LineChart>
+                        </ResponsiveContainer>
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="h-[244px] rounded-[6px] border border-scope-line bg-scope-canvas p-2">
+                    <ResponsiveContainer width="100%" height="100%">
+                      <ComposedChart data={chartSeries}>
+                        <defs>
+                          <linearGradient id="stubCarrierGrad" x1="0" y1="0" x2="0" y2="1">
+                            <stop
+                              offset="5%"
+                              stopColor={CARRIER_UI[scope].scopeLineColor}
+                              stopOpacity={0.3}
+                            />
+                            <stop
+                              offset="95%"
+                              stopColor={CARRIER_UI[scope].scopeLineColor}
+                              stopOpacity={0}
+                            />
+                          </linearGradient>
+                        </defs>
+                        <CartesianGrid strokeDasharray="2 4" stroke="var(--scope-grid)" />
+                        <XAxis dataKey="t" stroke="var(--scope-axis)" fontSize={11} />
+                        <YAxis stroke="var(--scope-axis)" fontSize={11} />
+                        <Tooltip
+                          contentStyle={{
+                            backgroundColor: 'var(--scope-tooltip-bg)',
+                            borderColor: 'var(--scope-tooltip-border)',
+                            borderRadius: '6px',
+                            fontSize: '12px',
+                            color: 'var(--scope-tooltip-ink)',
+                          }}
+                        />
+                        <Legend wrapperStyle={{ fontSize: '11px' }} />
+                        <Area
+                          type="monotone"
+                          dataKey={
+                            scope === 'cmcc' ? 'cmccIn' : scope === 'cucc' ? 'cuccIn' : 'ctccIn'
+                          }
+                          name={`${CARRIER_UI[scope].shortLabel} 入站/s`}
+                          stroke={CARRIER_UI[scope].scopeLineColor}
+                          fill="url(#stubCarrierGrad)"
+                          strokeWidth={2.2}
+                          isAnimationActive={false}
+                        />
+                        <Area
+                          type="monotone"
+                          dataKey={
+                            scope === 'cmcc' ? 'cmccRpt' : scope === 'cucc' ? 'cuccRpt' : 'ctccRpt'
+                          }
+                          name="出站回执/s"
+                          stroke="var(--scope-warn)"
+                          fill="transparent"
+                          strokeWidth={1.8}
+                          isAnimationActive={false}
+                        />
+                        {scope === 'cmcc' && (
+                          <>
+                            <Line
+                              type="monotone"
+                              dataKey="cmpp2In"
+                              name="CMPP 2.0/s"
+                              stroke="var(--accent-brand)"
+                              strokeDasharray="3 3"
+                              dot={false}
+                              isAnimationActive={false}
+                            />
+                            <Line
+                              type="monotone"
+                              dataKey="cmpp3In"
+                              name="CMPP 3.0/s"
+                              stroke="var(--scope-violet)"
+                              strokeDasharray="3 3"
+                              dot={false}
+                              isAnimationActive={false}
+                            />
+                          </>
+                        )}
+                      </ComposedChart>
+                    </ResponsiveContainer>
+                  </div>
+                )}
+              </div>
+
+              {/* Right Telemetry Bay */}
+              <div className="flex flex-col justify-between gap-3 border-t border-scope-line bg-scope-bar p-4 lg:border-t-0 lg:border-l">
+                <div className="grid grid-cols-2 gap-3 text-xs">
+                  <div className="rounded-[6px] border border-scope-line bg-scope p-2.5">
+                    <div className="text-[11px] text-scope-ink-3">实时入站 SUBMIT</div>
+                    <div className="mt-1 font-mono text-lg font-semibold text-scope-sky tabular-nums">
+                      {scope === 'all'
+                        ? data.totalInboundTps
+                        : activeCarrier?.inboundSubmitTps ?? 0}
+                      <span className="ml-1 text-[11px] font-normal text-scope-ink-3">/s</span>
+                    </div>
+                  </div>
+                  <div className="rounded-[6px] border border-scope-line bg-scope p-2.5">
+                    <div className="text-[11px] text-scope-ink-3">峰值入站 Peak</div>
+                    <div className="mt-1 font-mono text-lg font-semibold text-scope-warn tabular-nums">
+                      {scope === 'all'
+                        ? data.peakInboundTps
+                        : activeCarrier?.peakInboundTps ?? 0}
+                      <span className="ml-1 text-[11px] font-normal text-scope-ink-3">/s</span>
+                    </div>
+                  </div>
+                  <div className="rounded-[6px] border border-scope-line bg-scope p-2.5">
+                    <div className="text-[11px] text-scope-ink-3">出站回执 REPORT</div>
+                    <div className="mt-1 font-mono text-lg font-semibold text-scope-ok tabular-nums">
+                      {scope === 'all'
+                        ? data.totalOutboundReportTps
+                        : activeCarrier?.outboundReportTps ?? 0}
+                      <span className="ml-1 text-[11px] font-normal text-scope-ink-3">/s</span>
+                    </div>
+                  </div>
+                  <div className="rounded-[6px] border border-scope-line bg-scope p-2.5">
+                    <div className="text-[11px] text-scope-ink-3">受理成功率</div>
+                    <div className="mt-1 font-mono text-lg font-semibold text-scope-ink tabular-nums">
+                      {scope === 'all'
+                        ? data.acceptRatePct
+                        : activeCarrier?.acceptRatePct ?? 100}
+                      %
+                    </div>
+                  </div>
+                </div>
+
+                <dl className="divide-y divide-scope-line rounded-[6px] border border-scope-line bg-scope px-3 text-xs tabular-nums">
+                  <div className="flex items-center justify-between py-2">
+                    <dt className="text-scope-ink-3">外部客户端连接</dt>
+                    <dd className="font-mono font-semibold text-scope-ink">
+                      {scope === 'all' ? data.totalSessions : activeCarrier?.activeSessions ?? 0}{' '}
+                      会话
+                    </dd>
+                  </div>
+                  <div className="flex items-center justify-between py-2">
+                    <dt className="text-scope-ink-3">累计接收 / 异常</dt>
+                    <dd className="font-mono">
+                      <span className="text-scope-ok">
+                        {scope === 'all' ? data.totalReceived : activeCarrier?.totalReceived ?? 0}
+                      </span>
+                      <span className="mx-1 text-scope-ink-3">/</span>
+                      <span className="text-scope-danger">
+                        {scope === 'all' ? data.totalFailed : activeCarrier?.totalFailed ?? 0}
+                      </span>
+                    </dd>
+                  </div>
+                  <div className="flex items-center justify-between py-2">
+                    <dt className="text-scope-ink-3">流控触发 / 超时丢弃</dt>
+                    <dd className="font-mono text-scope-ink-2">
+                      {scope === 'all'
+                        ? `${data.totalThrottled} / ${data.totalDropped}`
+                        : `${activeCarrier?.totalThrottled ?? 0} / ${activeCarrier?.totalDropped ?? 0}`}
+                    </dd>
+                  </div>
+                  <div className="flex items-center justify-between py-2">
+                    <dt className="text-scope-ink-3">规则引擎 / SP 账号</dt>
+                    <dd className="font-mono text-scope-ink-2">
+                      {data.rulesCount} 规则 ({data.totalRuleHits} 命中) · {data.accountsCount} 账号
+                    </dd>
+                  </div>
+                </dl>
+              </div>
+            </div>
+          </div>
+
+          {/* All-Carrier Overview: 3-Carrier Matrix Cards */}
+          {scope === 'all' && (
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+              {data.carriers.map((c) => {
+                const ui = CARRIER_UI[c.carrier];
+                const sparkKey =
+                  c.carrier === 'cmcc' ? 'cmccIn' : c.carrier === 'cucc' ? 'cuccIn' : 'ctccIn';
+                return (
+                  <div
+                    key={c.carrier}
+                    className="rounded-[8px] border border-line bg-bench p-4 space-y-3"
+                    style={{ borderTopWidth: '3px', borderTopColor: ui.color }}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <div className="text-sm font-semibold text-ink">{c.label}</div>
+                        <div className="font-mono text-[11px] text-ink-3">{ui.protocolText}</div>
+                      </div>
+                      <span
+                        className={`rounded-[4px] border px-2 py-0.5 font-mono text-[11px] font-medium tabular-nums ${
+                          c.runningInstances > 0
+                            ? 'border-ok/35 bg-ok/10 text-ok'
+                            : 'border-line bg-panel text-ink-3'
+                        }`}
+                      >
+                        在线 {c.runningInstances}/{c.totalInstances}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-3 divide-x divide-line rounded-[6px] border border-line bg-panel py-2 text-center font-mono tabular-nums">
+                      <div>
+                        <div className="text-[10px] text-ink-3">入站 TPS</div>
+                        <div className="text-sm font-semibold text-brand">
+                          {c.inboundSubmitTps}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-[10px] text-ink-3">峰值 Peak</div>
+                        <div className="text-sm font-semibold text-ink">{c.peakInboundTps}</div>
+                      </div>
+                      <div>
+                        <div className="text-[10px] text-ink-3">回执 TPS</div>
+                        <div className="text-sm font-semibold text-ok">{c.outboundReportTps}</div>
+                      </div>
+                    </div>
+
+                    {/* Mini Sparkline */}
+                    <div className="h-[64px] rounded-[6px] border border-line bg-panel px-1.5 py-1">
+                      <ResponsiveContainer width="100%" height="100%">
+                        <AreaChart data={chartSeries}>
+                          <Area
+                            type="monotone"
+                            dataKey={sparkKey}
+                            stroke={ui.color}
+                            fill={ui.color}
+                            fillOpacity={0.14}
+                            strokeWidth={1.6}
+                            isAnimationActive={false}
+                          />
+                        </AreaChart>
+                      </ResponsiveContainer>
+                    </div>
+
+                    <div className="space-y-1.5 text-xs">
+                      <div className="flex items-center justify-between font-mono tabular-nums">
+                        <span className="text-ink-3">受理率 {c.acceptRatePct}%</span>
+                        <span className="text-ink-2">
+                          收 {c.totalReceived} / 拒 {c.totalFailed} / 会话 {c.activeSessions}
+                        </span>
+                      </div>
+                      <div className="h-1.5 overflow-hidden rounded-full bg-well">
+                        <div
+                          className="h-full transition-all"
+                          style={{
+                            width: `${Math.min(100, Math.max(0, c.acceptRatePct))}%`,
+                            backgroundColor: ui.color,
+                          }}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="flex items-center justify-between border-t border-line pt-2.5 text-xs">
+                      <span className="font-mono text-[11px] text-ink-3 tabular-nums">
+                        流控 {c.totalThrottled} · 丢弃 {c.totalDropped} · 回执 {c.totalReportsSent}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setScope(c.carrier)}
+                        className="inline-flex items-center gap-1 font-medium text-brand hover:underline"
+                      >
+                        <span>进入专属监控</span>
+                        <ArrowRight className="h-3 w-3" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Single-Carrier Instance Breakdown Table */}
+          {scope !== 'all' && (
+            <div className="overflow-hidden rounded-[8px] border border-line bg-bench">
+              <div className="flex items-center justify-between border-b border-line px-4 py-2.5">
+                <div className="flex items-center gap-2 text-xs font-semibold text-ink">
+                  <Layers className="h-3.5 w-3.5 text-brand" />
+                  <span>{activeCarrier?.label} 分端口实例监控明细</span>
+                </div>
+                <span className="font-mono text-[11px] text-ink-3">
+                  共 {scopedInstances.length} 个挡板端口
+                </span>
+              </div>
+              <div className="overflow-x-auto bg-panel">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-line bg-bench text-ink-2">
+                    <tr>
+                      <th className="py-2 pl-4 pr-2 font-medium">协议</th>
+                      <th className="px-2 py-2 font-medium">实例名称</th>
+                      <th className="px-2 py-2 font-medium">监听端点</th>
+                      <th className="px-2 py-2 font-medium">运行模式</th>
+                      <th className="px-2 py-2 font-medium">会话</th>
+                      <th className="px-2 py-2 font-medium">入站 / 回执 TPS</th>
+                      <th className="px-2 py-2 font-medium">累计收/拒/回执</th>
+                      <th className="py-2 pl-2 pr-4 text-right font-medium">状态</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-line font-mono tabular-nums">
+                    {scopedInstances.map((inst) => (
+                      <tr key={inst.id ?? inst.protocol} className="hover:bg-hover">
+                        <td className="py-2.5 pl-4 pr-2">
+                          <ProtocolBadge protocol={inst.protocol} />
+                        </td>
+                        <td className="px-2 py-2.5 font-sans font-medium text-ink">
+                          {inst.name}
+                        </td>
+                        <td className="px-2 py-2.5 text-ink-2">
+                          {inst.host}:{inst.port}
+                        </td>
+                        <td className="px-2 py-2.5 font-sans text-[11px] text-ink-2">
+                          {inst.authMode === 'strict' ? '严格鉴权' : '宽松放行'} ·{' '}
+                          {inst.performanceMode ? '高速模式' : '全抓包'}
+                        </td>
+                        <td className="px-2 py-2.5 font-semibold text-brand">
+                          {inst.activeSessions}
+                        </td>
+                        <td className="px-2 py-2.5">
+                          <span className="text-brand">{inst.inboundSubmitTps ?? 0}</span>
+                          <span className="mx-1 text-ink-3">/</span>
+                          <span className="text-ok">{inst.outboundReportTps ?? 0}</span>
+                        </td>
+                        <td className="px-2 py-2.5 text-ink-2">
+                          {inst.totalReceived} /{' '}
+                          <span className="text-danger">{inst.totalFailed}</span> /{' '}
+                          {inst.totalReportsSent}
+                        </td>
+                        <td className="py-2.5 pl-2 pr-4 text-right font-sans">
+                          <span
+                            className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${
+                              inst.running
+                                ? 'bg-ok/12 text-ok'
+                                : 'bg-well text-ink-3'
+                            }`}
+                          >
+                            {inst.running ? '运行中' : '已停止'}
+                          </span>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {/* Diagnostics Bottom Row: Error Code Distribution + Active External Client Sessions */}
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+            <div className="overflow-hidden rounded-[8px] border border-line bg-bench">
+              <div className="flex items-center justify-between border-b border-line px-4 py-2.5">
+                <div className="flex items-center gap-2 text-xs font-semibold text-ink">
+                  <AlertTriangle className="h-3.5 w-3.5 text-warn" />
+                  <span>
+                    {scope === 'all'
+                      ? '全局挡板错误码与拒绝分布'
+                      : `${activeCarrier?.label ?? ''} 错误码分布`}
+                  </span>
+                </div>
+                <span className="font-mono text-[11px] text-ink-3 tabular-nums">
+                  {Object.keys(scopedErrorCounts).length} 类
+                </span>
+              </div>
+              <div className="bg-panel">
+                <ErrorCodeList
+                  counts={scopedErrorCounts}
+                  emptyText="当前周期未触发拒收、流控或鉴权失败错误码"
+                />
+              </div>
+            </div>
+
+            <div className="overflow-hidden rounded-[8px] border border-line bg-bench">
+              <div className="flex items-center justify-between border-b border-line px-4 py-2.5">
+                <div className="flex items-center gap-2 text-xs font-semibold text-ink">
+                  <Users className="h-3.5 w-3.5 text-brand" />
+                  <span>
+                    {scope === 'all'
+                      ? '活跃外部客户端 TCP 会话'
+                      : `${activeCarrier?.label ?? ''} 接入客户端会话`}
+                  </span>
+                </div>
+                <span className="font-mono text-[11px] text-ink-3 tabular-nums">
+                  {activeSessionsList.length} 条连接
+                </span>
+              </div>
+              <div className="max-h-52 overflow-y-auto bg-panel">
+                {activeSessionsList.length === 0 ? (
+                  <div className="flex h-36 items-center justify-center text-xs text-ink-3">
+                    暂无外部压测端保持连接，外部接入后将在此实时显示 IP、账号与收发计数
+                  </div>
+                ) : (
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-line bg-bench text-ink-2">
+                      <tr>
+                        <th className="py-2 pl-3 pr-2 font-medium">协议/端口</th>
+                        <th className="px-2 py-2 font-medium">客户端地址</th>
+                        <th className="px-2 py-2 font-medium">SP 账号</th>
+                        <th className="py-2 pl-2 pr-3 text-right font-medium">收 / 拒</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-line font-mono tabular-nums">
+                      {activeSessionsList.map((s) => (
+                        <tr key={s.sessionId} className="hover:bg-hover">
+                          <td className="py-2 pl-3 pr-2">
+                            <span className="text-ink">
+                              {s.protocol.toUpperCase()}:{s.port}
+                            </span>
+                          </td>
+                          <td className="px-2 py-2 text-ink-2">
+                            {s.remoteIp}:{s.remotePort}
+                          </td>
+                          <td className="px-2 py-2 text-ink">
+                            {s.account || '(未鉴权)'}
+                          </td>
+                          <td className="py-2 pl-2 pr-3 text-right">
+                            <span className="text-ok">{s.receivedCount}</span>
+                            <span className="mx-1 text-ink-3">/</span>
+                            <span className="text-danger">{s.failedCount}</span>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+            </div>
+          </div>
+        </>
+      )}
+    </section>
+  );
+}

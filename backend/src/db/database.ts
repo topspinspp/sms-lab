@@ -8,7 +8,10 @@ import {
   type LoadTestConfig,
   type LoadTestPlan,
   type MetricsSnapshot,
+  type MockGatewayConfig,
   type SmsTemplate,
+  type StubAccount,
+  type StubRule,
   type TestRunRecord,
   type TestRunStatus,
 } from '@sms-lab/shared';
@@ -90,6 +93,40 @@ export class SmsLabDatabase {
         name TEXT NOT NULL,
         description TEXT NOT NULL DEFAULT '',
         config_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS stub_instances (
+        id TEXT PRIMARY KEY,
+        config_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS stub_accounts (
+        id TEXT PRIMARY KEY,
+        instance_id TEXT NOT NULL,
+        account TEXT NOT NULL,
+        password TEXT NOT NULL,
+        sp_id TEXT NOT NULL DEFAULT '',
+        max_connections INTEGER NOT NULL DEFAULT 0,
+        allowed_ips_json TEXT NOT NULL DEFAULT '[]',
+        sgip_callback_host TEXT NOT NULL DEFAULT '',
+        sgip_callback_port INTEGER NOT NULL DEFAULT 0,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        description TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS stub_rules (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        instance_id TEXT NOT NULL,
+        priority INTEGER NOT NULL DEFAULT 100,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        rule_json TEXT NOT NULL,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
@@ -204,6 +241,62 @@ export class SmsLabDatabase {
         .get(tpl.id);
       if (!existing) {
         this.upsertTemplate({ ...tpl, createdAt: now, updatedAt: now });
+      }
+    }
+
+    const stubAccountCount = (
+      this.db.prepare('SELECT COUNT(*) AS cnt FROM stub_accounts').get() as { cnt: number }
+    ).cnt;
+    if (stubAccountCount === 0) {
+      const defaultAccounts: StubAccount[] = [
+        {
+          id: 'acc-builtin-cmpp2',
+          instanceId: 'mock-cmpp2',
+          account: '100001',
+          password: 'mock-secret',
+          spId: '10690001',
+          maxConnections: 0,
+          allowedIps: [],
+          enabled: true,
+          description: '默认 CMPP 2.0 挡板 SP 账号',
+        },
+        {
+          id: 'acc-builtin-cmpp3',
+          instanceId: 'mock-cmpp3',
+          account: '100002',
+          password: 'mock-secret',
+          spId: '10690002',
+          maxConnections: 0,
+          allowedIps: [],
+          enabled: true,
+          description: '默认 CMPP 3.0 挡板 SP 账号',
+        },
+        {
+          id: 'acc-builtin-sgip12',
+          instanceId: 'mock-sgip12',
+          account: '10003',
+          password: 'mock-secret',
+          spId: '10690003',
+          maxConnections: 0,
+          allowedIps: [],
+          sgipCallbackHost: 'auto',
+          enabled: true,
+          description: '默认 SGIP 1.2 挡板 SP 账号',
+        },
+        {
+          id: 'acc-builtin-smgp3',
+          instanceId: 'mock-smgp3',
+          account: '100004',
+          password: 'mock-secret',
+          spId: '10690004',
+          maxConnections: 0,
+          allowedIps: [],
+          enabled: true,
+          description: '默认 SMGP 3.0 挡板 SP 账号',
+        },
+      ];
+      for (const acc of defaultAccounts) {
+        this.upsertStubAccount({ ...acc, createdAt: now, updatedAt: now });
       }
     }
   }
@@ -562,6 +655,209 @@ export class SmsLabDatabase {
 
   deletePlan(id: string): boolean {
     const res = this.db.prepare('DELETE FROM test_plans WHERE id = ?').run(id);
+    return Number(res.changes) > 0;
+  }
+
+  // Carrier Stub Instances / Accounts / Rules
+  listStubInstances(): MockGatewayConfig[] {
+    const rows = this.db
+      .prepare('SELECT id, config_json FROM stub_instances ORDER BY created_at ASC')
+      .all() as Array<{ id: string; config_json: string }>;
+    const list: MockGatewayConfig[] = [];
+    for (const r of rows) {
+      try {
+        const parsed = JSON.parse(r.config_json) as MockGatewayConfig;
+        list.push({ ...parsed, id: parsed.id ?? r.id });
+      } catch {
+        // skip corrupted row
+      }
+    }
+    return list;
+  }
+
+  upsertStubInstance(cfg: MockGatewayConfig): void {
+    const id = cfg.id ?? `mock-${cfg.protocol}`;
+    const now = new Date().toISOString();
+    const persisted: MockGatewayConfig = {
+      ...cfg,
+      id,
+      running: false,
+      activeSessions: 0,
+      totalReceived: 0,
+      totalFailed: 0,
+      totalReportsSent: 0,
+      totalThrottled: 0,
+      totalDropped: 0,
+      totalBackpressureDropped: 0,
+      inboundSubmitTps: 0,
+      outboundReportTps: 0,
+      workerIsolated: undefined,
+      errorCodeCounts: undefined,
+      sessions: undefined,
+      lastError: undefined,
+    };
+    this.db
+      .prepare(
+        `INSERT INTO stub_instances (id, config_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           config_json=excluded.config_json,
+           updated_at=excluded.updated_at`
+      )
+      .run(id, JSON.stringify(persisted), now, now);
+  }
+
+  deleteStubInstance(id: string): boolean {
+    const res = this.db.prepare('DELETE FROM stub_instances WHERE id = ?').run(id);
+    return Number(res.changes) > 0;
+  }
+
+  private mapStubAccountRow(r: Record<string, unknown>): StubAccount {
+    let allowedIps: string[] = [];
+    try {
+      const parsed = JSON.parse(String(r.allowed_ips_json ?? '[]'));
+      if (Array.isArray(parsed)) allowedIps = parsed.map(String).filter(Boolean);
+    } catch {
+      allowedIps = [];
+    }
+    const cbPort = Number(r.sgip_callback_port ?? 0);
+    return {
+      id: String(r.id),
+      instanceId: String(r.instance_id),
+      account: String(r.account),
+      password: String(r.password),
+      spId: String(r.sp_id ?? '') || undefined,
+      maxConnections: Number(r.max_connections ?? 0),
+      allowedIps,
+      sgipCallbackHost: String(r.sgip_callback_host ?? '') || undefined,
+      sgipCallbackPort: cbPort > 0 ? cbPort : undefined,
+      enabled: Number(r.enabled) === 1,
+      description: String(r.description ?? '') || undefined,
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    };
+  }
+
+  listStubAccounts(): StubAccount[] {
+    const rows = this.db
+      .prepare('SELECT * FROM stub_accounts ORDER BY created_at ASC')
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapStubAccountRow(r));
+  }
+
+  getStubAccount(id: string): StubAccount | undefined {
+    const row = this.db
+      .prepare('SELECT * FROM stub_accounts WHERE id = ?')
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapStubAccountRow(row) : undefined;
+  }
+
+  upsertStubAccount(acc: StubAccount): StubAccount {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO stub_accounts (
+          id, instance_id, account, password, sp_id, max_connections,
+          allowed_ips_json, sgip_callback_host, sgip_callback_port,
+          enabled, description, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          instance_id=excluded.instance_id,
+          account=excluded.account,
+          password=excluded.password,
+          sp_id=excluded.sp_id,
+          max_connections=excluded.max_connections,
+          allowed_ips_json=excluded.allowed_ips_json,
+          sgip_callback_host=excluded.sgip_callback_host,
+          sgip_callback_port=excluded.sgip_callback_port,
+          enabled=excluded.enabled,
+          description=excluded.description,
+          updated_at=excluded.updated_at`
+      )
+      .run(
+        acc.id,
+        acc.instanceId,
+        acc.account,
+        acc.password,
+        acc.spId ?? '',
+        Math.max(0, acc.maxConnections || 0),
+        JSON.stringify(acc.allowedIps ?? []),
+        acc.sgipCallbackHost ?? '',
+        acc.sgipCallbackPort ?? 0,
+        acc.enabled ? 1 : 0,
+        acc.description ?? '',
+        acc.createdAt ?? now,
+        now
+      );
+    return this.getStubAccount(acc.id)!;
+  }
+
+  deleteStubAccount(id: string): boolean {
+    const res = this.db.prepare('DELETE FROM stub_accounts WHERE id = ?').run(id);
+    return Number(res.changes) > 0;
+  }
+
+  private mapStubRuleRow(r: Record<string, unknown>): StubRule {
+    const body = JSON.parse(String(r.rule_json)) as StubRule;
+    return {
+      ...body,
+      id: String(r.id),
+      name: String(r.name),
+      instanceId: String(r.instance_id),
+      priority: Number(r.priority),
+      enabled: Number(r.enabled) === 1,
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    };
+  }
+
+  listStubRules(): StubRule[] {
+    const rows = this.db
+      .prepare('SELECT * FROM stub_rules ORDER BY priority ASC, created_at ASC')
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapStubRuleRow(r));
+  }
+
+  getStubRule(id: string): StubRule | undefined {
+    const row = this.db
+      .prepare('SELECT * FROM stub_rules WHERE id = ?')
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapStubRuleRow(row) : undefined;
+  }
+
+  upsertStubRule(rule: StubRule): StubRule {
+    const now = new Date().toISOString();
+    const cleanRule: StubRule = {
+      ...rule,
+      hitCount: undefined,
+    };
+    this.db
+      .prepare(
+        `INSERT INTO stub_rules (id, name, instance_id, priority, enabled, rule_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           name=excluded.name,
+           instance_id=excluded.instance_id,
+           priority=excluded.priority,
+           enabled=excluded.enabled,
+           rule_json=excluded.rule_json,
+           updated_at=excluded.updated_at`
+      )
+      .run(
+        rule.id,
+        rule.name,
+        rule.instanceId || '*',
+        Math.floor(rule.priority ?? 100),
+        rule.enabled ? 1 : 0,
+        JSON.stringify(cleanRule),
+        rule.createdAt ?? now,
+        now
+      );
+    return this.getStubRule(rule.id)!;
+  }
+
+  deleteStubRule(id: string): boolean {
+    const res = this.db.prepare('DELETE FROM stub_rules WHERE id = ?').run(id);
     return Number(res.changes) > 0;
   }
 

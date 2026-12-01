@@ -113,6 +113,9 @@ export function encodeSgipBind(msg: SgipBindMsg): Buffer {
 }
 
 export function decodeSgipBind(buf: Buffer): SgipBindMsg {
+  if (buf.length < 61) {
+    throw new Error(`Truncated SGIP_BIND frame: ${buf.length} < 61`);
+  }
   const header = decodeSgipHeader(buf);
   return {
     seq: header.seq,
@@ -196,6 +199,9 @@ export function encodeSgipSubmit(msg: SgipSubmitMsg): Buffer {
 }
 
 export function decodeSgipSubmit(buf: Buffer): SgipSubmitMsg {
+  if (buf.length < 143) {
+    throw new Error(`Truncated SGIP_SUBMIT frame: ${buf.length} < 143`);
+  }
   const header = decodeSgipHeader(buf);
   let off = 20;
   const spNumber = readFixedString(buf, off, 21);
@@ -203,6 +209,9 @@ export function decodeSgipSubmit(buf: Buffer): SgipSubmitMsg {
   const chargeNumber = readFixedString(buf, off, 21);
   off += 21;
   const userCount = buf.readUInt8(off++);
+  if (off + userCount * 21 + 80 > buf.length) {
+    throw new Error(`Truncated SGIP_SUBMIT userNumbers: buf=${buf.length}, userCount=${userCount}`);
+  }
   const userNumbers: string[] = [];
   for (let i = 0; i < userCount; i++) {
     userNumbers.push(readFixedString(buf, off, 21));
@@ -231,6 +240,9 @@ export function decodeSgipSubmit(buf: Buffer): SgipSubmitMsg {
   const messageType = buf.readUInt8(off++);
   const msgLen = buf.readUInt32BE(off);
   off += 4;
+  if (off + msgLen + 8 > buf.length) {
+    throw new Error(`Truncated SGIP_SUBMIT body: buf=${buf.length}, need=${off + msgLen + 8}`);
+  }
   const messageContent = Buffer.from(buf.subarray(off, off + msgLen));
   off += msgLen;
   const reserve = readFixedString(buf, off, 8);
@@ -257,6 +269,65 @@ export function decodeSgipSubmit(buf: Buffer): SgipSubmitMsg {
     messageType,
     messageContent,
     reserve,
+  };
+}
+
+export interface SgipSubmitFast {
+  seq: SgipSeqNum;
+  spNumber: string;
+  userNumbers: string[];
+  reportFlag: number;
+  tpUdhi: number;
+  messageCoding: number;
+  contentOffset: number;
+  contentLength: number;
+}
+
+/**
+ * Zero-copy fast decoder for high-throughput SGIP stub hot path.
+ */
+export function decodeSgipSubmitFast(buf: Buffer): SgipSubmitFast {
+  if (buf.length < 143) {
+    throw new Error(`Truncated SGIP_SUBMIT frame: ${buf.length} < 143`);
+  }
+  const seq: SgipSeqNum = {
+    nodeId: buf.readUInt32BE(8),
+    timestamp: buf.readUInt32BE(12),
+    seqId: buf.readUInt32BE(16),
+  };
+  let off = 20;
+  const spNumber = readFixedString(buf, off, 21);
+  off += 42; // spNumber (21) + chargeNumber (21)
+  const userCount = buf.readUInt8(off++);
+  if (off + userCount * 21 + 80 > buf.length) {
+    throw new Error(`Truncated SGIP_SUBMIT userNumbers: buf=${buf.length}, userCount=${userCount}`);
+  }
+  const userNumbers: string[] = [];
+  for (let i = 0; i < userCount; i++) {
+    userNumbers.push(readFixedString(buf, off, 21));
+    off += 21;
+  }
+  // Skip corpId(5)+serviceType(10)+feeType(1)+feeValue(6)+givenValue(6)+agentFlag(1)+morelatetoMTFlag(1)+priority(1)+expireTime(16)+scheduleTime(16)
+  off += 63;
+  const reportFlag = buf.readUInt8(off++);
+  off++; // tpPid
+  const tpUdhi = buf.readUInt8(off++);
+  const messageCoding = buf.readUInt8(off++);
+  off++; // messageType
+  const contentLength = buf.readUInt32BE(off);
+  off += 4;
+  if (off + contentLength + 8 > buf.length) {
+    throw new Error(`Truncated SGIP_SUBMIT body: buf=${buf.length}, need=${off + contentLength + 8}`);
+  }
+  return {
+    seq,
+    spNumber,
+    userNumbers,
+    reportFlag,
+    tpUdhi,
+    messageCoding,
+    contentOffset: off,
+    contentLength,
   };
 }
 

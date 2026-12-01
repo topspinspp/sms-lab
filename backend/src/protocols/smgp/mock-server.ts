@@ -1,23 +1,36 @@
+import crypto from 'node:crypto';
 import net from 'node:net';
 import {
   LongSmsReassembler,
+  parseUdh,
   type EncodingMode,
   type MockGatewayConfig,
   type MockInboxItem,
+  type StubAccount,
+  type StubSessionInfo,
   type UdhMode,
 } from '@sms-lab/shared';
 import {
   buildMockInboxItem,
+  decodeSmsBody,
   formatSubmitTimeYYMMDDHHMM,
+  formatTimestampYYYYMMDDHHMMSS,
   prepareSmsSegments,
   SequenceGenerator,
 } from '../codec-helper.js';
 import { LengthPrefixedFrameParser } from '../frame-parser.js';
+import { DelayWheel } from '../../mock/delay-wheel.js';
 import {
+  normalizeRemoteIp,
+  type StubEngine,
+} from '../../mock/stub-engine.js';
+import {
+  computeSmgpAuthClient,
   computeSmgpAuthServer,
   decodeSmgpHeader,
   decodeSmgpLogin,
   decodeSmgpSubmit,
+  decodeSmgpSubmitFast,
   encodeSmgpDeliver,
   encodeSmgpEmptyBody,
   encodeSmgpLoginResp,
@@ -35,26 +48,66 @@ export interface SmgpMockHandler {
   onPacket?: (dir: 'inbound' | 'outbound', frame: Buffer) => void;
 }
 
+interface InternalSessionMeta extends Omit<StubSessionInfo, 'lastActiveAt'> {
+  lastActiveMs: number;
+  matchedAccount?: StubAccount;
+}
+
 export class SmgpMockServer {
   private config: MockGatewayConfig;
   private server: net.Server | null = null;
   private readonly sockets = new Set<net.Socket>();
+  private readonly sessions = new Map<net.Socket, InternalSessionMeta>();
   private readonly reassembler = new LongSmsReassembler();
   private readonly seqGen = new SequenceGenerator();
-  private readonly timers = new Set<NodeJS.Timeout>();
+  private readonly wheel = new DelayWheel(10, 4096, 250_000);
+  private tpsTimer: NodeJS.Timeout | null = null;
+  private prevReceived = 0;
+  private prevReports = 0;
+  private readonly errorCounts = new Map<string, number>();
   private rateWindowStartMs = Date.now();
   private rateWindowCount = 0;
   private handler: SmgpMockHandler;
+  private readonly stubEngine?: StubEngine;
 
-  constructor(initialConfig: MockGatewayConfig, handler: SmgpMockHandler) {
-    this.config = { ...initialConfig };
+  constructor(
+    initialConfig: MockGatewayConfig,
+    handler: SmgpMockHandler,
+    stubEngine?: StubEngine
+  ) {
+    this.config = {
+      id: initialConfig.id ?? 'mock-smgp3',
+      isBuiltin: initialConfig.isBuiltin ?? true,
+      authMode: initialConfig.authMode ?? 'permissive',
+      defaultSecret: initialConfig.defaultSecret ?? 'mock-secret',
+      performanceMode: initialConfig.performanceMode ?? false,
+      submitDelayJitterMs: initialConfig.submitDelayJitterMs ?? 0,
+      slowResponseRate: initialConfig.slowResponseRate ?? 0,
+      slowResponseDelayMs: initialConfig.slowResponseDelayMs ?? 0,
+      maxWriteBufferBytes: initialConfig.maxWriteBufferBytes ?? 8 * 1024 * 1024,
+      totalBackpressureDropped: initialConfig.totalBackpressureDropped ?? 0,
+      ...initialConfig,
+    };
     this.handler = handler;
+    this.stubEngine = stubEngine;
+  }
+
+  private get instanceId(): string {
+    return this.config.id ?? 'mock-smgp3';
   }
 
   getConfig(): MockGatewayConfig {
     return {
       ...this.config,
+      id: this.instanceId,
       activeSessions: this.sockets.size,
+      errorCodeCounts: Object.fromEntries(this.errorCounts),
+      sessions: Array.from(this.sessions.values()).map(
+        ({ matchedAccount: _m, lastActiveMs, ...rest }) => ({
+          ...rest,
+          lastActiveAt: new Date(lastActiveMs).toISOString(),
+        })
+      ),
     };
   }
 
@@ -63,29 +116,72 @@ export class SmgpMockServer {
     return this.getConfig();
   }
 
+  resetStats(): void {
+    this.config.totalReceived = 0;
+    this.config.totalFailed = 0;
+    this.config.totalReportsSent = 0;
+    this.config.totalThrottled = 0;
+    this.config.totalDropped = 0;
+    this.config.totalBackpressureDropped = 0;
+    this.config.inboundSubmitTps = 0;
+    this.config.outboundReportTps = 0;
+    this.prevReceived = 0;
+    this.prevReports = 0;
+    this.errorCounts.clear();
+    for (const s of this.sessions.values()) {
+      s.receivedCount = 0;
+      s.failedCount = 0;
+    }
+  }
+
+  private recordErrorCode(code: number | string): void {
+    const k = String(code);
+    this.errorCounts.set(k, (this.errorCounts.get(k) ?? 0) + 1);
+  }
+
   async start(): Promise<void> {
     if (this.server) return;
     await new Promise<void>((resolve, reject) => {
       const srv = net.createServer((socket) => this.handleConnection(socket));
-      srv.once('error', (err) => {
+      const onStartError = (err: Error) => {
         this.config.running = false;
         this.config.lastError = err.message;
         reject(err);
-      });
+      };
+      srv.once('error', onStartError);
       srv.listen(this.config.port, this.config.host, () => {
+        srv.off('error', onStartError);
+        srv.on('error', (err) => {
+          this.config.lastError = err.message;
+        });
         this.server = srv;
         this.config.running = true;
         this.config.lastError = undefined;
+        this.prevReceived = this.config.totalReceived;
+        this.prevReports = this.config.totalReportsSent;
+        this.tpsTimer = setInterval(() => {
+          this.config.inboundSubmitTps = Math.max(0, this.config.totalReceived - this.prevReceived);
+          this.config.outboundReportTps = Math.max(0, this.config.totalReportsSent - this.prevReports);
+          this.prevReceived = this.config.totalReceived;
+          this.prevReports = this.config.totalReportsSent;
+        }, 1000);
+        this.tpsTimer.unref();
         resolve();
       });
     });
   }
 
   async stop(): Promise<void> {
-    for (const t of this.timers) clearTimeout(t);
-    this.timers.clear();
+    if (this.tpsTimer) {
+      clearInterval(this.tpsTimer);
+      this.tpsTimer = null;
+    }
+    this.config.inboundSubmitTps = 0;
+    this.config.outboundReportTps = 0;
+    this.wheel.clear();
     for (const s of this.sockets) s.destroy();
     this.sockets.clear();
+    this.sessions.clear();
     if (this.server) {
       const srv = this.server;
       this.server = null;
@@ -95,12 +191,8 @@ export class SmgpMockServer {
     this.reassembler.clear();
   }
 
-  private scheduleTimer(fn: () => void, ms: number): void {
-    const t = setTimeout(() => {
-      this.timers.delete(t);
-      fn();
-    }, ms);
-    this.timers.add(t);
+  private scheduleTimer(fn: () => void, ms: number, socket?: net.Socket): boolean {
+    return this.wheel.schedule(fn, ms, socket);
   }
 
   private checkRateLimit(): boolean {
@@ -114,144 +206,340 @@ export class SmgpMockServer {
     return this.rateWindowCount <= this.config.maxTps;
   }
 
-  private sendFrame(socket: net.Socket, frame: Buffer): void {
-    if (socket.destroyed) return;
-    this.handler.onPacket?.('outbound', frame);
+  private tryWriteFrame(socket: net.Socket, frame: Buffer, critical = false): boolean {
+    if (socket.destroyed) return false;
+    const limit = this.config.maxWriteBufferBytes ?? 8 * 1024 * 1024;
+    const threshold = critical ? limit * 2 : limit;
+    if (limit > 0 && socket.writableLength > threshold) {
+      this.config.totalBackpressureDropped = (this.config.totalBackpressureDropped ?? 0) + 1;
+      this.config.totalDropped = (this.config.totalDropped ?? 0) + 1;
+      this.recordErrorCode('BACKPRESSURE_DROP');
+      return false;
+    }
+    if (!this.config.performanceMode && this.handler.onPacket) {
+      this.handler.onPacket('outbound', frame);
+    }
     socket.write(frame);
+    return true;
+  }
+
+  private sendFrame(socket: net.Socket, frame: Buffer): void {
+    this.tryWriteFrame(socket, frame, true);
   }
 
   private handleConnection(socket: net.Socket): void {
     socket.setNoDelay(true);
     this.sockets.add(socket);
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    this.sessions.set(socket, {
+      sessionId: crypto.randomUUID(),
+      remoteIp: normalizeRemoteIp(socket.remoteAddress),
+      remotePort: socket.remotePort ?? 0,
+      account: '',
+      authenticated: false,
+      connectedAt: nowIso,
+      lastActiveMs: nowMs,
+      receivedCount: 0,
+      failedCount: 0,
+    });
     const parser = new LengthPrefixedFrameParser();
 
     socket.on('data', (chunk) => {
+      if (!socket.destroyed) socket.cork();
       try {
-        const frames = parser.push(chunk);
-        for (const frame of frames) {
-          this.handler.onPacket?.('inbound', frame);
+        const perf = Boolean(this.config.performanceMode);
+        parser.pushInto(chunk, (frame) => {
+          if (!perf && this.handler.onPacket) {
+            this.handler.onPacket('inbound', Buffer.from(frame));
+          }
           this.handleFrame(socket, frame);
-        }
+        });
       } catch {
         socket.destroy();
+      } finally {
+        if (!socket.destroyed) socket.uncork();
       }
     });
-    socket.on('close', () => this.sockets.delete(socket));
-    socket.on('error', () => this.sockets.delete(socket));
+    socket.on('close', () => {
+      this.sockets.delete(socket);
+      this.sessions.delete(socket);
+    });
+    socket.on('error', () => {
+      this.sockets.delete(socket);
+      this.sessions.delete(socket);
+    });
+  }
+
+  private countActiveAccountSessions(account: string): number {
+    let cnt = 0;
+    for (const s of this.sessions.values()) {
+      if (s.authenticated && s.account === account) cnt++;
+    }
+    return cnt;
   }
 
   private handleFrame(socket: net.Socket, frame: Buffer): void {
     const header = decodeSmgpHeader(frame);
+    const session = this.sessions.get(socket);
+    if (session) {
+      session.lastActiveMs = Date.now();
+    }
 
     switch (header.requestId) {
       case SMGP_CMD.LOGIN: {
         const req = decodeSmgpLogin(frame);
-        const authSrv = computeSmgpAuthServer(0, req.authenticatorClient, 'mock-secret');
+        const tsStr = String(req.timestamp).padStart(10, '0');
+        const authMode = this.config.authMode ?? 'permissive';
+        const defaultSecret = this.config.defaultSecret ?? 'mock-secret';
+
+        const authRes = this.stubEngine
+          ? this.stubEngine.authenticate({
+              instanceId: this.instanceId,
+              protocol: 'smgp3',
+              authMode,
+              defaultSecret,
+              account: req.clientId,
+              remoteIp: session?.remoteIp ?? normalizeRemoteIp(socket.remoteAddress),
+              activeAccountConnections: this.countActiveAccountSessions(req.clientId),
+              verifyCredentials: (secret) => {
+                const expected = computeSmgpAuthClient(req.clientId, secret, tsStr);
+                return Buffer.compare(expected, req.authenticatorClient) === 0;
+              },
+            })
+          : { ok: true, statusCode: 0, secretUsed: defaultSecret, matchedAccount: undefined };
+
+        if (session) {
+          session.account = req.clientId;
+          session.authenticated = authRes.ok;
+          session.matchedAccount = authRes.matchedAccount;
+        }
+
+        const authSrv = computeSmgpAuthServer(
+          authRes.statusCode,
+          req.authenticatorClient,
+          authRes.secretUsed
+        );
         this.sendFrame(
           socket,
           encodeSmgpLoginResp({
             sequenceId: req.sequenceId,
-            status: 0,
+            status: authRes.statusCode,
             authenticatorServer: authSrv,
             serverVersion: 0x30,
           })
         );
+        if (!authRes.ok) {
+          this.recordErrorCode(`AUTH_${authRes.statusCode}`);
+          socket.end();
+        }
         break;
       }
 
       case SMGP_CMD.SUBMIT: {
-        const sub = decodeSmgpSubmit(frame);
-        this.config.totalReceived++;
+        const perf = Boolean(this.config.performanceMode);
+        const fullSub = perf ? null : decodeSmgpSubmit(frame);
+        const fastSub = fullSub ? null : decodeSmgpSubmitFast(frame);
+        const sequenceId = fullSub ? fullSub.sequenceId : fastSub!.sequenceId;
+        const needReport = fullSub ? fullSub.needReport : fastSub!.needReport;
+        const msgFormat = fullSub ? fullSub.msgFormat : fastSub!.msgFormat;
+        const srcTermId = fullSub ? fullSub.srcTermId : fastSub!.srcTermId;
+        const destTermIds = fullSub ? fullSub.destTermIds : fastSub!.destTermIds;
 
-        let status = 0;
-        if (!this.checkRateLimit()) {
-          status = 1; // 系统忙 / 流控
-        } else if (
-          this.config.submitFailRate > 0 &&
-          Math.random() < this.config.submitFailRate
-        ) {
-          status = this.config.submitErrorCode || 1;
-        }
-        if (status !== 0) this.config.totalFailed++;
-
-        const msgId = generateSmgpMsgId(1);
-        const msgIdHex = msgId.toString('hex');
-
-        const sendResp = () => {
+        if ((this.config.authMode ?? 'permissive') === 'strict' && !session?.authenticated) {
           this.sendFrame(
             socket,
             encodeSmgpSubmitResp({
-              sequenceId: sub.sequenceId,
+              sequenceId,
+              msgId: Buffer.alloc(10),
+              status: 21,
+            })
+          );
+          this.recordErrorCode(21);
+          return;
+        }
+
+        this.config.totalReceived++;
+        if (session) session.receivedCount++;
+
+        const throttled = !this.checkRateLimit();
+        if (throttled) {
+          this.config.totalThrottled = (this.config.totalThrottled ?? 0) + 1;
+        }
+
+        const udhi = fullSub
+          ? (getSmgpTlvUInt8(fullSub.tlvs, SMGP_TLV_TAG.TP_UDHI) ?? 0)
+          : fastSub!.udhi;
+        const phones = destTermIds.length > 0 ? destTermIds : [''];
+
+        const needContent =
+          this.stubEngine?.hasContentKeywordRule(this.instanceId, 'smgp3') ?? false;
+        const getContent = needContent
+          ? (): string => {
+              const rawBytes = fullSub
+                ? new Uint8Array(fullSub.msgContent)
+                : new Uint8Array(
+                    frame.subarray(
+                      fastSub!.contentOffset,
+                      fastSub!.contentOffset + fastSub!.contentLength
+                    )
+                  );
+              const parsedUdh = udhi === 1 ? parseUdh(rawBytes) : null;
+              return decodeSmsBody(parsedUdh ? parsedUdh.bodyBytes : rawBytes, msgFormat);
+            }
+          : undefined;
+
+        const decision = this.stubEngine
+          ? this.stubEngine.evaluateSubmit({
+              instanceId: this.instanceId,
+              protocol: 'smgp3',
+              config: this.config,
+              phones,
+              account: session?.account ?? '',
+              throttled,
+              defaultThrottleCode: 1,
+              defaultReportErrorCode: 5,
+              getContent,
+            })
+          : {
+              submitAction: 'accept' as const,
+              submitErrorCode: throttled ? 1 : this.config.submitErrorCode || 1,
+              submitDelayMs: this.config.submitDelayMs,
+              reportAction: 'deliver' as const,
+              reportStat: 'DELIVRD',
+              reportErrorCode: 0,
+              reportDelayMs: this.config.reportDelayMs,
+            };
+
+        if (decision.submitAction === 'timeout') {
+          this.config.totalDropped = (this.config.totalDropped ?? 0) + 1;
+          this.config.totalFailed++;
+          if (session) session.failedCount++;
+          this.recordErrorCode('TIMEOUT_DROP');
+          return;
+        }
+
+        let status = decision.submitAction === 'reject' ? decision.submitErrorCode : 0;
+        if (!this.stubEngine) {
+          if (throttled) {
+            status = 1;
+          } else if (
+            this.config.submitFailRate > 0 &&
+            Math.random() < this.config.submitFailRate
+          ) {
+            status = this.config.submitErrorCode || 1;
+          }
+        }
+        if (status !== 0) {
+          this.config.totalFailed++;
+          if (session) session.failedCount++;
+          this.recordErrorCode(status);
+        }
+
+        const msgId = generateSmgpMsgId(1);
+
+        const sendResp = () => {
+          this.tryWriteFrame(
+            socket,
+            encodeSmgpSubmitResp({
+              sequenceId,
               msgId,
               status,
-            })
+            }),
+            true
           );
         };
 
-        if (this.config.submitDelayMs > 0) {
-          this.scheduleTimer(sendResp, this.config.submitDelayMs);
+        if (decision.submitDelayMs > 0) {
+          if (!this.scheduleTimer(sendResp, decision.submitDelayMs, socket)) {
+            sendResp();
+          }
         } else {
           sendResp();
         }
 
         if (status === 0) {
-          const udhi = getSmgpTlvUInt8(sub.tlvs, SMGP_TLV_TAG.TP_UDHI) ?? 0;
-          const pkTotal = getSmgpTlvUInt8(sub.tlvs, SMGP_TLV_TAG.PK_TOTAL) ?? 1;
-          const pkNumber = getSmgpTlvUInt8(sub.tlvs, SMGP_TLV_TAG.PK_NUMBER) ?? 1;
-          const phones = sub.destTermIds.length > 0 ? sub.destTermIds : [''];
-
-          for (const phone of phones) {
-            const item = buildMockInboxItem({
-              protocol: 'smgp3',
-              phone,
-              spId: sub.srcTermId,
-              msgId: msgIdHex,
-              msgFmt: sub.msgFormat,
-              tpUdhi: udhi,
-              rawPayload: new Uint8Array(sub.msgContent),
-              reassembler: this.reassembler,
-              pkTotalHint: pkTotal,
-              pkNumberHint: pkNumber,
-            });
-            this.handler.onInboxItem(item);
+          if (fullSub) {
+            const msgIdHex = msgId.toString('hex');
+            const pkTotal = getSmgpTlvUInt8(fullSub.tlvs, SMGP_TLV_TAG.PK_TOTAL) ?? 1;
+            const pkNumber = getSmgpTlvUInt8(fullSub.tlvs, SMGP_TLV_TAG.PK_NUMBER) ?? 1;
+            for (const phone of phones) {
+              const item = buildMockInboxItem({
+                protocol: 'smgp3',
+                phone,
+                spId: srcTermId,
+                msgId: msgIdHex,
+                msgFmt: msgFormat,
+                tpUdhi: udhi,
+                rawPayload: new Uint8Array(fullSub.msgContent),
+                reassembler: this.reassembler,
+                pkTotalHint: pkTotal,
+                pkNumberHint: pkNumber,
+              });
+              this.handler.onInboxItem(item);
+            }
           }
 
-          if (sub.needReport === 1) {
-            const delay = Math.max(0, this.config.reportDelayMs);
-            this.scheduleTimer(() => {
-              if (socket.destroyed) return;
-              const ts = formatSubmitTimeYYMMDDHHMM();
-              const nowFull = new Date().toISOString().replace(/[-:TZ.]/g, '').slice(0, 14);
-              for (const phone of phones) {
-                const fail =
-                  this.config.reportFailRate > 0 &&
-                  Math.random() < this.config.reportFailRate;
-                const stat = fail
-                  ? (this.config.reportErrorStat || 'UNDELIV').slice(0, 7)
-                  : 'DELIVRD';
-                const reportContent = encodeSmgpStatusReportContent({
-                  msgId,
-                  submitDate: ts,
-                  doneDate: ts,
-                  stat,
-                  err: fail ? '005' : '000',
-                });
-                const deliver = encodeSmgpDeliver({
-                  sequenceId: this.seqGen.next(),
-                  msgId: generateSmgpMsgId(9),
-                  isReport: 1,
-                  msgFormat: 0,
-                  recvTime: nowFull,
-                  srcTermId: phone,
-                  destTermId: sub.srcTermId,
-                  msgContent: reportContent,
-                  reserve: '',
-                  tlvs: [],
-                });
-                this.config.totalReportsSent++;
-                this.sendFrame(socket, deliver);
+          if (needReport === 1) {
+            for (const phone of phones) {
+              const rptPlan =
+                phones.length > 1 && this.stubEngine
+                  ? this.stubEngine.evaluateReportForPhone({
+                      instanceId: this.instanceId,
+                      protocol: 'smgp3',
+                      config: this.config,
+                      phone,
+                      account: session?.account ?? '',
+                      defaultReportErrorCode: 5,
+                      getContent,
+                    })
+                  : decision;
+
+              if (rptPlan.reportAction === 'drop') {
+                this.config.totalDropped = (this.config.totalDropped ?? 0) + 1;
+                continue;
               }
-            }, delay);
+              const fail = rptPlan.reportAction === 'fail';
+              const stat = fail ? (rptPlan.reportStat || 'UNDELIV').slice(0, 7) : 'DELIVRD';
+              const errStr = fail
+                ? String(rptPlan.reportErrorCode ?? 5).padStart(3, '0').slice(0, 3)
+                : '000';
+              const delay = Math.max(0, rptPlan.reportDelayMs);
+              const scheduled = this.scheduleTimer(
+                () => {
+                  if (socket.destroyed) return;
+                  const ts = formatSubmitTimeYYMMDDHHMM();
+                  const nowFull = formatTimestampYYYYMMDDHHMMSS();
+                  const reportContent = encodeSmgpStatusReportContent({
+                    msgId,
+                    submitDate: ts,
+                    doneDate: ts,
+                    stat,
+                    err: errStr,
+                  });
+                  const deliver = encodeSmgpDeliver({
+                    sequenceId: this.seqGen.next(),
+                    msgId: generateSmgpMsgId(9),
+                    isReport: 1,
+                    msgFormat: 0,
+                    recvTime: nowFull,
+                    srcTermId: phone,
+                    destTermId: srcTermId,
+                    msgContent: reportContent,
+                    reserve: '',
+                    tlvs: [],
+                  });
+                  if (this.tryWriteFrame(socket, deliver)) {
+                    this.config.totalReportsSent++;
+                  }
+                },
+                delay,
+                socket
+              );
+              if (!scheduled) {
+                this.config.totalDropped = (this.config.totalDropped ?? 0) + 1;
+              }
+            }
           }
         }
         break;

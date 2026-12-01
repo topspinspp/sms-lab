@@ -30,7 +30,7 @@ RUN rm -rf ./backend/dist/__tests__
 COPY --from=builder /app/frontend/dist ./frontend/dist
 
 RUN mkdir -p /app/backend/data
-EXPOSE 3100 8802
+EXPOSE 3100 7890 7891 8801 8802 8890
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD node -e "fetch('http://127.0.0.1:' + (process.env.PORT || 3100) + '/api/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
 CMD ["node", "backend/dist/index.js"]
