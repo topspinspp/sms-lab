@@ -1,0 +1,193 @@
+import type { CapturedPacket, PacketField } from '@sms-lab/shared';
+import { Copy, Maximize2, Minimize2 } from 'lucide-react';
+import { ProtocolBadge } from './StatusBadge.tsx';
+import { useToast } from './Toast.tsx';
+
+function formatHexLines(
+  rawHex: string
+): Array<{ offset: string; hex: string; ascii: string }> {
+  const clean = rawHex.replace(/\s+/g, '');
+  const bytes: number[] = [];
+  for (let i = 0; i < clean.length; i += 2) {
+    bytes.push(Number.parseInt(clean.slice(i, i + 2), 16));
+  }
+  const lines: Array<{ offset: string; hex: string; ascii: string }> = [];
+  for (let i = 0; i < bytes.length; i += 16) {
+    const slice = bytes.slice(i, i + 16);
+    const hexPart = slice
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join(' ')
+      .padEnd(47, ' ');
+    const asciiPart = slice
+      .map((b) => (b >= 0x20 && b <= 0x7e ? String.fromCharCode(b) : '.'))
+      .join('');
+    lines.push({
+      offset: i.toString(16).padStart(4, '0'),
+      hex: hexPart,
+      ascii: asciiPart,
+    });
+  }
+  return lines;
+}
+
+function FieldTreeRows({
+  field,
+  depth = 0,
+}: {
+  field: PacketField;
+  depth?: number;
+}) {
+  return (
+    <>
+      <tr className="border-b border-scope-line/70 hover:bg-[#1C2531]">
+        <td
+          className="py-1.5 pr-3 font-mono text-xs text-[#7DD3FC]"
+          style={{ paddingLeft: `${depth * 14 + 10}px` }}
+        >
+          {depth > 0 ? '└─ ' : ''}
+          {field.name}
+        </td>
+        <td className="px-2 py-1.5 font-mono text-xs text-[#94A3B8] tabular-nums">
+          {field.length > 0 ? `${field.length}B` : '-'}
+        </td>
+        <td className="px-2 py-1.5 font-mono text-xs text-[#E6EDF5] break-all">
+          {String(field.value)}
+        </td>
+        <td className="px-2 py-1.5 font-mono text-[11px] text-[#768294] break-all max-w-[160px]">
+          {field.rawHex || '-'}
+        </td>
+      </tr>
+      {field.children?.map((ch, idx) => (
+        <FieldTreeRows key={`${field.name}-${idx}`} field={ch} depth={depth + 1} />
+      ))}
+    </>
+  );
+}
+
+export function PacketInspectorPanel({
+  packet,
+  expanded = false,
+  onToggleExpand,
+}: {
+  packet: CapturedPacket | null;
+  expanded?: boolean;
+  onToggleExpand?: () => void;
+}) {
+  const { pushToast } = useToast();
+
+  if (!packet) {
+    return (
+      <div className="scope-surface flex h-full min-h-[420px] flex-col items-center justify-center rounded-[8px] border border-scope-line bg-scope p-6 text-center">
+        <p className="text-sm font-medium text-[#CBD5E1]">未选择协议报文</p>
+        <p className="mt-1 text-xs text-[#768294]">
+          在左侧报文流中点击任意帧（支持键盘 ↑/↓ 切换），此处将显示字段解码树与原始十六进制转储
+        </p>
+      </div>
+    );
+  }
+
+  const hexLines = formatHexLines(packet.rawHex);
+
+  const handleCopyHex = async () => {
+    try {
+      await navigator.clipboard.writeText(packet.rawHex);
+      pushToast('success', `已复制 ${packet.commandName} 原始 Hex (${packet.length}B)`);
+    } catch {
+      pushToast('error', '无法访问剪贴板');
+    }
+  };
+
+  return (
+    <div className="scope-surface flex max-h-full flex-col overflow-hidden rounded-[8px] border border-scope-line bg-scope text-[#E6EDF5]">
+      {/* Scope Header */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-scope-line bg-scope-bar px-4 py-3">
+        <div className="flex items-center gap-2.5">
+          <ProtocolBadge protocol={packet.protocol} onDark />
+          <span className="font-mono text-sm font-semibold text-white">
+            {packet.commandName}
+          </span>
+        </div>
+        <div className="flex items-center gap-2.5 font-mono text-xs text-[#94A3B8] tabular-nums">
+          <span>Seq {packet.sequenceId}</span>
+          <span>{packet.length} bytes</span>
+          <span className="hidden sm:inline">
+            {packet.source === 'client' ? '客户端' : 'Mock网关'}{' '}
+            {packet.direction === 'outbound' ? '发送' : '接收'}
+          </span>
+          <button
+            onClick={handleCopyHex}
+            className="inline-flex h-7 items-center gap-1 rounded-[4px] border border-[#2B3748] bg-[#11161D] px-2 text-[11px] text-[#CBD5E1] transition-colors hover:border-[#38BDF8] hover:text-white"
+          >
+            <Copy className="h-3 w-3" />
+            <span>复制 Hex</span>
+          </button>
+          {onToggleExpand && (
+            <button
+              onClick={onToggleExpand}
+              title={expanded ? '恢复分屏' : '宽屏展开'}
+              className="inline-flex h-7 items-center gap-1 rounded-[4px] border border-[#2B3748] bg-[#11161D] px-2 text-[11px] text-[#CBD5E1] transition-colors hover:border-[#38BDF8] hover:text-white"
+            >
+              {expanded ? (
+                <>
+                  <Minimize2 className="h-3 w-3" />
+                  <span>恢复分屏</span>
+                </>
+              ) : (
+                <>
+                  <Maximize2 className="h-3 w-3" />
+                  <span>宽屏展开</span>
+                </>
+              )}
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div className="scope-scroll flex-1 space-y-5 overflow-y-auto p-4">
+        <div className="rounded-[4px] border border-scope-line bg-scope-bar px-3 py-2 text-xs text-[#CBD5E1]">
+          {packet.summary}
+        </div>
+
+        {/* Field Tree */}
+        <div>
+          <div className="mb-2 text-xs font-medium text-[#94A3B8]">
+            协议字段解码树
+          </div>
+          <div className="overflow-x-auto rounded-[4px] border border-scope-line bg-[#0B0F15]">
+            <table className="w-full text-left">
+              <thead>
+                <tr className="border-b border-scope-line bg-scope-bar text-[11px] text-[#94A3B8]">
+                  <th className="py-2 pl-2.5 pr-3 font-medium">字段</th>
+                  <th className="px-2 py-2 font-medium">长度</th>
+                  <th className="px-2 py-2 font-medium">解析值</th>
+                  <th className="px-2 py-2 font-medium">原始十六进制</th>
+                </tr>
+              </thead>
+              <tbody>
+                {packet.fields.map((f, idx) => (
+                  <FieldTreeRows key={`${f.name}-${idx}`} field={f} />
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        {/* Hex + ASCII Dump */}
+        <div>
+          <div className="mb-2 text-xs font-medium text-[#94A3B8]">
+            原始字节转储 (16 Bytes / Row)
+          </div>
+          <div className="scope-scroll overflow-x-auto rounded-[4px] border border-scope-line bg-[#0B0F15] p-3 font-mono text-xs leading-6 tabular-nums">
+            {hexLines.map((line) => (
+              <div key={line.offset} className="flex gap-4 whitespace-pre">
+                <span className="text-[#64748B]">{line.offset}</span>
+                <span className="text-[#34D399]">{line.hex}</span>
+                <span className="text-[#FBBF24]">{line.ascii}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

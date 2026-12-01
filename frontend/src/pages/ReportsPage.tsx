@@ -1,0 +1,647 @@
+import { useEffect, useState } from 'react';
+import type { LoadTestConfig, MetricsSnapshot, TestRunRecord } from '@sms-lab/shared';
+import {
+  Download,
+  GitCompare,
+  RefreshCw,
+  RotateCcw,
+  ShieldAlert,
+  ShieldCheck,
+  Trash2,
+  X,
+} from 'lucide-react';
+import {
+  Area,
+  AreaChart,
+  CartesianGrid,
+  Legend,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
+import { api } from '../api/client.ts';
+import { ProtocolBadge, RunStatusBadge } from '../components/StatusBadge.tsx';
+import { useToast } from '../components/Toast.tsx';
+
+interface CompareRow {
+  label: string;
+  unit: string;
+  valA: number;
+  valB: number;
+  higherIsBetter: boolean;
+}
+
+function buildCompareRows(a: TestRunRecord, b: TestRunRecord): CompareRow[] {
+  const sa = a.summary;
+  const sb = b.summary;
+  const avgPduTps = (r: TestRunRecord) => {
+    const ms = r.summary?.elapsedMs || 1000;
+    return Number((((r.summary?.totalPduSent ?? 0) * 1000) / Math.max(100, ms)).toFixed(1));
+  };
+  return [
+    {
+      label: '总 PDU 提交量',
+      unit: 'PDU',
+      valA: sa?.totalPduSent ?? 0,
+      valB: sb?.totalPduSent ?? 0,
+      higherIsBetter: true,
+    },
+    {
+      label: '逻辑短信发送量',
+      unit: '条',
+      valA: sa?.totalLogicalSent ?? 0,
+      valB: sb?.totalLogicalSent ?? 0,
+      higherIsBetter: true,
+    },
+    {
+      label: '平均 PDU 吞吐',
+      unit: 'PDU/s',
+      valA: avgPduTps(a),
+      valB: avgPduTps(b),
+      higherIsBetter: true,
+    },
+    {
+      label: 'Submit 提交成功率',
+      unit: '%',
+      valA: sa?.submitSuccessRate ?? 100,
+      valB: sb?.submitSuccessRate ?? 100,
+      higherIsBetter: true,
+    },
+    {
+      label: 'Submit 平均延迟',
+      unit: 'ms',
+      valA: sa?.submitLatency.avg ?? 0,
+      valB: sb?.submitLatency.avg ?? 0,
+      higherIsBetter: false,
+    },
+    {
+      label: 'Submit P95 延迟',
+      unit: 'ms',
+      valA: sa?.submitLatency.p95 ?? 0,
+      valB: sb?.submitLatency.p95 ?? 0,
+      higherIsBetter: false,
+    },
+    {
+      label: 'Submit P99 延迟',
+      unit: 'ms',
+      valA: sa?.submitLatency.p99 ?? 0,
+      valB: sb?.submitLatency.p99 ?? 0,
+      higherIsBetter: false,
+    },
+    {
+      label: '回执送达率',
+      unit: '%',
+      valA: sa?.reportDeliveryRate ?? 100,
+      valB: sb?.reportDeliveryRate ?? 100,
+      higherIsBetter: true,
+    },
+    {
+      label: '回执端到端均值',
+      unit: 'ms',
+      valA: sa?.reportLatency.avg ?? 0,
+      valB: sb?.reportLatency.avg ?? 0,
+      higherIsBetter: false,
+    },
+  ];
+}
+
+export function ReportsPage({
+  onRerunConfig,
+}: {
+  onRerunConfig?: (cfg: LoadTestConfig) => void;
+}) {
+  const { pushToast } = useToast();
+  const [runs, setRuns] = useState<TestRunRecord[]>([]);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [compareIds, setCompareIds] = useState<string[]>([]);
+  const [detail, setDetail] = useState<{
+    run: TestRunRecord;
+    snapshots: MetricsSnapshot[];
+  } | null>(null);
+
+  const loadRuns = async () => {
+    const list = await api.listRuns().catch(() => []);
+    setRuns(list);
+    if (list.length > 0 && (!selectedId || !list.some((r) => r.id === selectedId))) {
+      setSelectedId(list[0].id);
+    }
+    setCompareIds((prev) => prev.filter((id) => list.some((r) => r.id === id)));
+  };
+
+  useEffect(() => {
+    loadRuns();
+  }, []);
+
+  useEffect(() => {
+    if (!selectedId) {
+      setDetail(null);
+      return;
+    }
+    api.getRunDetail(selectedId).then(setDetail).catch(() => {});
+  }, [selectedId]);
+
+  const toggleCompare = (id: string) => {
+    setCompareIds((prev) => {
+      if (prev.includes(id)) return prev.filter((x) => x !== id);
+      if (prev.length >= 2) {
+        pushToast('info', '最多选择 2 份报告进行并排对比，已替换最早勾选项');
+        return [prev[1], id];
+      }
+      return [...prev, id];
+    });
+  };
+
+  const handleDelete = async (id: string, name: string) => {
+    try {
+      await api.deleteRun(id);
+      if (selectedId === id) {
+        setSelectedId(null);
+        setDetail(null);
+      }
+      setCompareIds((prev) => prev.filter((x) => x !== id));
+      pushToast('info', `已删除压测报告「${name}」`);
+      await loadRuns();
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const comparePair =
+    compareIds.length === 2
+      ? [
+          runs.find((r) => r.id === compareIds[0]),
+          runs.find((r) => r.id === compareIds[1]),
+        ].filter((r): r is TestRunRecord => Boolean(r))
+      : [];
+
+  const chartData =
+    detail?.snapshots.map((pt) => ({
+      elapsedSec: Number((pt.elapsedMs / 1000).toFixed(1)),
+      pduTps: pt.pduTps,
+      respTps: pt.respTps,
+      reportTps: pt.reportTps,
+    })) ?? [];
+
+  const summary = detail?.run.summary;
+  const errorEntries = Object.entries(summary?.errorCodes ?? {}).sort(
+    (a, b) => b[1] - a[1]
+  );
+
+  return (
+    <div className="grid grid-cols-1 items-start gap-5 lg:grid-cols-[340px_minmax(0,1fr)]">
+      {/* Left Master List */}
+      <aside className="overflow-hidden rounded-[10px] border border-line bg-panel shadow-panel">
+        <div className="flex items-center justify-between border-b border-line px-4 py-3">
+          <div className="flex items-center gap-2">
+            <h1 className="text-sm font-semibold text-ink">
+              历史压测记录 ({runs.length})
+            </h1>
+            {compareIds.length > 0 && (
+              <span className="rounded-[4px] bg-brand/12 px-1.5 py-0.5 font-mono text-[11px] font-medium text-brand">
+                对比 {compareIds.length}/2
+              </span>
+            )}
+          </div>
+          <button
+            onClick={loadRuns}
+            title="刷新列表"
+            className="rounded-[5px] p-1 text-ink-2 hover:bg-well hover:text-ink"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+          </button>
+        </div>
+
+        <div className="max-h-[680px] divide-y divide-line overflow-y-auto">
+          {runs.length === 0 ? (
+            <div className="px-4 py-12 text-center text-xs text-ink-3">
+              暂无历史压测报告
+            </div>
+          ) : (
+            runs.map((r) => {
+              const active = detail?.run.id === r.id && comparePair.length < 2;
+              const checkedCompare = compareIds.includes(r.id);
+              return (
+                <div
+                  key={r.id}
+                  onClick={() => setSelectedId(r.id)}
+                  className={`cursor-pointer px-4 py-3 transition-colors ${
+                    active ? 'bg-brand/10' : 'hover:bg-hover'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex min-w-0 flex-1 items-center gap-2">
+                      <input
+                        type="checkbox"
+                        checked={checkedCompare}
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={() => toggleCompare(r.id)}
+                        title="勾选加入双报告对比"
+                        className="h-3.5 w-3.5 shrink-0 accent-brand"
+                      />
+                      <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-ink">
+                        {r.name}
+                      </span>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <RunStatusBadge status={r.status} />
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleDelete(r.id, r.name);
+                        }}
+                        title="删除报告"
+                        className="rounded-[4px] p-1 text-ink-3 hover:bg-danger/10 hover:text-danger"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="mt-1.5 pl-5.5 font-mono text-[11px] text-ink-3 tabular-nums">
+                    {new Date(r.startedAt).toLocaleString('zh-CN')}
+                  </div>
+
+                  <div className="mt-2 flex items-center justify-between pl-5.5 font-mono text-xs text-ink-2 tabular-nums">
+                    <span>{r.summary?.totalPduSent ?? 0} PDU</span>
+                    <span className="text-ok">
+                      成功率 {r.summary?.submitSuccessRate ?? 100}%
+                    </span>
+                    <span>P95 {r.summary?.submitLatency.p95 ?? 0}ms</span>
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+      </aside>
+
+      {/* Right Report Replay OR 2-Run Comparison Workbench */}
+      <section className="min-w-0 space-y-5">
+        {comparePair.length === 2 ? (
+          <div className="overflow-hidden rounded-[10px] border border-line bg-panel shadow-panel">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-5 py-4">
+              <div className="flex items-center gap-2.5">
+                <GitCompare className="h-4 w-4 text-brand" />
+                <div>
+                  <h2 className="text-base font-semibold text-ink">双报告并排对比</h2>
+                  <p className="text-xs text-ink-3">
+                    基准 A：{comparePair[0].name} vs 对比 B：{comparePair[1].name}
+                  </p>
+                </div>
+              </div>
+              <button
+                onClick={() => setCompareIds([])}
+                className="inline-flex h-8 items-center gap-1 rounded-[5px] border border-line-strong bg-bench px-3 text-xs font-medium text-ink hover:bg-well"
+              >
+                <X className="h-3.5 w-3.5" />
+                <span>退出对比</span>
+              </button>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-[13px]">
+                <thead>
+                  <tr className="border-b border-line bg-bench text-xs text-ink-2">
+                    <th className="py-2.5 pl-5 pr-3 font-medium">核心指标</th>
+                    <th className="px-3 py-2.5 font-medium">
+                      基准 A（{comparePair[0].name}）
+                    </th>
+                    <th className="px-3 py-2.5 font-medium">
+                      对比 B（{comparePair[1].name}）
+                    </th>
+                    <th className="py-2.5 pl-3 pr-5 text-right font-medium">
+                      变化差值 (B - A)
+                    </th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-line">
+                  {buildCompareRows(comparePair[0], comparePair[1]).map((row) => {
+                    const diff = Number((row.valB - row.valA).toFixed(2));
+                    const improved =
+                      diff === 0 ? null : row.higherIsBetter ? diff > 0 : diff < 0;
+                    return (
+                      <tr key={row.label} className="hover:bg-hover">
+                        <td className="py-3 pl-5 pr-3 font-medium text-ink">
+                          {row.label}
+                        </td>
+                        <td className="px-3 py-3 font-mono text-ink-2 tabular-nums">
+                          {row.valA} {row.unit}
+                        </td>
+                        <td className="px-3 py-3 font-mono font-semibold text-ink tabular-nums">
+                          {row.valB} {row.unit}
+                        </td>
+                        <td className="py-3 pl-3 pr-5 text-right font-mono tabular-nums">
+                          {diff === 0 ? (
+                            <span className="text-ink-3">持平</span>
+                          ) : (
+                            <span
+                              className={`rounded-[4px] px-2 py-0.5 text-xs font-medium ${
+                                improved
+                                  ? 'bg-ok/12 text-ok'
+                                  : 'bg-danger/12 text-danger'
+                              }`}
+                            >
+                              {diff > 0 ? `+${diff}` : diff} {row.unit}
+                            </span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        ) : !detail ? (
+          <div className="flex min-h-[420px] flex-col items-center justify-center rounded-[10px] border border-line bg-panel p-8 text-center shadow-panel">
+            <p className="text-sm font-medium text-ink">未选中压测报告</p>
+            <p className="mt-1 text-xs text-ink-3">
+              从左侧列表选择任意历史任务即可回放波形并导出报告，勾选任意两项可并排对比
+            </p>
+          </div>
+        ) : (
+          <>
+            {/* Top Bar + Exports */}
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-[10px] border border-line bg-panel px-5 py-4 shadow-panel">
+              <div>
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <h2 className="text-base font-semibold text-ink">
+                    {detail.run.name}
+                  </h2>
+                  <RunStatusBadge status={detail.run.status} />
+                  {summary?.sla?.enabled && (
+                    <span
+                      className={`inline-flex items-center gap-1 rounded-[4px] border px-2 py-0.5 text-[11px] font-medium ${
+                        summary.sla.breached
+                          ? 'border-danger/35 bg-danger/10 text-danger'
+                          : 'border-ok/35 bg-ok/10 text-ok'
+                      }`}
+                    >
+                      {summary.sla.breached ? (
+                        <ShieldAlert className="h-3 w-3" />
+                      ) : (
+                        <ShieldCheck className="h-3 w-3" />
+                      )}
+                      <span>{summary.sla.breached ? 'SLA 未达标' : 'SLA 达标'}</span>
+                    </span>
+                  )}
+                </div>
+                <div className="mt-1 flex flex-wrap gap-4 font-mono text-xs text-ink-3 tabular-nums">
+                  <span>ID {detail.run.id}</span>
+                  <span>采样 {detail.snapshots.length} 点</span>
+                  <span>{new Date(detail.run.startedAt).toLocaleString('zh-CN')}</span>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {onRerunConfig && (
+                  <button
+                    type="button"
+                    onClick={() => onRerunConfig(detail.run.config)}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-[5px] border border-brand/40 bg-brand/10 px-3 text-xs font-medium text-brand hover:bg-brand/15"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    <span>以此配置复压</span>
+                  </button>
+                )}
+                {(['json', 'csv', 'html'] as const).map((fmt) => (
+                  <a
+                    key={fmt}
+                    href={`/api/load-tests/${encodeURIComponent(detail.run.id)}/export?format=${fmt}`}
+                    download
+                    className="inline-flex h-8 items-center gap-1.5 rounded-[5px] border border-line-strong bg-bench px-3 text-xs font-medium uppercase text-ink hover:border-brand hover:bg-panel hover:text-brand"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>导出 {fmt}</span>
+                  </a>
+                ))}
+              </div>
+            </div>
+
+            {summary?.sla?.breached && summary.sla.reasons.length > 0 && (
+              <div className="rounded-[8px] border border-danger/35 bg-danger/10 px-4 py-2.5 text-xs text-danger">
+                <strong>SLA 违例触发详情：</strong>
+                {summary.sla.reasons.join('；')}
+              </div>
+            )}
+
+            {/* Summary Ledger */}
+            <div className="grid grid-cols-2 gap-px overflow-hidden rounded-[10px] border border-line bg-line shadow-panel sm:grid-cols-4">
+              <div className="bg-panel p-4">
+                <div className="text-xs text-ink-3">总 PDU / 逻辑短信</div>
+                <div className="mt-1 font-mono text-lg font-semibold text-ink tabular-nums">
+                  {summary?.totalPduSent ?? 0} / {summary?.totalLogicalSent ?? 0}
+                </div>
+              </div>
+              <div className="bg-panel p-4">
+                <div className="text-xs text-ink-3">提交成功率</div>
+                <div className="mt-1 font-mono text-lg font-semibold text-ok tabular-nums">
+                  {summary?.submitSuccessRate ?? 100}%
+                </div>
+              </div>
+              <div className="bg-panel p-4">
+                <div className="text-xs text-ink-3">Submit P95 / P99</div>
+                <div className="mt-1 font-mono text-lg font-semibold text-warn tabular-nums">
+                  {summary?.submitLatency.p95 ?? 0} / {summary?.submitLatency.p99 ?? 0} ms
+                </div>
+              </div>
+              <div className="bg-panel p-4">
+                <div className="text-xs text-ink-3">回执送达率</div>
+                <div className="mt-1 font-mono text-lg font-semibold text-brand tabular-nums">
+                  {summary?.reportDeliveryRate ?? 100}% ({summary?.totalReportsDelivered ?? 0})
+                </div>
+              </div>
+            </div>
+
+            {/* Embedded Dark Scope Chart Replay */}
+            <div className="scope-surface rounded-[10px] border border-scope-line bg-scope p-4 text-[#E6EDF5]">
+              <div className="mb-3 text-xs font-medium text-[#94A3B8]">
+                历史吞吐波形回放
+              </div>
+              <div className="h-64 rounded-[6px] border border-[#1E2733] bg-[#0B0F15] p-2">
+                <ResponsiveContainer width="100%" height="100%">
+                  <AreaChart data={chartData}>
+                    <CartesianGrid strokeDasharray="2 4" stroke="#1F2A37" />
+                    <XAxis
+                      dataKey="elapsedSec"
+                      type="number"
+                      domain={['dataMin', 'dataMax']}
+                      tickFormatter={(v) => `${v}s`}
+                      stroke="#64748B"
+                      fontSize={11}
+                    />
+                    <YAxis stroke="#64748B" fontSize={11} />
+                    <Tooltip
+                      labelFormatter={(v) => `第 ${v} 秒`}
+                      contentStyle={{
+                        backgroundColor: '#161E29',
+                        borderColor: '#334155',
+                        borderRadius: '6px',
+                        fontSize: '12px',
+                        color: '#E6EDF5',
+                      }}
+                    />
+                    <Legend wrapperStyle={{ fontSize: '11px' }} />
+                    <Area
+                      type="monotone"
+                      dataKey="pduTps"
+                      name="PDU TPS"
+                      stroke="#38BDF8"
+                      fill="#38BDF8"
+                      fillOpacity={0.18}
+                      isAnimationActive={false}
+                    />
+                    <Area
+                      type="monotone"
+                      dataKey="respTps"
+                      name="响应 TPS"
+                      stroke="#34D399"
+                      fill="transparent"
+                      isAnimationActive={false}
+                    />
+                    <Area
+                      type="monotone"
+                      dataKey="reportTps"
+                      name="回执 TPS"
+                      stroke="#A78BFA"
+                      fill="transparent"
+                      isAnimationActive={false}
+                    />
+                  </AreaChart>
+                </ResponsiveContainer>
+              </div>
+            </div>
+
+            {/* Per-Channel Summary + Error Code Breakdown */}
+            <div className="grid grid-cols-1 gap-5 xl:grid-cols-[1.7fr_1fr]">
+              <div className="overflow-hidden rounded-[10px] border border-line bg-panel shadow-panel">
+                <div className="border-b border-line px-4 py-3 text-sm font-semibold text-ink">
+                  分通道统计明细
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-[13px]">
+                    <thead>
+                      <tr className="border-b border-line bg-bench text-xs text-ink-2">
+                        <th className="py-2 pl-4 pr-3 font-medium">通道</th>
+                        <th className="px-3 py-2 font-medium">协议</th>
+                        <th className="px-3 py-2 font-medium">逻辑短信</th>
+                        <th className="px-3 py-2 font-medium">PDU 成功 / 失败</th>
+                        <th className="py-2 pl-3 pr-4 font-medium">回执送达 / 接收</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-line">
+                      {(summary?.channelMetrics ?? []).map((c) => (
+                        <tr key={c.channelId} className="hover:bg-hover">
+                          <td className="py-2.5 pl-4 pr-3 font-medium text-ink">
+                            {c.channelName}
+                          </td>
+                          <td className="px-3 py-2.5">
+                            <ProtocolBadge protocol={c.protocol} />
+                          </td>
+                          <td className="px-3 py-2.5 font-mono tabular-nums">
+                            {c.logicalSent}
+                          </td>
+                          <td className="px-3 py-2.5 font-mono tabular-nums">
+                            <span className="text-ok">{c.pduSuccess}</span>
+                            <span className="mx-1 text-line-strong">/</span>
+                            <span className="text-danger">{c.pduFailed}</span>
+                          </td>
+                          <td className="py-2.5 pl-3 pr-4 font-mono tabular-nums">
+                            {c.reportsDelivered} / {c.reportsReceived}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div className="rounded-[10px] border border-line bg-panel shadow-panel">
+                <div className="border-b border-line px-4 py-3 text-sm font-semibold text-ink">
+                  错误码汇总
+                </div>
+                <div className="p-4">
+                  {errorEntries.length === 0 ? (
+                    <div className="rounded-[6px] border border-ok/30 bg-ok/10 px-4 py-5 text-center text-xs font-medium text-ok">
+                      全程无错误码 (0 errors)
+                    </div>
+                  ) : (
+                    <div className="space-y-2 text-xs">
+                      {errorEntries.map(([code, cnt]) => (
+                        <div
+                          key={code}
+                          className="flex items-center justify-between rounded-[5px] border border-line bg-bench px-3 py-2 font-mono"
+                        >
+                          <span className="text-danger">{code}</span>
+                          <span className="font-semibold text-ink tabular-nums">
+                            {cnt}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {(detail.run.failedSamples?.length ?? 0) > 0 && (
+              <div className="overflow-hidden rounded-[10px] border border-line bg-panel shadow-panel">
+                <div className="flex items-center justify-between border-b border-line px-4 py-3">
+                  <h3 className="text-sm font-semibold text-ink">
+                    失败与异常回执样本明细 ({detail.run.failedSamples!.length})
+                  </h3>
+                  <span className="text-xs text-ink-3">最多留样最近 100 条异常</span>
+                </div>
+                <div className="max-h-72 overflow-y-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="sticky top-0 border-b border-line bg-bench text-ink-2">
+                      <tr>
+                        <th className="py-2 pl-4 pr-2 font-medium">时间</th>
+                        <th className="px-2 py-2 font-medium">协议</th>
+                        <th className="px-2 py-2 font-medium">阶段</th>
+                        <th className="px-2 py-2 font-medium">错误码</th>
+                        <th className="px-2 py-2 font-medium">号码 / MsgID</th>
+                        <th className="py-2 pl-2 pr-4 font-medium">诊断说明</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-line">
+                      {detail.run.failedSamples!.map((f) => (
+                        <tr key={f.id} className="hover:bg-hover">
+                          <td className="whitespace-nowrap py-2 pl-4 pr-2 font-mono text-[11px] text-ink-3 tabular-nums">
+                            {new Date(f.timestamp).toLocaleTimeString('zh-CN')}
+                          </td>
+                          <td className="px-2 py-2">
+                            <ProtocolBadge protocol={f.protocol} />
+                          </td>
+                          <td className="px-2 py-2 text-ink-2">
+                            {f.kind === 'report_failed'
+                              ? '状态回执'
+                              : f.kind === 'timeout'
+                                ? '提交超时'
+                                : f.kind === 'net_error'
+                                  ? '网络异常'
+                                  : 'Submit 拒收'}
+                          </td>
+                          <td className="px-2 py-2 font-mono font-semibold text-danger">
+                            {f.code}
+                          </td>
+                          <td className="px-2 py-2 font-mono text-[11px] text-ink-2">
+                            {f.phone || f.msgId || '-'}
+                          </td>
+                          <td className="py-2 pl-2 pr-4 text-ink-2">
+                            {f.message || '-'}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+          </>
+        )}
+      </section>
+    </div>
+  );
+}

@@ -1,0 +1,14 @@
+services:
+  sms-lab:
+    build: .
+    container_name: sms-lab
+    restart: unless-stopped
+    ports:
+      - "3100:3100"
+      - "8802:8802"
+    volumes:
+      - ./data:/app/backend/data
+    environment:
+      NODE_ENV: production
+      PORT: "3100"
+      SMS_LAB_DB_PATH: "/app/backend/data/sms-lab.db"

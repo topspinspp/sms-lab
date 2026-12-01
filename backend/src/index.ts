@@ -1,0 +1,190 @@
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import express from 'express';
+import { formatPrometheusMetrics } from './api/prometheus.js';
+import { createApiRouter } from './api/routes.js';
+import { WsHub } from './api/ws.js';
+import { SmsLabDatabase } from './db/database.js';
+import { LoadRunner } from './engine/load-runner.js';
+import { PacketCaptureBuffer } from './engine/packet-capture.js';
+import { MockManager } from './mock/mock-manager.js';
+
+export interface SmsLabAppOptions {
+  port?: number;
+  dbPath?: string;
+  basePortOffset?: number;
+  sgipCallbackPort?: number;
+}
+
+/**
+ * Reads the platform version from the root package.json
+ * (works for both the source tree and the packaged release layout).
+ */
+function readAppVersion(): string {
+  try {
+    const dir = path.dirname(fileURLToPath(import.meta.url));
+    const pkgPath = path.resolve(dir, '../../package.json');
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: string };
+    return pkg.version ?? 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
+
+export interface ShutdownProcessLike {
+  on(signal: 'SIGINT' | 'SIGTERM', listener: () => void): unknown;
+  exit(code?: number): unknown;
+}
+
+/**
+ * Registers idempotent SIGINT / SIGTERM handlers that run the graceful `shutdown()`
+ * (finalizes any active load test, stops Mock gateways, closes WebSocket/HTTP/SQLite)
+ * and force-exits if shutdown takes longer than `forceExitMs`.
+ */
+export function installGracefulShutdown(
+  shutdown: () => Promise<void>,
+  proc: ShutdownProcessLike = process,
+  forceExitMs = 15_000
+): void {
+  let shuttingDown = false;
+  const handle = (signal: string): void => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[SMS-Lab] Received ${signal}, shutting down gracefully...`);
+    const timer = setTimeout(() => proc.exit(1), forceExitMs);
+    timer.unref();
+    shutdown().then(
+      () => proc.exit(0),
+      () => proc.exit(1)
+    );
+  };
+  proc.on('SIGINT', () => handle('SIGINT'));
+  proc.on('SIGTERM', () => handle('SIGTERM'));
+}
+
+export async function createSmsLabApp(options: SmsLabAppOptions = {}) {
+  const db = new SmsLabDatabase(options.dbPath);
+  const recovered = db.recoverInterruptedRuns();
+  if (recovered > 0) {
+    console.warn(
+      `[SMS-Lab] Marked ${recovered} load test run(s) interrupted by a previous shutdown as failed.`
+    );
+  }
+  const packetCapture = new PacketCaptureBuffer(500);
+
+  const app = express();
+  app.use(express.json({ limit: '2mb' }));
+  app.use(
+    (
+      err: unknown,
+      _req: express.Request,
+      res: express.Response,
+      next: express.NextFunction
+    ) => {
+      if (
+        err instanceof SyntaxError &&
+        (err as SyntaxError & { status?: unknown }).status === 400
+      ) {
+        res.status(400).json({ error: '请求体 JSON 格式错误' });
+        return;
+      }
+      next(err);
+    }
+  );
+
+  const server = http.createServer(app);
+  const wsHub = new WsHub(server);
+
+  packetCapture.subscribe((pkt) => wsHub.emitPacket(pkt));
+
+  const mockManager = new MockManager({
+    basePortOffset: options.basePortOffset,
+    sgipCallbackPort: options.sgipCallbackPort,
+    onPacket: (event) => packetCapture.record(event),
+    onInboxUpdate: (item) => wsHub.emitMockInbox(item),
+    onMoMessage: (item) => wsHub.emitMoMessage(item),
+  });
+
+  await mockManager.startAll();
+
+  const loadRunner = new LoadRunner({
+    db,
+    mockManager,
+    packetCapture,
+    onMetricsTick: (snap) => wsHub.emitMetrics(snap),
+    onRunStateChange: (run) => wsHub.emitRunState(run),
+  });
+
+  app.use(
+    '/api',
+    createApiRouter({
+      db,
+      mockManager,
+      packetCapture,
+      loadRunner,
+      version: readAppVersion(),
+    })
+  );
+
+  app.get('/metrics', (_req, res) => {
+    res.setHeader('Content-Type', 'text/plain; version=0.0.4; charset=utf-8');
+    res.send(formatPrometheusMetrics({ mockManager, loadRunner }));
+  });
+
+  // Serve built frontend in production or when frontend/dist exists
+  const currentDir = path.dirname(fileURLToPath(import.meta.url));
+  const frontendDist = path.resolve(currentDir, '../../frontend/dist');
+  if (fs.existsSync(path.join(frontendDist, 'index.html'))) {
+    app.use(express.static(frontendDist));
+    app.get(/^(?!\/api|\/ws|\/metrics).*/, (_req, res) => {
+      res.sendFile(path.join(frontendDist, 'index.html'));
+    });
+  }
+
+  const port = options.port ?? Number(process.env.PORT || 3100);
+  await new Promise<void>((resolve) => {
+    server.listen(port, '0.0.0.0', () => resolve());
+  });
+
+  const address = server.address();
+  const actualPort = typeof address === 'object' && address ? address.port : port;
+
+  const shutdown = async () => {
+    await loadRunner.stopRun().catch(() => {});
+    await mockManager.stopAll().catch(() => {});
+    wsHub.close();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    db.close();
+  };
+
+  return {
+    app,
+    server,
+    port: actualPort,
+    db,
+    mockManager,
+    packetCapture,
+    loadRunner,
+    wsHub,
+    shutdown,
+  };
+}
+
+// Start directly when executed as main entrypoint
+const isMain =
+  process.argv[1] &&
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+
+if (isMain) {
+  createSmsLabApp()
+    .then(({ port, shutdown }) => {
+      installGracefulShutdown(shutdown);
+      console.log(`[SMS-Lab] Server listening on http://127.0.0.1:${port}`);
+    })
+    .catch((err) => {
+      console.error('[SMS-Lab] Fatal startup error:', err);
+      process.exit(1);
+    });
+}

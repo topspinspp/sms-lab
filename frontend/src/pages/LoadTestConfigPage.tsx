@@ -1,0 +1,1191 @@
+import { useEffect, useRef, useState } from 'react';
+import type {
+  ChannelConfig,
+  EncodingMode,
+  LoadMode,
+  LoadTestConfig,
+  LoadTestPlan,
+  PhoneMode,
+  RateLimitUnit,
+  SmsTemplate,
+  UdhMode,
+} from '@sms-lab/shared';
+import {
+  BookmarkPlus,
+  ChevronDown,
+  ChevronUp,
+  Play,
+  Sparkles,
+  Trash2,
+  Upload,
+} from 'lucide-react';
+import { api } from '../api/client.ts';
+import { PROTOCOL_META, ProtocolBadge } from '../components/StatusBadge.tsx';
+import { useToast } from '../components/Toast.tsx';
+
+function LoadProfilePreviewSvg({
+  loadMode,
+  targetQps,
+  stepStartQps,
+  stepIncrementQps,
+  stepIntervalSec,
+  stepMaxQps,
+  burstBaseQps,
+  burstPeakQps,
+  burstCycleSec,
+  burstPeakSec,
+  durationSec,
+}: {
+  loadMode: LoadMode;
+  targetQps: number;
+  stepStartQps: number;
+  stepIncrementQps: number;
+  stepIntervalSec: number;
+  stepMaxQps: number;
+  burstBaseQps: number;
+  burstPeakQps: number;
+  burstCycleSec: number;
+  burstPeakSec: number;
+  durationSec: number;
+}) {
+  const w = 280;
+  const h = 92;
+  const padX = 8;
+  const padY = 12;
+  const innerW = w - padX * 2;
+  const innerH = h - padY * 2;
+  const totalSec = Math.max(4, durationSec || 20);
+
+  const sampleAt = (sec: number): number => {
+    switch (loadMode) {
+      case 'step': {
+        const idx = Math.floor(sec / Math.max(1, stepIntervalSec));
+        return Math.min(stepMaxQps, Math.max(1, stepStartQps + idx * stepIncrementQps));
+      }
+      case 'burst': {
+        const c = Math.max(2, burstCycleSec);
+        const p = Math.max(1, Math.min(c, burstPeakSec));
+        return sec % c < p ? burstPeakQps : burstBaseQps;
+      }
+      default:
+        return Math.max(1, targetQps);
+    }
+  };
+
+  const samples: Array<{ t: number; qps: number }> = [];
+  const steps = 40;
+  for (let i = 0; i <= steps; i++) {
+    const t = (i / steps) * totalSec;
+    samples.push({ t, qps: sampleAt(t) });
+  }
+  const maxQ = Math.max(10, ...samples.map((s) => s.qps)) * 1.15;
+
+  const points = samples
+    .map((pt, i) => {
+      const x = padX + (i / steps) * innerW;
+      const y = padY + innerH - (pt.qps / maxQ) * innerH;
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    })
+    .join(' ');
+
+  return (
+    <svg
+      viewBox={`0 0 ${w} ${h}`}
+      className="w-full rounded-[6px] border border-scope-line bg-scope"
+    >
+      <line x1={padX} y1={padY + innerH} x2={w - padX} y2={padY + innerH} stroke="#243041" />
+      <line
+        x1={padX}
+        y1={padY + innerH / 2}
+        x2={w - padX}
+        y2={padY + innerH / 2}
+        stroke="#1B2533"
+        strokeDasharray="3 3"
+      />
+      <polyline fill="none" stroke="#38BDF8" strokeWidth="2" points={points} />
+    </svg>
+  );
+}
+
+export function LoadTestConfigPage({
+  channels,
+  templates,
+  isRunning,
+  prefillConfig,
+  onConsumePrefill,
+  onSelectedChannelsChange,
+  onStarted,
+}: {
+  channels: ChannelConfig[];
+  templates: SmsTemplate[];
+  isRunning: boolean;
+  prefillConfig?: LoadTestConfig | null;
+  onConsumePrefill?: () => void;
+  onSelectedChannelsChange?: (ids: string[]) => void;
+  onStarted: () => void;
+}) {
+  const { pushToast } = useToast();
+  const [name, setName] = useState('三大运营商全场景混压测试');
+  const [selectedChannels, setSelectedChannels] = useState<string[]>([]);
+  const [loadMode, setLoadMode] = useState<LoadMode>('constant');
+  const [rateLimitUnit, setRateLimitUnit] = useState<RateLimitUnit>('logical');
+  const [batchPhonesPerSubmit, setBatchPhonesPerSubmit] = useState(1);
+  const [targetQps, setTargetQps] = useState(100);
+  const [stepStartQps, setStepStartQps] = useState(20);
+  const [stepIncrementQps, setStepIncrementQps] = useState(30);
+  const [stepIntervalSec, setStepIntervalSec] = useState(5);
+  const [stepMaxQps, setStepMaxQps] = useState(200);
+  const [burstBaseQps, setBurstBaseQps] = useState(30);
+  const [burstPeakQps, setBurstPeakQps] = useState(300);
+  const [burstCycleSec, setBurstCycleSec] = useState(12);
+  const [burstPeakSec, setBurstPeakSec] = useState(4);
+  const [totalMessages, setTotalMessages] = useState(1000);
+  const [durationSec, setDurationSec] = useState(20);
+  const [connectionsPerChannel, setConnectionsPerChannel] = useState(2);
+  const [windowSize, setWindowSize] = useState(64);
+  const [encodingMode, setEncodingMode] = useState<EncodingMode>('auto');
+  const [udhMode, setUdhMode] = useState<UdhMode>('6byte');
+  const [phoneMode, setPhoneMode] = useState<PhoneMode>('sequence');
+  const [phonePrefix, setPhonePrefix] = useState('1380013');
+  const [phonePoolText, setPhonePoolText] = useState('');
+  const [enableReportTracking, setEnableReportTracking] = useState(true);
+  const [drainTimeoutSec, setDrainTimeoutSec] = useState(3);
+  const [normalizeCrlf, setNormalizeCrlf] = useState(false);
+
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [slaEnabled, setSlaEnabled] = useState(false);
+  const [minSuccessRatePct, setMinSuccessRatePct] = useState(95);
+  const [maxP99LatencyMs, setMaxP99LatencyMs] = useState(500);
+  const [maxConsecutiveFailures, setMaxConsecutiveFailures] = useState(20);
+  const [autoStopOnBreach, setAutoStopOnBreach] = useState(true);
+  const [webhookUrl, setWebhookUrl] = useState('');
+
+  const [plans, setPlans] = useState<LoadTestPlan[]>([]);
+  const [selectedPlanId, setSelectedPlanId] = useState('');
+  const [planNameInput, setPlanNameInput] = useState('');
+
+  const [weights, setWeights] = useState<Record<string, number>>({});
+  const weightsInitializedRef = useRef(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    onSelectedChannelsChange?.(selectedChannels);
+  }, [selectedChannels, onSelectedChannelsChange]);
+
+  const applyConfig = (cfg: LoadTestConfig) => {
+    setName(cfg.name);
+    const validIds =
+      channels.length > 0
+        ? cfg.channelIds.filter((id) => channels.some((c) => c.id === id))
+        : cfg.channelIds;
+    setSelectedChannels(validIds);
+    setLoadMode(cfg.loadMode);
+    setRateLimitUnit(cfg.rateLimitUnit ?? 'logical');
+    setBatchPhonesPerSubmit(cfg.batchPhonesPerSubmit ?? 1);
+    setTargetQps(cfg.targetQps);
+    setStepStartQps(cfg.stepStartQps);
+    setStepIncrementQps(cfg.stepIncrementQps);
+    setStepIntervalSec(cfg.stepIntervalSec);
+    setStepMaxQps(cfg.stepMaxQps);
+    setBurstBaseQps(cfg.burstBaseQps);
+    setBurstPeakQps(cfg.burstPeakQps);
+    setBurstCycleSec(cfg.burstCycleSec);
+    setBurstPeakSec(cfg.burstPeakSec);
+    setTotalMessages(cfg.totalMessages);
+    setDurationSec(cfg.durationSec);
+    setConnectionsPerChannel(cfg.connectionsPerChannel);
+    setWindowSize(cfg.windowSize);
+    setEncodingMode(cfg.encodingMode);
+    setUdhMode(cfg.udhMode);
+    setPhoneMode(cfg.phoneMode);
+    setPhonePrefix(cfg.phonePrefix);
+    setPhonePoolText((cfg.phonePool ?? []).join('\n'));
+    setEnableReportTracking(cfg.enableReportTracking);
+    setDrainTimeoutSec(cfg.drainTimeoutSec);
+    setNormalizeCrlf(cfg.normalizeCrlf);
+    if (cfg.sla) {
+      setSlaEnabled(cfg.sla.enabled);
+      setMinSuccessRatePct(cfg.sla.minSuccessRatePct);
+      setMaxP99LatencyMs(cfg.sla.maxP99LatencyMs);
+      setMaxConsecutiveFailures(cfg.sla.maxConsecutiveFailures);
+      setAutoStopOnBreach(cfg.sla.autoStopOnBreach);
+      if (cfg.sla.enabled) setAdvancedOpen(true);
+    } else {
+      setSlaEnabled(false);
+    }
+    setWebhookUrl(cfg.webhookUrl ?? '');
+    if (cfg.webhookUrl) setAdvancedOpen(true);
+    const nextW: Record<string, number> = {};
+    for (const s of cfg.scenarios) {
+      nextW[s.templateId] = s.weight;
+    }
+    weightsInitializedRef.current = true;
+    setWeights(nextW);
+  };
+
+  useEffect(() => {
+    api.listPlans().then(setPlans).catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    if (prefillConfig) {
+      applyConfig(prefillConfig);
+      onConsumePrefill?.();
+      pushToast('info', `已回填配置：「${prefillConfig.name}」`);
+    }
+  }, [prefillConfig]);
+
+  useEffect(() => {
+    if (!weightsInitializedRef.current && templates.length > 0) {
+      weightsInitializedRef.current = true;
+      const init: Record<string, number> = {};
+      for (const t of templates.slice(0, 4)) {
+        init[t.id] = 1;
+      }
+      setWeights(init);
+    }
+  }, [templates]);
+
+  const parsePhonePool = (): string[] =>
+    phonePoolText
+      .split(/[\s,;]+/)
+      .map((s) => s.trim())
+      .filter((s) => s.length >= 3);
+
+  const toggleChannel = (id: string) => {
+    setSelectedChannels((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+    );
+  };
+
+  const selectAllScenariosMix = () => {
+    const next: Record<string, number> = {};
+    for (const t of templates) {
+      next[t.id] = 1;
+    }
+    setWeights(next);
+    setSelectedChannels(channels.map((c) => c.id));
+    pushToast('info', '已勾选全部协议通道与全场景混合模板');
+  };
+
+  const activeScenariosCount = Object.values(weights).filter((w) => w > 0).length;
+  const totalConnections = selectedChannels.length * Math.max(1, connectionsPerChannel);
+  const totalWindowSlots = totalConnections * Math.max(1, windowSize);
+  const parsedPool = parsePhonePool();
+
+  const buildConfig = (): LoadTestConfig | null => {
+    const scenarios = Object.entries(weights)
+      .filter(([, w]) => w > 0)
+      .map(([templateId, weight]) => ({ templateId, weight }));
+
+    if (selectedChannels.length === 0) {
+      setError('请至少选择一个目标协议通道');
+      return null;
+    }
+    if (scenarios.length === 0) {
+      setError('请至少勾选一个短信场景模板（权重需大于 0）');
+      return null;
+    }
+    if (phoneMode === 'pool' && parsedPool.length === 0) {
+      setError('自定义号码池模式下请导入或粘贴至少一个有效手机号');
+      return null;
+    }
+
+    return {
+      name,
+      channelIds: selectedChannels,
+      loadMode,
+      rateLimitUnit,
+      batchPhonesPerSubmit,
+      targetQps,
+      stepStartQps,
+      stepIncrementQps,
+      stepIntervalSec,
+      stepMaxQps,
+      burstBaseQps,
+      burstPeakQps,
+      burstCycleSec,
+      burstPeakSec,
+      totalMessages,
+      durationSec,
+      connectionsPerChannel,
+      windowSize,
+      encodingMode,
+      udhMode,
+      phoneMode,
+      phonePrefix,
+      phonePool: parsedPool,
+      scenarios,
+      enableReportTracking,
+      drainTimeoutSec,
+      normalizeCrlf,
+      sla: slaEnabled
+        ? {
+            enabled: true,
+            minSuccessRatePct,
+            maxP99LatencyMs,
+            maxConsecutiveFailures,
+            autoStopOnBreach,
+          }
+        : undefined,
+      webhookUrl: webhookUrl.trim() || undefined,
+    };
+  };
+
+  const handleSavePlan = async () => {
+    setError(null);
+    const cfg = buildConfig();
+    if (!cfg) return;
+    const planTitle = planNameInput.trim() || name.trim() || '未命名方案';
+    try {
+      const saved = await api.createPlan({
+        id: selectedPlanId || undefined,
+        name: planTitle,
+        config: cfg,
+      });
+      const updated = await api.listPlans();
+      setPlans(updated);
+      setSelectedPlanId(saved.id);
+      setPlanNameInput('');
+      pushToast('success', `压测方案「${saved.name}」已保存`);
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleDeletePlan = async () => {
+    if (!selectedPlanId) return;
+    try {
+      await api.deletePlan(selectedPlanId);
+      setPlans((prev) => prev.filter((p) => p.id !== selectedPlanId));
+      setSelectedPlanId('');
+      pushToast('info', '已删除所选压测方案');
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleImportPhoneFile = async (file: File) => {
+    const text = await file.text();
+    const cleaned = text
+      .split(/[\r\n,;]+/)
+      .map((s) => s.trim())
+      .filter((s) => /^\+?\d{5,20}$/.test(s));
+    if (cleaned.length === 0) {
+      pushToast('error', '未在文件中识别到合法手机号格式');
+      return;
+    }
+    setPhonePoolText(cleaned.join('\n'));
+    pushToast('success', `已从 ${file.name} 导入 ${cleaned.length} 个手机号`);
+  };
+
+  const handleStart = async () => {
+    setError(null);
+    const cfg = buildConfig();
+    if (!cfg) return;
+
+    setSubmitting(true);
+    try {
+      await api.startLoadTest(cfg);
+      pushToast('success', `压测任务「${name}」已启动`);
+      onStarted();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setError(msg);
+      pushToast('error', msg);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="grid grid-cols-1 items-start gap-5 lg:grid-cols-[minmax(0,1fr)_320px]">
+      {/* Left Main 3-Step Configuration */}
+      <div className="min-w-0 space-y-5">
+        {error && (
+          <div className="rounded-[8px] border border-danger/40 bg-danger/10 px-4 py-3 text-sm text-danger">
+            {error}
+          </div>
+        )}
+
+        {/* Saved Plans Bar */}
+        <section className="flex flex-wrap items-center justify-between gap-2.5 rounded-[10px] border border-line bg-panel px-4 py-3 shadow-panel">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <span className="font-semibold text-ink-2">压测方案模板</span>
+            <select
+              value={selectedPlanId}
+              onChange={(e) => {
+                const pid = e.target.value;
+                setSelectedPlanId(pid);
+                const found = plans.find((p) => p.id === pid);
+                if (found) {
+                  applyConfig(found.config);
+                  setPlanNameInput(found.name);
+                  pushToast('info', `已加载方案「${found.name}」`);
+                }
+              }}
+              className="h-8 min-w-[180px] rounded-[5px] border border-line-strong bg-panel px-2.5 text-xs text-ink"
+            >
+              <option value="">-- 选择已存方案 ({plans.length}) --</option>
+              {plans.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+            {selectedPlanId && (
+              <button
+                type="button"
+                onClick={handleDeletePlan}
+                title="删除所选方案"
+                className="inline-flex h-8 items-center gap-1 rounded-[5px] border border-line-strong bg-bench px-2.5 text-xs text-ink-2 hover:border-danger hover:text-danger"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                <span>删除</span>
+              </button>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2">
+            <input
+              value={planNameInput}
+              onChange={(e) => setPlanNameInput(e.target.value)}
+              placeholder="方案名称（默认同任务名）"
+              className="h-8 w-44 rounded-[5px] border border-line-strong bg-panel px-2.5 text-xs text-ink"
+            />
+            <button
+              type="button"
+              onClick={handleSavePlan}
+              className="inline-flex h-8 items-center gap-1.5 rounded-[5px] border border-brand/40 bg-brand/10 px-3 text-xs font-medium text-brand hover:bg-brand/15"
+            >
+              <BookmarkPlus className="h-3.5 w-3.5" />
+              <span>{selectedPlanId ? '更新方案' : '保存当前方案'}</span>
+            </button>
+          </div>
+        </section>
+
+        {/* Step 1: Channels */}
+        <section className="min-w-0 overflow-hidden rounded-[10px] border border-line bg-panel shadow-panel">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-5 py-3.5">
+            <div className="flex items-center gap-2.5">
+              <span className="flex h-5 w-5 items-center justify-center rounded-[4px] bg-ink font-mono text-[11px] font-semibold text-panel">
+                1
+              </span>
+              <h2 className="text-sm font-semibold text-ink">选择压测目标通道</h2>
+            </div>
+            <div className="flex items-center gap-1.5 text-xs">
+              <button
+                type="button"
+                onClick={() => setSelectedChannels(channels.map((c) => c.id))}
+                className="h-7 rounded-[4px] border border-line bg-bench px-2.5 text-ink-2 hover:border-brand hover:text-brand"
+              >
+                全选
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  setSelectedChannels(
+                    channels.filter((c) => c.isBuiltinMock).map((c) => c.id)
+                  )
+                }
+                className="h-7 rounded-[4px] border border-line bg-bench px-2.5 text-ink-2 hover:border-brand hover:text-brand"
+              >
+                仅内置 Mock
+              </button>
+              <button
+                type="button"
+                onClick={() => setSelectedChannels([])}
+                className="h-7 rounded-[4px] border border-line bg-bench px-2.5 text-ink-2 hover:border-danger hover:text-danger"
+              >
+                清空
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-2.5 p-4 sm:grid-cols-2">
+            {channels.map((ch) => {
+              const checked = selectedChannels.includes(ch.id);
+              const meta = PROTOCOL_META[ch.protocol];
+              return (
+                <label
+                  key={ch.id}
+                  className={`flex cursor-pointer items-center justify-between rounded-[6px] border px-3.5 py-2.5 transition-colors ${
+                    checked
+                      ? 'border-brand bg-brand/8'
+                      : 'border-line bg-bench/70 hover:border-line-strong hover:bg-hover'
+                  }`}
+                  style={{ borderLeftWidth: '3px', borderLeftColor: meta.color }}
+                >
+                  <div className="flex min-w-0 items-center gap-3">
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() => toggleChannel(ch.id)}
+                      className="h-4 w-4 accent-brand"
+                    />
+                    <div className="min-w-0">
+                      <div className="truncate text-sm font-medium text-ink">
+                        {ch.name}
+                      </div>
+                      <div className="mt-0.5 flex gap-3 font-mono text-[11px] text-ink-3 tabular-nums">
+                        <span>
+                          {ch.host}:{ch.port}
+                        </span>
+                        <span>账号 {ch.account}</span>
+                      </div>
+                    </div>
+                  </div>
+                  <ProtocolBadge protocol={ch.protocol} />
+                </label>
+              );
+            })}
+          </div>
+        </section>
+
+        {/* Step 2: Load Mode & Protocol Options */}
+        <section className="min-w-0 overflow-hidden rounded-[10px] border border-line bg-panel shadow-panel">
+          <div className="flex items-center justify-between border-b border-line px-5 py-3.5">
+            <div className="flex items-center gap-2.5">
+              <span className="flex h-5 w-5 items-center justify-center rounded-[4px] bg-ink font-mono text-[11px] font-semibold text-panel">
+                2
+              </span>
+              <h2 className="text-sm font-semibold text-ink">施压曲线与并发参数</h2>
+            </div>
+          </div>
+
+          <div className="space-y-4 p-5">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div>
+                <label className="mb-1.5 block text-xs font-medium text-ink-2">
+                  任务名称
+                </label>
+                <input
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  className="h-9 w-full rounded-[6px] border border-line-strong bg-panel px-3 text-[13px] text-ink focus:border-brand focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="mb-1.5 block text-xs font-medium text-ink-2">
+                  施压模式
+                </label>
+                <div className="grid h-9 grid-cols-4 rounded-[6px] border border-line bg-well p-0.5 text-xs">
+                  {(
+                    [
+                      { id: 'constant', label: '恒定' },
+                      { id: 'step', label: '阶梯' },
+                      { id: 'burst', label: '脉冲' },
+                      { id: 'fixed_count', label: '总量' },
+                    ] as const
+                  ).map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => setLoadMode(m.id)}
+                      className={`rounded-[4px] font-medium transition-colors ${
+                        loadMode === m.id
+                          ? 'bg-panel text-ink shadow-xs'
+                          : 'text-ink-2 hover:text-ink'
+                      }`}
+                    >
+                      {m.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3 rounded-[6px] border border-line bg-bench p-3.5 sm:grid-cols-4">
+              {loadMode === 'fixed_count' ? (
+                <div>
+                  <label className="mb-1 block text-xs text-ink-2">总条数 (逻辑短信)</label>
+                  <input
+                    type="number"
+                    min={1}
+                    value={totalMessages}
+                    onChange={(e) => setTotalMessages(Number(e.target.value))}
+                    className="w-full rounded-[5px] border border-line-strong bg-panel px-2.5 py-1.5 font-mono text-sm tabular-nums focus:border-brand focus:outline-none"
+                  />
+                </div>
+              ) : (
+                <div>
+                  <label className="mb-1 block text-xs text-ink-2">持续时长 (秒)</label>
+                  <input
+                    type="number"
+                    min={1}
+                    value={durationSec}
+                    onChange={(e) => setDurationSec(Number(e.target.value))}
+                    className="w-full rounded-[5px] border border-line-strong bg-panel px-2.5 py-1.5 font-mono text-sm tabular-nums focus:border-brand focus:outline-none"
+                  />
+                </div>
+              )}
+
+              {(loadMode === 'constant' || loadMode === 'fixed_count') && (
+                <div>
+                  <label className="mb-1 block text-xs text-ink-2">目标速率 (条/s)</label>
+                  <input
+                    type="number"
+                    min={1}
+                    value={targetQps}
+                    onChange={(e) => setTargetQps(Number(e.target.value))}
+                    className="w-full rounded-[5px] border border-line-strong bg-panel px-2.5 py-1.5 font-mono text-sm text-brand tabular-nums focus:border-brand focus:outline-none"
+                  />
+                </div>
+              )}
+
+              {loadMode === 'step' && (
+                <>
+                  <div>
+                    <label className="mb-1 block text-xs text-ink-2">起始 QPS</label>
+                    <input
+                      type="number"
+                      value={stepStartQps}
+                      onChange={(e) => setStepStartQps(Number(e.target.value))}
+                      className="w-full rounded-[5px] border border-line-strong bg-panel px-2.5 py-1.5 font-mono text-sm tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs text-ink-2">阶梯步长</label>
+                    <input
+                      type="number"
+                      value={stepIncrementQps}
+                      onChange={(e) => setStepIncrementQps(Number(e.target.value))}
+                      className="w-full rounded-[5px] border border-line-strong bg-panel px-2.5 py-1.5 font-mono text-sm tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs text-ink-2">每阶时长 (秒)</label>
+                    <input
+                      type="number"
+                      value={stepIntervalSec}
+                      onChange={(e) => setStepIntervalSec(Number(e.target.value))}
+                      className="w-full rounded-[5px] border border-line-strong bg-panel px-2.5 py-1.5 font-mono text-sm tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs text-ink-2">峰值上限 QPS</label>
+                    <input
+                      type="number"
+                      value={stepMaxQps}
+                      onChange={(e) => setStepMaxQps(Number(e.target.value))}
+                      className="w-full rounded-[5px] border border-line-strong bg-panel px-2.5 py-1.5 font-mono text-sm tabular-nums"
+                    />
+                  </div>
+                </>
+              )}
+
+              {loadMode === 'burst' && (
+                <>
+                  <div>
+                    <label className="mb-1 block text-xs text-ink-2">基线 QPS</label>
+                    <input
+                      type="number"
+                      value={burstBaseQps}
+                      onChange={(e) => setBurstBaseQps(Number(e.target.value))}
+                      className="w-full rounded-[5px] border border-line-strong bg-panel px-2.5 py-1.5 font-mono text-sm tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs text-ink-2">峰值 QPS</label>
+                    <input
+                      type="number"
+                      value={burstPeakQps}
+                      onChange={(e) => setBurstPeakQps(Number(e.target.value))}
+                      className="w-full rounded-[5px] border border-line-strong bg-panel px-2.5 py-1.5 font-mono text-sm tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs text-ink-2">周期总长 (秒)</label>
+                    <input
+                      type="number"
+                      value={burstCycleSec}
+                      onChange={(e) => setBurstCycleSec(Number(e.target.value))}
+                      className="w-full rounded-[5px] border border-line-strong bg-panel px-2.5 py-1.5 font-mono text-sm tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs text-ink-2">峰值持续 (秒)</label>
+                    <input
+                      type="number"
+                      value={burstPeakSec}
+                      onChange={(e) => setBurstPeakSec(Number(e.target.value))}
+                      className="w-full rounded-[5px] border border-line-strong bg-panel px-2.5 py-1.5 font-mono text-sm tabular-nums"
+                    />
+                  </div>
+                </>
+              )}
+
+              <div>
+                <label className="mb-1 block text-xs text-ink-2">每通道连接数</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={32}
+                  value={connectionsPerChannel}
+                  onChange={(e) => setConnectionsPerChannel(Number(e.target.value))}
+                  className="w-full rounded-[5px] border border-line-strong bg-panel px-2.5 py-1.5 font-mono text-sm tabular-nums"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs text-ink-2">滑动窗口大小</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={1024}
+                  value={windowSize}
+                  onChange={(e) => setWindowSize(Number(e.target.value))}
+                  className="w-full rounded-[5px] border border-line-strong bg-panel px-2.5 py-1.5 font-mono text-sm tabular-nums"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
+              <div>
+                <label className="mb-1 block text-xs text-ink-2">字符编码策略</label>
+                <select
+                  value={encodingMode}
+                  onChange={(e) => setEncodingMode(e.target.value as EncodingMode)}
+                  className="h-9 w-full rounded-[6px] border border-line-strong bg-panel px-2.5 text-[13px] text-ink"
+                >
+                  <option value="auto">Auto（纯ASCII用0，其余UCS-2）</option>
+                  <option value="ucs2">强制 UCS-2 / UTF-16BE</option>
+                  <option value="gb18030">GB18030 (MsgFmt=15)</option>
+                  <option value="gbk">GBK (MsgFmt=15)</option>
+                  <option value="ascii">ASCII (MsgFmt=0)</option>
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block text-xs text-ink-2">长短信 UDH 模式</label>
+                <select
+                  value={udhMode}
+                  onChange={(e) => setUdhMode(e.target.value as UdhMode)}
+                  className="h-9 w-full rounded-[6px] border border-line-strong bg-panel px-2.5 text-[13px] text-ink"
+                >
+                  <option value="6byte">6 字节 UDH (134B/片)</option>
+                  <option value="7byte">7 字节 UDH (132B/片)</option>
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block text-xs text-ink-2">限速控制口径</label>
+                <div className="grid h-9 grid-cols-2 rounded-[6px] border border-line bg-well p-0.5 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setRateLimitUnit('logical')}
+                    className={`rounded-[4px] font-medium ${
+                      rateLimitUnit === 'logical' ? 'bg-panel text-ink shadow-xs' : 'text-ink-2'
+                    }`}
+                  >
+                    逻辑短信/s
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRateLimitUnit('pdu')}
+                    className={`rounded-[4px] font-medium ${
+                      rateLimitUnit === 'pdu' ? 'bg-panel text-ink shadow-xs' : 'text-ink-2'
+                    }`}
+                  >
+                    底层 PDU/s
+                  </button>
+                </div>
+              </div>
+              <div>
+                <label className="mb-1 block text-xs text-ink-2">
+                  单包群发人数 (1..100)
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={100}
+                  value={batchPhonesPerSubmit}
+                  onChange={(e) =>
+                    setBatchPhonesPerSubmit(Math.max(1, Math.min(100, Number(e.target.value))))
+                  }
+                  className="h-9 w-full rounded-[6px] border border-line-strong bg-panel px-2.5 font-mono text-[13px] tabular-nums"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label className="mb-1 block text-xs text-ink-2">被叫号码生成</label>
+                <select
+                  value={phoneMode}
+                  onChange={(e) => setPhoneMode(e.target.value as PhoneMode)}
+                  className="h-9 w-full rounded-[6px] border border-line-strong bg-panel px-2.5 text-[13px] text-ink"
+                >
+                  <option value="sequence">顺序递增号段</option>
+                  <option value="random">随机号段</option>
+                  <option value="pool">自定义号码池 (粘贴或导入文件)</option>
+                </select>
+              </div>
+              {phoneMode !== 'pool' ? (
+                <div>
+                  <label className="mb-1 block text-xs text-ink-2">号段前缀 (7位)</label>
+                  <input
+                    value={phonePrefix}
+                    onChange={(e) => setPhonePrefix(e.target.value)}
+                    className="h-9 w-full rounded-[6px] border border-line-strong bg-panel px-2.5 font-mono text-[13px] tabular-nums"
+                  />
+                </div>
+              ) : (
+                <div className="flex items-end justify-between gap-2 pb-0.5">
+                  <span className="font-mono text-xs text-ink-2 tabular-nums">
+                    已识别有效号码：<strong className="text-brand">{parsedPool.length}</strong> 个
+                  </span>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept=".txt,.csv"
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) void handleImportPhoneFile(f);
+                      e.target.value = '';
+                    }}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-[5px] border border-line-strong bg-bench px-3 text-xs font-medium text-ink hover:border-brand hover:text-brand"
+                  >
+                    <Upload className="h-3.5 w-3.5 text-brand" />
+                    <span>导入 TXT / CSV</span>
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {phoneMode === 'pool' && (
+              <textarea
+                rows={3}
+                value={phonePoolText}
+                onChange={(e) => setPhonePoolText(e.target.value)}
+                placeholder="每行或逗号分隔输入真实测试手机号，例如：&#10;13800138001&#10;13800138002"
+                className="w-full rounded-[6px] border border-line-strong bg-bench p-2.5 font-mono text-xs text-ink focus:border-brand focus:bg-panel focus:outline-none"
+              />
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-4 border-t border-line pt-3 text-xs text-ink-2">
+              <div className="flex flex-wrap items-center gap-6">
+                <label className="flex cursor-pointer items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={enableReportTracking}
+                    onChange={(e) => setEnableReportTracking(e.target.checked)}
+                    className="accent-brand"
+                  />
+                  <span>追踪异步状态回执</span>
+                </label>
+                <label className="flex cursor-pointer items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={normalizeCrlf}
+                    onChange={(e) => setNormalizeCrlf(e.target.checked)}
+                    className="accent-brand"
+                  />
+                  <span>将 \r\n 标准化为 \n</span>
+                </label>
+                <div className="flex items-center gap-2">
+                  <span>结束排空等待</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={30}
+                    value={drainTimeoutSec}
+                    onChange={(e) => setDrainTimeoutSec(Number(e.target.value))}
+                    className="w-14 rounded-[4px] border border-line-strong bg-panel px-2 py-1 font-mono text-xs tabular-nums"
+                  />
+                  <span>秒</span>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setAdvancedOpen((v) => !v)}
+                className="inline-flex items-center gap-1 rounded-[5px] border border-line bg-bench px-2.5 py-1 text-xs font-medium text-ink-2 hover:text-ink"
+              >
+                <span>SLA 熔断与 Webhook</span>
+                {advancedOpen ? (
+                  <ChevronUp className="h-3.5 w-3.5" />
+                ) : (
+                  <ChevronDown className="h-3.5 w-3.5" />
+                )}
+              </button>
+            </div>
+
+            {advancedOpen && (
+              <div className="space-y-3 rounded-[6px] border border-line bg-bench p-3.5 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <label className="flex cursor-pointer items-center gap-2 font-medium text-ink">
+                    <input
+                      type="checkbox"
+                      checked={slaEnabled}
+                      onChange={(e) => setSlaEnabled(e.target.checked)}
+                      className="accent-brand"
+                    />
+                    <span>启用 SLA 断言与自动熔断</span>
+                  </label>
+                  <label className="flex cursor-pointer items-center gap-2 text-ink-2">
+                    <input
+                      type="checkbox"
+                      checked={autoStopOnBreach}
+                      disabled={!slaEnabled}
+                      onChange={(e) => setAutoStopOnBreach(e.target.checked)}
+                      className="accent-brand"
+                    />
+                    <span>越界后自动停止施压</span>
+                  </label>
+                </div>
+
+                {slaEnabled && (
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                    <div>
+                      <label className="mb-1 block text-ink-2">最低提交成功率 (%)</label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={100}
+                        value={minSuccessRatePct}
+                        onChange={(e) => setMinSuccessRatePct(Number(e.target.value))}
+                        className="w-full rounded-[5px] border border-line-strong bg-panel px-2.5 py-1.5 font-mono text-sm tabular-nums"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-ink-2">最大 P99 延迟 (ms)</label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={maxP99LatencyMs}
+                        onChange={(e) => setMaxP99LatencyMs(Number(e.target.value))}
+                        className="w-full rounded-[5px] border border-line-strong bg-panel px-2.5 py-1.5 font-mono text-sm tabular-nums"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-ink-2">最大连续失败次数</label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={maxConsecutiveFailures}
+                        onChange={(e) => setMaxConsecutiveFailures(Number(e.target.value))}
+                        className="w-full rounded-[5px] border border-line-strong bg-panel px-2.5 py-1.5 font-mono text-sm tabular-nums"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                <div>
+                  <label className="mb-1 block text-ink-2">
+                    压测完成 Webhook 通知地址（支持钉钉 / 企微 / 飞书 / 通用 JSON）
+                  </label>
+                  <input
+                    value={webhookUrl}
+                    onChange={(e) => setWebhookUrl(e.target.value)}
+                    placeholder="https://oapi.dingtalk.com/robot/send?access_token=..."
+                    className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2.5 font-mono text-xs text-ink"
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+        </section>
+
+        {/* Step 3: Scenario Weight Matrix */}
+        <section className="min-w-0 overflow-hidden rounded-[10px] border border-line bg-panel shadow-panel">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-5 py-3.5">
+            <div className="flex items-center gap-2.5">
+              <span className="flex h-5 w-5 items-center justify-center rounded-[4px] bg-ink font-mono text-[11px] font-semibold text-panel">
+                3
+              </span>
+              <h2 className="text-sm font-semibold text-ink">场景混合权重矩阵</h2>
+            </div>
+            <div className="flex items-center gap-1.5 text-xs">
+              <button
+                type="button"
+                onClick={() => {
+                  const next: Record<string, number> = {};
+                  for (const t of templates) next[t.id] = 1;
+                  setWeights(next);
+                }}
+                className="rounded-[4px] border border-line bg-bench px-2 py-1 text-ink-2 hover:border-brand hover:text-brand"
+              >
+                全选
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const next: Record<string, number> = {};
+                  for (const t of templates) {
+                    next[t.id] = ['long', 'emoji', 'rare_cjk', 'special'].includes(t.category)
+                      ? 1
+                      : 0;
+                  }
+                  setWeights(next);
+                }}
+                className="rounded-[4px] border border-line bg-bench px-2 py-1 text-ink-2 hover:border-brand hover:text-brand"
+              >
+                仅长短信与特殊字符
+              </button>
+              <button
+                type="button"
+                onClick={() => setWeights({})}
+                className="rounded-[4px] border border-line bg-bench px-2 py-1 text-ink-2 hover:border-danger hover:text-danger"
+              >
+                清空
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-2.5 p-4 md:grid-cols-2">
+            {templates.map((tpl) => {
+              const w = weights[tpl.id] ?? 0;
+              return (
+                <div
+                  key={tpl.id}
+                  className={`flex min-w-0 items-center justify-between gap-3 rounded-[6px] border px-3 py-2.5 transition-colors ${
+                    w > 0
+                      ? 'border-brand/40 bg-brand/8'
+                      : 'border-line bg-bench/60 opacity-75'
+                  }`}
+                >
+                  <div className="min-w-0 flex-1">
+                    <label className="flex cursor-pointer items-center gap-2">
+                      <input
+                        type="checkbox"
+                        checked={w > 0}
+                        onChange={(e) =>
+                          setWeights((prev) => ({
+                            ...prev,
+                            [tpl.id]: e.target.checked ? 1 : 0,
+                          }))
+                        }
+                        className="h-4 w-4 shrink-0 accent-brand"
+                      />
+                      <span className="truncate text-xs font-semibold text-ink">
+                        {tpl.name}
+                      </span>
+                    </label>
+                    <p className="mt-1 truncate pl-6 text-[11px] text-ink-3">
+                      {tpl.content}
+                    </p>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5 text-xs text-ink-2">
+                    <span className="text-[11px]">权重</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={100}
+                      value={w}
+                      onChange={(e) =>
+                        setWeights((prev) => ({
+                          ...prev,
+                          [tpl.id]: Math.max(0, Number(e.target.value)),
+                        }))
+                      }
+                      className="w-12 rounded-[4px] border border-line-strong bg-panel px-1.5 py-1 text-right font-mono text-xs text-ink tabular-nums"
+                    />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      </div>
+
+      {/* Right Sticky Launch & Telemetry Estimator Bay */}
+      <aside className="sticky top-20 rounded-[10px] border border-line bg-panel p-4 shadow-panel space-y-4">
+        <div className="flex items-center justify-between border-b border-line pb-3">
+          <h2 className="text-sm font-semibold text-ink">发压预估与启动舱</h2>
+          <span className="font-mono text-xs font-medium text-brand tabular-nums">
+            {loadMode.toUpperCase()}
+          </span>
+        </div>
+
+        <div className="space-y-1.5">
+          <div className="text-xs text-ink-3">施压曲线示意图</div>
+          <LoadProfilePreviewSvg
+            loadMode={loadMode}
+            targetQps={targetQps}
+            stepStartQps={stepStartQps}
+            stepIncrementQps={stepIncrementQps}
+            stepIntervalSec={stepIntervalSec}
+            stepMaxQps={stepMaxQps}
+            burstBaseQps={burstBaseQps}
+            burstPeakQps={burstPeakQps}
+            burstCycleSec={burstCycleSec}
+            burstPeakSec={burstPeakSec}
+            durationSec={durationSec}
+          />
+        </div>
+
+        <dl className="divide-y divide-line rounded-[6px] border border-line bg-bench text-xs">
+          <div className="flex items-center justify-between px-3 py-2">
+            <dt className="text-ink-2">选中协议通道</dt>
+            <dd className="font-mono font-semibold text-ink tabular-nums">
+              {selectedChannels.length} 个
+            </dd>
+          </div>
+          <div className="flex items-center justify-between px-3 py-2">
+            <dt className="text-ink-2">TCP 长连接总计</dt>
+            <dd className="font-mono font-semibold text-ink tabular-nums">
+              {totalConnections} 条
+            </dd>
+          </div>
+          <div className="flex items-center justify-between px-3 py-2">
+            <dt className="text-ink-2">总并发滑动窗口槽位</dt>
+            <dd className="font-mono font-semibold text-brand tabular-nums">
+              {totalWindowSlots}
+            </dd>
+          </div>
+          <div className="flex items-center justify-between px-3 py-2">
+            <dt className="text-ink-2">参与混压场景</dt>
+            <dd className="font-mono font-semibold text-ink tabular-nums">
+              {activeScenariosCount} 套
+            </dd>
+          </div>
+        </dl>
+
+        <div className="space-y-2.5 pt-1">
+          <button
+            type="button"
+            onClick={selectAllScenariosMix}
+            className="flex h-9 w-full items-center justify-center gap-1.5 rounded-[6px] border border-line-strong bg-bench px-3 text-xs font-medium text-ink hover:bg-well"
+          >
+            <Sparkles className="h-3.5 w-3.5 text-brand" />
+            <span>一键选中全协议全场景混压</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleStart}
+            disabled={
+              submitting ||
+              isRunning ||
+              selectedChannels.length === 0 ||
+              activeScenariosCount === 0
+            }
+            className="flex h-10 w-full items-center justify-center gap-2 rounded-[6px] bg-brand px-4 text-sm font-semibold text-white hover:bg-brand-hover disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            <Play className="h-4 w-4 fill-current" />
+            <span>
+              {isRunning
+                ? '压测正在运行'
+                : submitting
+                  ? '正在握手建立连接...'
+                  : '启动压测'}
+            </span>
+          </button>
+
+          {!isRunning && (selectedChannels.length === 0 || activeScenariosCount === 0) && (
+            <p className="text-center text-xs text-warn">
+              {selectedChannels.length === 0
+                ? '请先在步骤 1 勾选至少 1 个目标通道'
+                : '请先在步骤 3 勾选至少 1 套短信场景'}
+            </p>
+          )}
+        </div>
+      </aside>
+    </div>
+  );
+}

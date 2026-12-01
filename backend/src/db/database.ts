@@ -1,0 +1,571 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import {
+  BUILTIN_TEMPLATES,
+  type ChannelConfig,
+  type FailedSample,
+  type LoadTestConfig,
+  type LoadTestPlan,
+  type MetricsSnapshot,
+  type SmsTemplate,
+  type TestRunRecord,
+  type TestRunStatus,
+} from '@sms-lab/shared';
+
+export class SmsLabDatabase {
+  private readonly db: DatabaseSync;
+
+  constructor(dbFilePath?: string) {
+    const targetPath =
+      dbFilePath ??
+      process.env.SMS_LAB_DB_PATH ??
+      path.resolve(process.cwd(), 'backend/data/sms-lab.db');
+
+    if (targetPath !== ':memory:') {
+      fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+    }
+
+    this.db = new DatabaseSync(targetPath);
+    this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
+    this.initSchema();
+    this.seedDefaults();
+  }
+
+  private initSchema(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS channels (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        protocol TEXT NOT NULL,
+        host TEXT NOT NULL,
+        port INTEGER NOT NULL,
+        account TEXT NOT NULL,
+        password TEXT NOT NULL,
+        sp_id TEXT NOT NULL,
+        service_id TEXT NOT NULL,
+        node_id INTEGER NOT NULL DEFAULT 3000000001,
+        sgip_callback_host TEXT NOT NULL DEFAULT '127.0.0.1',
+        sgip_callback_port INTEGER NOT NULL DEFAULT 8802,
+        window_size INTEGER NOT NULL DEFAULT 32,
+        heartbeat_interval_ms INTEGER NOT NULL DEFAULT 15000,
+        reconnect_enabled INTEGER NOT NULL DEFAULT 1,
+        is_builtin_mock INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS templates (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        category TEXT NOT NULL,
+        content TEXT NOT NULL,
+        encoding_mode TEXT NOT NULL,
+        udh_mode TEXT NOT NULL,
+        description TEXT NOT NULL,
+        is_builtin INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS test_runs (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        status TEXT NOT NULL,
+        config_json TEXT NOT NULL,
+        summary_json TEXT,
+        started_at TEXT NOT NULL,
+        finished_at TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS run_snapshots (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        run_id TEXT NOT NULL,
+        elapsed_ms INTEGER NOT NULL,
+        snapshot_json TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS test_plans (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        config_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_run_snapshots_run_id ON run_snapshots(run_id, elapsed_ms);
+    `);
+
+    this.ensureColumn('channels', 'auto_prefix_86', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('channels', 'ext_code', "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn('test_runs', 'failed_samples_json', 'TEXT');
+  }
+
+  private ensureColumn(table: string, column: string, definition: string): void {
+    const cols = this.db
+      .prepare(`PRAGMA table_info(${table})`)
+      .all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === column)) {
+      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition};`);
+    }
+  }
+
+  private seedDefaults(): void {
+    const now = new Date().toISOString();
+    const channelCount = (
+      this.db.prepare('SELECT COUNT(*) AS cnt FROM channels').get() as { cnt: number }
+    ).cnt;
+
+    if (channelCount === 0) {
+      const defaults: ChannelConfig[] = [
+        {
+          id: 'ch-mock-cmpp2',
+          name: '内置移动 CMPP 2.0 通道',
+          protocol: 'cmpp2',
+          host: '127.0.0.1',
+          port: 7890,
+          account: '100001',
+          password: 'mock-secret',
+          spId: '10690001',
+          serviceId: 'SMSLAB',
+          nodeId: 3000000001,
+          sgipCallbackHost: '127.0.0.1',
+          sgipCallbackPort: 8802,
+          windowSize: 64,
+          heartbeatIntervalMs: 15000,
+          reconnectEnabled: true,
+          isBuiltinMock: true,
+        },
+        {
+          id: 'ch-mock-cmpp3',
+          name: '内置移动 CMPP 3.0 通道',
+          protocol: 'cmpp3',
+          host: '127.0.0.1',
+          port: 7891,
+          account: '100002',
+          password: 'mock-secret',
+          spId: '10690002',
+          serviceId: 'SMSLAB',
+          nodeId: 3000000001,
+          sgipCallbackHost: '127.0.0.1',
+          sgipCallbackPort: 8802,
+          windowSize: 64,
+          heartbeatIntervalMs: 15000,
+          reconnectEnabled: true,
+          isBuiltinMock: true,
+        },
+        {
+          id: 'ch-mock-sgip12',
+          name: '内置联通 SGIP 1.2 通道',
+          protocol: 'sgip12',
+          host: '127.0.0.1',
+          port: 8801,
+          account: '10003',
+          password: 'mock-secret',
+          spId: '10690003',
+          serviceId: 'SMSLAB',
+          nodeId: 3000010003,
+          sgipCallbackHost: '127.0.0.1',
+          sgipCallbackPort: 8802,
+          windowSize: 64,
+          heartbeatIntervalMs: 15000,
+          reconnectEnabled: true,
+          isBuiltinMock: true,
+        },
+        {
+          id: 'ch-mock-smgp3',
+          name: '内置电信 SMGP 3.0 通道',
+          protocol: 'smgp3',
+          host: '127.0.0.1',
+          port: 8890,
+          account: '100004',
+          password: 'mock-secret',
+          spId: '10690004',
+          serviceId: 'SMSLAB',
+          nodeId: 3000000001,
+          sgipCallbackHost: '127.0.0.1',
+          sgipCallbackPort: 8802,
+          windowSize: 64,
+          heartbeatIntervalMs: 15000,
+          reconnectEnabled: true,
+          isBuiltinMock: true,
+        },
+      ];
+
+      for (const ch of defaults) {
+        this.upsertChannel({ ...ch, createdAt: now, updatedAt: now });
+      }
+    }
+
+    for (const tpl of BUILTIN_TEMPLATES) {
+      const existing = this.db
+        .prepare('SELECT id FROM templates WHERE id = ?')
+        .get(tpl.id);
+      if (!existing) {
+        this.upsertTemplate({ ...tpl, createdAt: now, updatedAt: now });
+      }
+    }
+  }
+
+  private mapChannelRow(row: Record<string, unknown>): ChannelConfig {
+    return {
+      id: String(row.id),
+      name: String(row.name),
+      protocol: row.protocol as ChannelConfig['protocol'],
+      host: String(row.host),
+      port: Number(row.port),
+      account: String(row.account),
+      password: String(row.password),
+      spId: String(row.sp_id),
+      serviceId: String(row.service_id),
+      nodeId: Number(row.node_id),
+      sgipCallbackHost: String(row.sgip_callback_host),
+      sgipCallbackPort: Number(row.sgip_callback_port),
+      windowSize: Number(row.window_size),
+      heartbeatIntervalMs: Number(row.heartbeat_interval_ms),
+      reconnectEnabled: Number(row.reconnect_enabled) === 1,
+      isBuiltinMock: Number(row.is_builtin_mock) === 1,
+      autoPrefix86: Number(row.auto_prefix_86) === 1,
+      extCode: String(row.ext_code ?? ''),
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  listChannels(): ChannelConfig[] {
+    const rows = this.db
+      .prepare('SELECT * FROM channels ORDER BY is_builtin_mock DESC, created_at ASC')
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapChannelRow(r));
+  }
+
+  getChannel(id: string): ChannelConfig | undefined {
+    const row = this.db
+      .prepare('SELECT * FROM channels WHERE id = ?')
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapChannelRow(row) : undefined;
+  }
+
+  upsertChannel(ch: ChannelConfig): ChannelConfig {
+    const now = new Date().toISOString();
+    const createdAt = ch.createdAt ?? now;
+    const updatedAt = now;
+    this.db
+      .prepare(
+        `INSERT INTO channels (
+          id, name, protocol, host, port, account, password, sp_id, service_id,
+          node_id, sgip_callback_host, sgip_callback_port, window_size,
+          heartbeat_interval_ms, reconnect_enabled, is_builtin_mock, auto_prefix_86, ext_code, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          name=excluded.name,
+          protocol=excluded.protocol,
+          host=excluded.host,
+          port=excluded.port,
+          account=excluded.account,
+          password=excluded.password,
+          sp_id=excluded.sp_id,
+          service_id=excluded.service_id,
+          node_id=excluded.node_id,
+          sgip_callback_host=excluded.sgip_callback_host,
+          sgip_callback_port=excluded.sgip_callback_port,
+          window_size=excluded.window_size,
+          heartbeat_interval_ms=excluded.heartbeat_interval_ms,
+          reconnect_enabled=excluded.reconnect_enabled,
+          is_builtin_mock=excluded.is_builtin_mock,
+          auto_prefix_86=excluded.auto_prefix_86,
+          ext_code=excluded.ext_code,
+          updated_at=excluded.updated_at`
+      )
+      .run(
+        ch.id,
+        ch.name,
+        ch.protocol,
+        ch.host,
+        ch.port,
+        ch.account,
+        ch.password,
+        ch.spId,
+        ch.serviceId,
+        ch.nodeId,
+        ch.sgipCallbackHost,
+        ch.sgipCallbackPort,
+        ch.windowSize,
+        ch.heartbeatIntervalMs,
+        ch.reconnectEnabled ? 1 : 0,
+        ch.isBuiltinMock ? 1 : 0,
+        ch.autoPrefix86 ? 1 : 0,
+        ch.extCode ?? '',
+        createdAt,
+        updatedAt
+      );
+    return this.getChannel(ch.id)!;
+  }
+
+  deleteChannel(id: string): boolean {
+    const res = this.db
+      .prepare('DELETE FROM channels WHERE id = ? AND is_builtin_mock = 0')
+      .run(id);
+    return Number(res.changes) > 0;
+  }
+
+  listTemplates(): SmsTemplate[] {
+    const rows = this.db
+      .prepare('SELECT * FROM templates ORDER BY is_builtin DESC, created_at ASC')
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      name: String(r.name),
+      category: r.category as SmsTemplate['category'],
+      content: String(r.content),
+      encodingMode: r.encoding_mode as SmsTemplate['encodingMode'],
+      udhMode: r.udh_mode as SmsTemplate['udhMode'],
+      description: String(r.description),
+      isBuiltin: Number(r.is_builtin) === 1,
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    }));
+  }
+
+  upsertTemplate(tpl: SmsTemplate): SmsTemplate {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO templates (
+          id, name, category, content, encoding_mode, udh_mode, description, is_builtin, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          name=excluded.name,
+          category=excluded.category,
+          content=excluded.content,
+          encoding_mode=excluded.encoding_mode,
+          udh_mode=excluded.udh_mode,
+          description=excluded.description,
+          updated_at=excluded.updated_at`
+      )
+      .run(
+        tpl.id,
+        tpl.name,
+        tpl.category,
+        tpl.content,
+        tpl.encodingMode,
+        tpl.udhMode,
+        tpl.description,
+        tpl.isBuiltin ? 1 : 0,
+        tpl.createdAt ?? now,
+        now
+      );
+    return this.listTemplates().find((t) => t.id === tpl.id)!;
+  }
+
+  deleteTemplate(id: string): boolean {
+    const res = this.db
+      .prepare('DELETE FROM templates WHERE id = ? AND is_builtin = 0')
+      .run(id);
+    return Number(res.changes) > 0;
+  }
+
+  insertTestRun(run: TestRunRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO test_runs (id, name, status, config_json, summary_json, started_at, finished_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        run.id,
+        run.name,
+        run.status,
+        JSON.stringify(run.config),
+        run.summary ? JSON.stringify(run.summary) : null,
+        run.startedAt,
+        run.finishedAt ?? null
+      );
+  }
+
+  updateTestRun(
+    id: string,
+    status: TestRunStatus,
+    summary?: MetricsSnapshot,
+    finishedAt?: string,
+    failedSamples?: FailedSample[]
+  ): void {
+    this.db
+      .prepare(
+        `UPDATE test_runs SET status = ?, summary_json = ?, finished_at = ?, failed_samples_json = ? WHERE id = ?`
+      )
+      .run(
+        status,
+        summary ? JSON.stringify(summary) : null,
+        finishedAt ?? null,
+        failedSamples ? JSON.stringify(failedSamples) : null,
+        id
+      );
+  }
+
+  appendRunSnapshot(runId: string, snapshot: MetricsSnapshot): void {
+    this.db
+      .prepare(
+        `INSERT INTO run_snapshots (run_id, elapsed_ms, snapshot_json) VALUES (?, ?, ?)`
+      )
+      .run(runId, Math.round(snapshot.elapsedMs), JSON.stringify(snapshot));
+  }
+
+  /**
+   * Marks load-test runs left in `running` / `draining` state by a previous process
+   * (crash, power loss, forced kill) as `failed`, so they never stay stuck forever.
+   * The last persisted per-second snapshot is promoted to the run summary when available.
+   * Returns the number of recovered runs.
+   */
+  recoverInterruptedRuns(): number {
+    const stale = this.db
+      .prepare("SELECT id FROM test_runs WHERE status IN ('running', 'draining')")
+      .all() as Array<{ id: string }>;
+    if (stale.length === 0) return 0;
+
+    const now = new Date().toISOString();
+    for (const { id } of stale) {
+      const last = this.db
+        .prepare(
+          'SELECT snapshot_json FROM run_snapshots WHERE run_id = ? ORDER BY elapsed_ms DESC LIMIT 1'
+        )
+        .get(id) as { snapshot_json: string } | undefined;
+
+      let summaryJson: string | null = null;
+      if (last) {
+        try {
+          const snap = JSON.parse(last.snapshot_json) as MetricsSnapshot;
+          snap.status = 'failed';
+          summaryJson = JSON.stringify(snap);
+        } catch {
+          summaryJson = null;
+        }
+      }
+
+      this.db
+        .prepare(
+          "UPDATE test_runs SET status = 'failed', finished_at = COALESCE(finished_at, ?), summary_json = COALESCE(summary_json, ?) WHERE id = ?"
+        )
+        .run(now, summaryJson, id);
+    }
+    return stale.length;
+  }
+
+  listTestRuns(limit = 50): TestRunRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM test_runs ORDER BY started_at DESC LIMIT ?')
+      .all(limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      name: String(r.name),
+      status: r.status as TestRunStatus,
+      config: JSON.parse(String(r.config_json)) as LoadTestConfig,
+      summary: r.summary_json
+        ? (JSON.parse(String(r.summary_json)) as MetricsSnapshot)
+        : undefined,
+      failedSamples: r.failed_samples_json
+        ? (JSON.parse(String(r.failed_samples_json)) as FailedSample[])
+        : undefined,
+      startedAt: String(r.started_at),
+      finishedAt: r.finished_at ? String(r.finished_at) : undefined,
+    }));
+  }
+
+  getTestRunDetail(
+    id: string
+  ): { run: TestRunRecord; snapshots: MetricsSnapshot[] } | undefined {
+    const row = this.db
+      .prepare('SELECT * FROM test_runs WHERE id = ?')
+      .get(id) as Record<string, unknown> | undefined;
+    if (!row) return undefined;
+
+    const snapRows = this.db
+      .prepare('SELECT snapshot_json FROM run_snapshots WHERE run_id = ? ORDER BY elapsed_ms ASC')
+      .all(id) as Array<{ snapshot_json: string }>;
+
+    return {
+      run: {
+        id: String(row.id),
+        name: String(row.name),
+        status: row.status as TestRunStatus,
+        config: JSON.parse(String(row.config_json)) as LoadTestConfig,
+        summary: row.summary_json
+          ? (JSON.parse(String(row.summary_json)) as MetricsSnapshot)
+          : undefined,
+        failedSamples: row.failed_samples_json
+          ? (JSON.parse(String(row.failed_samples_json)) as FailedSample[])
+          : undefined,
+        startedAt: String(row.started_at),
+        finishedAt: row.finished_at ? String(row.finished_at) : undefined,
+      },
+      snapshots: snapRows.map((s) => JSON.parse(s.snapshot_json) as MetricsSnapshot),
+    };
+  }
+
+  deleteTestRun(id: string): boolean {
+    this.db.prepare('DELETE FROM run_snapshots WHERE run_id = ?').run(id);
+    const res = this.db.prepare('DELETE FROM test_runs WHERE id = ?').run(id);
+    return Number(res.changes) > 0;
+  }
+
+  listPlans(): LoadTestPlan[] {
+    const rows = this.db
+      .prepare('SELECT * FROM test_plans ORDER BY updated_at DESC')
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      name: String(r.name),
+      description: String(r.description ?? ''),
+      config: JSON.parse(String(r.config_json)) as LoadTestConfig,
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    }));
+  }
+
+  getPlan(id: string): LoadTestPlan | undefined {
+    const r = this.db
+      .prepare('SELECT * FROM test_plans WHERE id = ?')
+      .get(id) as Record<string, unknown> | undefined;
+    if (!r) return undefined;
+    return {
+      id: String(r.id),
+      name: String(r.name),
+      description: String(r.description ?? ''),
+      config: JSON.parse(String(r.config_json)) as LoadTestConfig,
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    };
+  }
+
+  upsertPlan(plan: LoadTestPlan): LoadTestPlan {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO test_plans (id, name, description, config_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           name=excluded.name,
+           description=excluded.description,
+           config_json=excluded.config_json,
+           updated_at=excluded.updated_at`
+      )
+      .run(
+        plan.id,
+        plan.name,
+        plan.description ?? '',
+        JSON.stringify(plan.config),
+        plan.createdAt ?? now,
+        now
+      );
+    return this.getPlan(plan.id)!;
+  }
+
+  deletePlan(id: string): boolean {
+    const res = this.db.prepare('DELETE FROM test_plans WHERE id = ?').run(id);
+    return Number(res.changes) > 0;
+  }
+
+  close(): void {
+    this.db.close();
+  }
+}

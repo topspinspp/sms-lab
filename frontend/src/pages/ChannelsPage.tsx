@@ -1,0 +1,525 @@
+import { useState } from 'react';
+import type { ChannelConfig, ProtocolType } from '@sms-lab/shared';
+import { CheckCircle2, Edit3, Plus, Trash2, Wifi, X, XCircle } from 'lucide-react';
+import { api } from '../api/client.ts';
+import { ProtocolBadge } from '../components/StatusBadge.tsx';
+import { useToast } from '../components/Toast.tsx';
+
+const EMPTY_FORM: Partial<ChannelConfig> = {
+  name: '',
+  protocol: 'cmpp2',
+  host: '127.0.0.1',
+  port: 7890,
+  account: '100001',
+  password: 'mock-secret',
+  spId: '10690001',
+  serviceId: 'SMSLAB',
+  nodeId: 3000000001,
+  sgipCallbackHost: '127.0.0.1',
+  sgipCallbackPort: 8802,
+  windowSize: 64,
+  heartbeatIntervalMs: 15000,
+  reconnectEnabled: true,
+  autoPrefix86: false,
+  extCode: '',
+};
+
+export function ChannelsPage({
+  channels,
+  onRefresh,
+}: {
+  channels: ChannelConfig[];
+  onRefresh: () => void;
+}) {
+  const { pushToast } = useToast();
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [form, setForm] = useState<Partial<ChannelConfig>>(EMPTY_FORM);
+  const [testResults, setTestResults] = useState<
+    Record<string, { ok: boolean; message: string }>
+  >({});
+  const [testingId, setTestingId] = useState<string | null>(null);
+  const [testingAll, setTestingAll] = useState(false);
+
+  const openCreate = () => {
+    setEditingId(null);
+    setForm({ ...EMPTY_FORM });
+    setDrawerOpen(true);
+  };
+
+  const openEdit = (ch: ChannelConfig) => {
+    setEditingId(ch.id);
+    setForm({ ...ch });
+    setDrawerOpen(true);
+  };
+
+  const handleSave = async () => {
+    if (!form.name || !form.host || !form.port) {
+      pushToast('error', '请填写通道名称、主机地址与端口');
+      return;
+    }
+    try {
+      if (editingId) {
+        await api.updateChannel(editingId, form);
+        pushToast('success', `已更新通道「${form.name}」`);
+      } else {
+        await api.createChannel(form);
+        pushToast('success', `已新增通道「${form.name}」`);
+      }
+      setDrawerOpen(false);
+      onRefresh();
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleDelete = async (id: string, name: string) => {
+    try {
+      await api.deleteChannel(id);
+      pushToast('info', `已删除通道「${name}」`);
+      onRefresh();
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleTest = async (id: string) => {
+    setTestingId(id);
+    try {
+      const res = await api.testChannel(id);
+      setTestResults((prev) => ({
+        ...prev,
+        [id]: { ok: res.ok, message: res.message },
+      }));
+      pushToast(res.ok ? 'success' : 'error', res.message);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setTestResults((prev) => ({
+        ...prev,
+        [id]: { ok: false, message: msg },
+      }));
+      pushToast('error', msg);
+    } finally {
+      setTestingId(null);
+    }
+  };
+
+  const handleTestAll = async () => {
+    if (channels.length === 0) return;
+    setTestingAll(true);
+    try {
+      const entries = await Promise.all(
+        channels.map(async (ch) => {
+          try {
+            const res = await api.testChannel(ch.id);
+            return [ch.id, { ok: res.ok, message: res.message }] as const;
+          } catch (err) {
+            return [
+              ch.id,
+              { ok: false, message: err instanceof Error ? err.message : String(err) },
+            ] as const;
+          }
+        })
+      );
+      setTestResults((prev) => ({
+        ...prev,
+        ...Object.fromEntries(entries),
+      }));
+      const okCount = entries.filter(([, r]) => r.ok).length;
+      pushToast(
+        okCount === entries.length ? 'success' : 'info',
+        `全量巡检完成：${okCount}/${entries.length} 条通道握手成功`
+      );
+    } finally {
+      setTestingAll(false);
+    }
+  };
+
+  const cmppCount = channels.filter(
+    (c) => c.protocol === 'cmpp2' || c.protocol === 'cmpp3'
+  ).length;
+  const sgipCount = channels.filter((c) => c.protocol === 'sgip12').length;
+  const smgpCount = channels.filter((c) => c.protocol === 'smgp3').length;
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="space-y-1">
+          <h1 className="text-base font-semibold text-ink">运营商通道管理</h1>
+          <p className="text-xs text-ink-3">
+            管理 4 条内置 Mock 通道或新增外部真实网关通道，支持一键并发巡检 TCP 与协议鉴权握手
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            onClick={handleTestAll}
+            disabled={testingAll || channels.length === 0}
+            className="inline-flex h-9 items-center gap-1.5 rounded-[6px] border border-line-strong bg-panel px-3.5 text-xs font-medium text-ink hover:border-brand hover:text-brand disabled:opacity-50"
+          >
+            <Wifi className="h-3.5 w-3.5 text-brand" />
+            <span>{testingAll ? '巡检中...' : '全部握手巡检'}</span>
+          </button>
+          <button
+            onClick={openCreate}
+            className="inline-flex h-9 items-center gap-1.5 rounded-[6px] bg-brand px-4 text-xs font-semibold text-white hover:bg-brand-hover"
+          >
+            <Plus className="h-4 w-4" />
+            <span>新增外部通道</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Compact Carrier Summary Strip */}
+      <div className="grid grid-cols-2 gap-px overflow-hidden rounded-[8px] border border-line bg-line shadow-panel sm:grid-cols-4">
+        <div className="flex items-center justify-between bg-panel px-4 py-2.5 text-xs">
+          <span className="text-ink-3">已配置通道</span>
+          <span className="font-mono text-sm font-semibold text-ink tabular-nums">
+            {channels.length}
+          </span>
+        </div>
+        <div className="flex items-center justify-between bg-panel px-4 py-2.5 text-xs">
+          <span className="text-ink-3">中国移动 CMPP</span>
+          <span className="font-mono text-sm font-semibold text-[#0284C7] tabular-nums">
+            {cmppCount}
+          </span>
+        </div>
+        <div className="flex items-center justify-between bg-panel px-4 py-2.5 text-xs">
+          <span className="text-ink-3">中国联通 SGIP</span>
+          <span className="font-mono text-sm font-semibold text-[#E11D48] tabular-nums">
+            {sgipCount}
+          </span>
+        </div>
+        <div className="flex items-center justify-between bg-panel px-4 py-2.5 text-xs">
+          <span className="text-ink-3">中国电信 SMGP</span>
+          <span className="font-mono text-sm font-semibold text-[#059669] tabular-nums">
+            {smgpCount}
+          </span>
+        </div>
+      </div>
+
+      {/* Structured Channel Ledger Table */}
+      <section className="overflow-hidden rounded-[10px] border border-line bg-panel shadow-panel">
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-[13px]">
+            <thead>
+              <tr className="border-b border-line bg-bench text-xs text-ink-2">
+                <th className="whitespace-nowrap py-2.5 pl-4 pr-3 font-medium">协议</th>
+                <th className="px-3 py-2.5 font-medium">通道名称</th>
+                <th className="whitespace-nowrap px-3 py-2.5 font-medium">网关地址</th>
+                <th className="whitespace-nowrap px-3 py-2.5 font-medium">账号 / 接入码</th>
+                <th className="whitespace-nowrap px-3 py-2.5 font-medium">窗口</th>
+                <th className="px-3 py-2.5 font-medium">握手检测</th>
+                <th className="whitespace-nowrap py-2.5 pl-3 pr-4 text-right font-medium">操作</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-line">
+              {channels.map((ch) => {
+                const testRes = testResults[ch.id];
+                return (
+                  <tr key={ch.id} className="hover:bg-hover">
+                    <td className="whitespace-nowrap py-3 pl-4 pr-3">
+                      <ProtocolBadge protocol={ch.protocol} showCarrier />
+                    </td>
+                    <td className="px-3 py-3">
+                      <div className="flex items-center gap-2">
+                        <span className="font-medium text-ink">{ch.name}</span>
+                        {ch.isBuiltinMock && (
+                          <span className="shrink-0 rounded-[4px] border border-line bg-well px-1.5 py-0.5 text-[10px] font-medium text-ink-2">
+                            内置 Mock
+                          </span>
+                        )}
+                      </div>
+                      <div className="mt-0.5 font-mono text-[11px] text-ink-3 tabular-nums">
+                        {ch.protocol === 'sgip12'
+                          ? `业务 ${ch.serviceId} / Node ${ch.nodeId} / 回调 ${ch.sgipCallbackHost}:${ch.sgipCallbackPort}`
+                          : `业务代码 ${ch.serviceId} / 心跳 ${Math.round(ch.heartbeatIntervalMs / 1000)}s`}
+                      </div>
+                    </td>
+                    <td className="whitespace-nowrap px-3 py-3 font-mono text-ink tabular-nums">
+                      {ch.host}:{ch.port}
+                    </td>
+                    <td className="whitespace-nowrap px-3 py-3 font-mono text-ink-2 tabular-nums">
+                      <div>账号 {ch.account}</div>
+                      <div className="flex items-center gap-1.5 text-[11px] text-ink-3">
+                        <span>SP {ch.spId}{ch.extCode ? ` (+${ch.extCode})` : ''}</span>
+                        {ch.autoPrefix86 && (
+                          <span className="rounded bg-well px-1 text-[10px] font-medium text-ink-2">
+                            +86
+                          </span>
+                        )}
+                      </div>
+                    </td>
+                    <td className="whitespace-nowrap px-3 py-3 font-mono text-ink tabular-nums">
+                      {ch.windowSize}
+                    </td>
+                    <td className="px-3 py-3">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          onClick={() => handleTest(ch.id)}
+                          disabled={testingId === ch.id}
+                          className="inline-flex shrink-0 items-center gap-1 rounded-[5px] border border-line-strong bg-panel px-2.5 py-1 text-xs font-medium text-ink hover:border-brand hover:text-brand disabled:opacity-50"
+                        >
+                          <Wifi className="h-3.5 w-3.5 text-brand" />
+                          <span>{testingId === ch.id ? '握手中...' : '测试握手'}</span>
+                        </button>
+                        {testRes && (
+                          <span
+                            className={`inline-flex items-center gap-1 text-xs ${
+                              testRes.ok ? 'text-ok' : 'text-danger'
+                            }`}
+                          >
+                            {testRes.ok ? (
+                              <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                            ) : (
+                              <XCircle className="h-3.5 w-3.5 shrink-0" />
+                            )}
+                            <span className="max-w-[200px] truncate" title={testRes.message}>
+                              {testRes.message}
+                            </span>
+                          </span>
+                        )}
+                      </div>
+                    </td>
+                    <td className="whitespace-nowrap py-3 pl-3 pr-4">
+                      <div className="ml-auto flex w-[62px] items-center justify-end gap-1">
+                        <button
+                          onClick={() => openEdit(ch)}
+                          title="编辑通道"
+                          className="rounded-[5px] p-1.5 text-ink-2 hover:bg-well hover:text-ink"
+                        >
+                          <Edit3 className="h-4 w-4" />
+                        </button>
+                        {!ch.isBuiltinMock ? (
+                          <button
+                            onClick={() => handleDelete(ch.id, ch.name)}
+                            title="删除通道"
+                            className="rounded-[5px] p-1.5 text-ink-2 hover:bg-danger/10 hover:text-danger"
+                          >
+                            <Trash2 className="h-4 w-4" />
+                          </button>
+                        ) : (
+                          <span className="h-7 w-7" aria-hidden="true" />
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      {/* Slide-over Channel Drawer */}
+      {drawerOpen && (
+        <div className="fixed inset-0 z-50 flex justify-end bg-black/45 backdrop-blur-[1px]">
+          <div className="flex h-full w-full max-w-lg flex-col border-l border-line bg-panel shadow-2xl">
+            <div className="flex items-center justify-between border-b border-line px-5 py-4">
+              <h2 className="text-base font-semibold text-ink">
+                {editingId ? '编辑协议通道' : '新增运营商协议通道'}
+              </h2>
+              <button
+                onClick={() => setDrawerOpen(false)}
+                className="rounded-[5px] p-1 text-ink-3 hover:bg-well hover:text-ink"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="flex-1 space-y-4 overflow-y-auto p-5 text-xs">
+              <div>
+                <label className="mb-1 block font-medium text-ink-2">通道名称</label>
+                <input
+                  value={form.name ?? ''}
+                  onChange={(e) => setForm((p) => ({ ...p, name: e.target.value }))}
+                  placeholder="例如：生产移动 CMPP 3.0 通道"
+                  className="w-full rounded-[6px] border border-line-strong bg-panel px-3 py-2 text-sm text-ink"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="mb-1 block font-medium text-ink-2">运营商协议</label>
+                  <select
+                    value={form.protocol ?? 'cmpp2'}
+                    onChange={(e) =>
+                      setForm((p) => ({ ...p, protocol: e.target.value as ProtocolType }))
+                    }
+                    className="w-full rounded-[6px] border border-line-strong bg-panel px-3 py-2 text-sm text-ink"
+                  >
+                    <option value="cmpp2">中国移动 CMPP 2.0</option>
+                    <option value="cmpp3">中国移动 CMPP 3.0</option>
+                    <option value="sgip12">中国联通 SGIP 1.2</option>
+                    <option value="smgp3">中国电信 SMGP 3.0</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="mb-1 block font-medium text-ink-2">默认滑动窗口</label>
+                  <input
+                    type="number"
+                    value={form.windowSize ?? 64}
+                    onChange={(e) =>
+                      setForm((p) => ({ ...p, windowSize: Number(e.target.value) }))
+                    }
+                    className="w-full rounded-[6px] border border-line-strong bg-panel px-3 py-2 font-mono text-sm tabular-nums"
+                  />
+                </div>
+
+                <div>
+                  <label className="mb-1 block font-medium text-ink-2">网关主机 Host</label>
+                  <input
+                    value={form.host ?? ''}
+                    onChange={(e) => setForm((p) => ({ ...p, host: e.target.value }))}
+                    className="w-full rounded-[6px] border border-line-strong bg-panel px-3 py-2 font-mono text-sm"
+                  />
+                </div>
+
+                <div>
+                  <label className="mb-1 block font-medium text-ink-2">端口 Port</label>
+                  <input
+                    type="number"
+                    value={form.port ?? 7890}
+                    onChange={(e) => setForm((p) => ({ ...p, port: Number(e.target.value) }))}
+                    className="w-full rounded-[6px] border border-line-strong bg-panel px-3 py-2 font-mono text-sm tabular-nums"
+                  />
+                </div>
+
+                <div>
+                  <label className="mb-1 block font-medium text-ink-2">
+                    账号 (SourceAddr / ClientID)
+                  </label>
+                  <input
+                    value={form.account ?? ''}
+                    onChange={(e) => setForm((p) => ({ ...p, account: e.target.value }))}
+                    className="w-full rounded-[6px] border border-line-strong bg-panel px-3 py-2 font-mono text-sm"
+                  />
+                </div>
+
+                <div>
+                  <label className="mb-1 block font-medium text-ink-2">
+                    鉴权密钥 (SharedSecret)
+                  </label>
+                  <input
+                    value={form.password ?? ''}
+                    onChange={(e) => setForm((p) => ({ ...p, password: e.target.value }))}
+                    className="w-full rounded-[6px] border border-line-strong bg-panel px-3 py-2 font-mono text-sm"
+                  />
+                </div>
+
+                <div>
+                  <label className="mb-1 block font-medium text-ink-2">
+                    接入码 (SrcId / SPNumber)
+                  </label>
+                  <input
+                    value={form.spId ?? ''}
+                    onChange={(e) => setForm((p) => ({ ...p, spId: e.target.value }))}
+                    className="w-full rounded-[6px] border border-line-strong bg-panel px-3 py-2 font-mono text-sm"
+                  />
+                </div>
+
+                <div>
+                  <label className="mb-1 block font-medium text-ink-2">
+                    业务代码 (ServiceId)
+                  </label>
+                  <input
+                    value={form.serviceId ?? ''}
+                    onChange={(e) => setForm((p) => ({ ...p, serviceId: e.target.value }))}
+                    className="w-full rounded-[6px] border border-line-strong bg-panel px-3 py-2 font-mono text-sm"
+                  />
+                </div>
+
+                <div>
+                  <label className="mb-1 block font-medium text-ink-2">
+                    扩展码后缀 (ExtCode)
+                  </label>
+                  <input
+                    value={form.extCode ?? ''}
+                    onChange={(e) => setForm((p) => ({ ...p, extCode: e.target.value }))}
+                    placeholder="例如：888（拼接在 SP 接入码后）"
+                    className="w-full rounded-[6px] border border-line-strong bg-panel px-3 py-2 font-mono text-sm"
+                  />
+                </div>
+
+                <div className="flex items-end pb-1.5">
+                  <label className="flex cursor-pointer items-center gap-2 text-xs font-medium text-ink">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(form.autoPrefix86)}
+                      onChange={(e) =>
+                        setForm((p) => ({ ...p, autoPrefix86: e.target.checked }))
+                      }
+                      className="rounded border-line-strong text-brand"
+                    />
+                    <span>被叫号码自动补全 86 前缀</span>
+                  </label>
+                </div>
+
+                {form.protocol === 'sgip12' && (
+                  <>
+                    <div>
+                      <label className="mb-1 block font-medium text-ink-2">
+                        SGIP NodeId
+                      </label>
+                      <input
+                        type="number"
+                        value={form.nodeId ?? 3000000001}
+                        onChange={(e) =>
+                          setForm((p) => ({ ...p, nodeId: Number(e.target.value) }))
+                        }
+                        className="w-full rounded-[6px] border border-line-strong bg-panel px-3 py-2 font-mono text-sm tabular-nums"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block font-medium text-ink-2">
+                        SGIP 回调监听端口
+                      </label>
+                      <input
+                        type="number"
+                        value={form.sgipCallbackPort ?? 8802}
+                        onChange={(e) =>
+                          setForm((p) => ({
+                            ...p,
+                            sgipCallbackPort: Number(e.target.value),
+                          }))
+                        }
+                        className="w-full rounded-[6px] border border-line-strong bg-panel px-3 py-2 font-mono text-sm tabular-nums"
+                      />
+                    </div>
+                    <div className="col-span-2">
+                      <label className="mb-1 block font-medium text-ink-2">
+                        SGIP 回调监听 Host
+                      </label>
+                      <input
+                        value={form.sgipCallbackHost ?? '127.0.0.1'}
+                        onChange={(e) =>
+                          setForm((p) => ({ ...p, sgipCallbackHost: e.target.value }))
+                        }
+                        className="w-full rounded-[6px] border border-line-strong bg-panel px-3 py-2 font-mono text-sm"
+                      />
+                    </div>
+                  </>
+                )}
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 border-t border-line bg-bench px-5 py-3.5">
+              <button
+                onClick={() => setDrawerOpen(false)}
+                className="rounded-[6px] border border-line-strong bg-panel px-4 py-2 text-xs font-medium text-ink-2 hover:bg-well"
+              >
+                取消
+              </button>
+              <button
+                onClick={handleSave}
+                className="rounded-[6px] bg-brand px-4 py-2 text-xs font-semibold text-white hover:bg-brand-hover"
+              >
+                保存通道
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

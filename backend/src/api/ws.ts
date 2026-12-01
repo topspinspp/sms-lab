@@ -1,0 +1,93 @@
+import type http from 'node:http';
+import { WebSocket, WebSocketServer } from 'ws';
+import type {
+  CapturedPacket,
+  MetricsSnapshot,
+  MoMessageItem,
+  MockInboxItem,
+  TestRunRecord,
+} from '@sms-lab/shared';
+
+export class WsHub {
+  private readonly wss: WebSocketServer;
+  private packetBuffer: CapturedPacket[] = [];
+  private packetFlushTimer: NodeJS.Timeout | null = null;
+
+  constructor(server: http.Server) {
+    this.wss = new WebSocketServer({ server, path: '/ws' });
+    this.wss.on('connection', (ws) => {
+      ws.on('error', () => {
+        // Prevent unhandled error crashes on abrupt client disconnects
+      });
+      try {
+        ws.send(JSON.stringify({ type: 'hello', timestamp: new Date().toISOString() }));
+      } catch {
+        // ignore closed socket
+      }
+    });
+  }
+
+  private broadcast(type: string, payload: unknown): void {
+    if (this.wss.clients.size === 0) return;
+    const msg = JSON.stringify({ type, payload });
+    for (const client of this.wss.clients) {
+      if (
+        client.readyState === WebSocket.OPEN &&
+        client.bufferedAmount < 4 * 1024 * 1024
+      ) {
+        try {
+          client.send(msg);
+        } catch {
+          // ignore transient send error on closing client
+        }
+      }
+    }
+  }
+
+  emitMetrics(snapshot: MetricsSnapshot): void {
+    this.broadcast('metrics_tick', snapshot);
+  }
+
+  emitRunState(run: TestRunRecord): void {
+    this.broadcast('run_state', run);
+  }
+
+  emitMockInbox(item: MockInboxItem): void {
+    this.broadcast('mock_inbox', item);
+  }
+
+  emitMoMessage(item: MoMessageItem): void {
+    this.broadcast('mo_message', item);
+  }
+
+  /**
+   * Throttle packet broadcasts to at most ~10 batches/sec so high-QPS load tests
+   * never flood the browser UI.
+   */
+  emitPacket(pkt: CapturedPacket): void {
+    if (this.wss.clients.size === 0) return;
+    if (this.packetBuffer.length < 40) {
+      this.packetBuffer.push(pkt);
+    }
+    if (!this.packetFlushTimer) {
+      this.packetFlushTimer = setTimeout(() => {
+        this.packetFlushTimer = null;
+        if (this.packetBuffer.length > 0) {
+          const batch = this.packetBuffer.splice(0, 40);
+          this.broadcast('packet_batch', batch);
+        }
+      }, 150);
+    }
+  }
+
+  close(): void {
+    if (this.packetFlushTimer) {
+      clearTimeout(this.packetFlushTimer);
+      this.packetFlushTimer = null;
+    }
+    for (const client of this.wss.clients) {
+      client.close();
+    }
+    this.wss.close();
+  }
+}

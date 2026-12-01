@@ -1,0 +1,735 @@
+import { useEffect, useState } from 'react';
+import type {
+  ChannelConfig,
+  FailedSample,
+  MetricsSnapshot,
+  TestRunRecord,
+} from '@sms-lab/shared';
+import { History, Play, ShieldAlert, ShieldCheck, Square, Zap } from 'lucide-react';
+import {
+  Area,
+  AreaChart,
+  CartesianGrid,
+  Legend,
+  Line,
+  LineChart,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
+import { api } from '../api/client.ts';
+import { ProtocolBadge, RunStatusBadge } from '../components/StatusBadge.tsx';
+import { useToast } from '../components/Toast.tsx';
+
+type ScopeMode = 'throughput' | 'latency' | 'split';
+
+export function DashboardPage({
+  activeRun,
+  latestSnapshot,
+  historySeries,
+  channels,
+  latestHistoryRun,
+  onLoadLastReport,
+  onNavigateLoadTest,
+}: {
+  activeRun: TestRunRecord | null;
+  latestSnapshot: MetricsSnapshot | null;
+  historySeries: MetricsSnapshot[];
+  channels: ChannelConfig[];
+  latestHistoryRun: TestRunRecord | null;
+  onLoadLastReport: () => Promise<void>;
+  onNavigateLoadTest: () => void;
+}) {
+  const { pushToast } = useToast();
+  const [qpsInput, setQpsInput] = useState('200');
+  const [scopeMode, setScopeMode] = useState<ScopeMode>('throughput');
+  const [diagTab, setDiagTab] = useState<'errors' | 'failures'>('errors');
+  const [activeFailures, setActiveFailures] = useState<FailedSample[]>([]);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (diagTab !== 'failures') return;
+    if (activeRun) {
+      api.getActiveFailures().then(setActiveFailures).catch(() => {});
+      const timer = setInterval(() => {
+        api.getActiveFailures().then(setActiveFailures).catch(() => {});
+      }, 1500);
+      return () => clearInterval(timer);
+    }
+    setActiveFailures(latestHistoryRun?.failedSamples ?? []);
+  }, [diagTab, activeRun, latestSnapshot?.failedSamplesCount, latestHistoryRun]);
+
+  const s = latestSnapshot;
+  const chartData = historySeries.map((pt) => ({
+    sec: `${Math.round(pt.elapsedMs / 1000)}s`,
+    pduTps: pt.pduTps,
+    logicalTps: pt.logicalTps,
+    respTps: pt.respTps,
+    reportTps: pt.reportTps,
+    targetQps: pt.targetQps,
+    p50: pt.submitLatency.p50,
+    p95: pt.submitLatency.p95,
+    p99: pt.submitLatency.p99,
+  }));
+
+  const handleStop = async () => {
+    setBusy(true);
+    try {
+      await api.stopLoadTest();
+      pushToast('info', '已发送停止指令，正在回收在途回执');
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const applyQps = async (val: number) => {
+    if (!Number.isFinite(val) || val < 1) return;
+    setQpsInput(String(val));
+    setBusy(true);
+    try {
+      await api.updateRunningQps(val);
+      pushToast('success', `目标速率已实时调整为 ${val} 条/s`);
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleQuickDemoRun = async () => {
+    const mockIds = channels.filter((c) => c.isBuiltinMock).map((c) => c.id);
+    const targetIds = mockIds.length > 0 ? mockIds : channels.slice(0, 4).map((c) => c.id);
+    if (targetIds.length === 0) {
+      pushToast('error', '未找到可用的通道，请先配置通道');
+      return;
+    }
+    setBusy(true);
+    try {
+      await api.startLoadTest({
+        name: '10秒三网全场景体验压测',
+        channelIds: targetIds,
+        loadMode: 'constant',
+        targetQps: 40,
+        stepStartQps: 20,
+        stepIncrementQps: 20,
+        stepIntervalSec: 5,
+        stepMaxQps: 100,
+        burstBaseQps: 20,
+        burstPeakQps: 80,
+        burstCycleSec: 10,
+        burstPeakSec: 3,
+        totalMessages: 400,
+        durationSec: 10,
+        connectionsPerChannel: 1,
+        windowSize: 32,
+        encodingMode: 'auto',
+        udhMode: '6byte',
+        phoneMode: 'sequence',
+        phonePrefix: '1380013',
+        phonePool: [],
+        scenarios: [
+          { templateId: 'tpl-normal-otp', weight: 2 },
+          { templateId: 'tpl-long-marketing', weight: 1 },
+          { templateId: 'tpl-emoji-zwj-boundary', weight: 1 },
+          { templateId: 'tpl-rare-cjk', weight: 1 },
+        ],
+        enableReportTracking: true,
+        drainTimeoutSec: 2,
+        normalizeCrlf: false,
+      });
+      pushToast('success', '已启动 10 秒三网混压体验任务 (40 QPS)');
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const errorEntries = Object.entries(s?.errorCodes ?? {}).sort((a, b) => b[1] - a[1]);
+  const totalErrors = errorEntries.reduce((acc, [, v]) => acc + v, 0);
+
+  return (
+    <div className="space-y-5">
+      {/* Hero: Embedded Dark Oscilloscope Viewport + Live Rate Control Bay */}
+      <section className="scope-surface overflow-hidden rounded-[10px] border border-scope-line bg-scope text-[#E6EDF5]">
+        {/* Oscilloscope Header Bar */}
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-scope-line bg-scope-bar px-4 py-2.5">
+          <div className="flex flex-wrap items-center gap-3">
+            <h1 className="text-sm font-semibold text-white">
+              {activeRun
+                ? activeRun.name
+                : s
+                  ? '最近一次压测波形快照'
+                  : '实时协议示波器待机中'}
+            </h1>
+            {s && <RunStatusBadge status={s.status} onDark />}
+            {s?.sla?.enabled && (
+              <span
+                className={`inline-flex items-center gap-1 rounded-[4px] border px-2 py-0.5 text-[11px] font-medium ${
+                  s.sla.breached
+                    ? 'border-rose-500/40 bg-rose-500/15 text-rose-300'
+                    : 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                }`}
+                title={s.sla.reasons.join(' | ') || 'SLA 指标符合预期'}
+              >
+                {s.sla.breached ? (
+                  <ShieldAlert className="h-3 w-3" />
+                ) : (
+                  <ShieldCheck className="h-3 w-3" />
+                )}
+                <span>
+                  {s.sla.circuitBroken
+                    ? 'SLA 熔断终止'
+                    : s.sla.breached
+                      ? 'SLA 超限告警'
+                      : 'SLA 达标'}
+                </span>
+              </span>
+            )}
+            {s && (
+              <div className="flex items-center gap-4 font-mono text-xs text-[#94A3B8] tabular-nums">
+                <span>耗时 {(s.elapsedMs / 1000).toFixed(1)}s</span>
+                <span>目标 {s.targetQps} 条/s</span>
+                <span>待回执 {s.pendingReports}</span>
+              </div>
+            )}
+          </div>
+
+          <div className="flex items-center rounded-[5px] border border-scope-line bg-scope p-0.5 text-xs">
+            {(
+              [
+                { id: 'throughput', label: '吞吐波形' },
+                { id: 'latency', label: '延迟分位' },
+                { id: 'split', label: '双图并排' },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                onClick={() => setScopeMode(opt.id)}
+                className={`rounded-[4px] px-2.5 py-1 font-medium transition-colors ${
+                  scopeMode === opt.id
+                    ? 'bg-[#25303F] text-white'
+                    : 'text-[#94A3B8] hover:text-white'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Oscilloscope Main Grid */}
+        <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_300px]">
+          {/* Left Waveform Display */}
+          <div className="min-w-0 p-4">
+            {chartData.length === 0 ? (
+              <div className="flex h-[272px] flex-col items-center justify-center rounded-[6px] border border-dashed border-scope-line bg-[#0B0F15] px-6 text-center">
+                <p className="text-sm font-medium text-[#CBD5E1]">
+                  尚无实时采样波形
+                </p>
+                <p className="mt-1.5 max-w-lg text-xs leading-relaxed text-[#7E8FA6]">
+                  可点击右侧「一键 10 秒体验压测」即刻观察三网混压实时曲线，或前往「压测编排」自定义高并发策略
+                </p>
+                <div className="mt-4 flex flex-wrap items-center justify-center gap-4 font-mono text-[11px] text-[#94A3B8]">
+                  <span className="flex items-center gap-1.5">
+                    <span className="h-1.5 w-1.5 rounded-full bg-[#38BDF8]" />
+                    PDU 吞吐
+                  </span>
+                  <span className="flex items-center gap-1.5">
+                    <span className="h-1.5 w-1.5 rounded-full bg-[#34D399]" />
+                    网关响应
+                  </span>
+                  <span className="flex items-center gap-1.5">
+                    <span className="h-1.5 w-1.5 rounded-full bg-[#A78BFA]" />
+                    异步回执
+                  </span>
+                </div>
+                {latestHistoryRun && (
+                  <button
+                    onClick={async () => {
+                      await onLoadLastReport();
+                      pushToast('info', `已载入历史波形：${latestHistoryRun.name}`);
+                    }}
+                    className="mt-4 inline-flex h-8 items-center gap-1.5 rounded-[5px] border border-[#2B3748] bg-scope-bar px-3 text-xs font-medium text-[#CBD5E1] transition-colors hover:border-[#38BDF8] hover:text-white"
+                  >
+                    <History className="h-3.5 w-3.5 text-[#38BDF8]" />
+                    <span>载入上次报告波形（{latestHistoryRun.name}）</span>
+                  </button>
+                )}
+              </div>
+            ) : (
+              <div
+                className={`grid gap-4 ${
+                  scopeMode === 'split' ? 'grid-cols-1 xl:grid-cols-2' : 'grid-cols-1'
+                }`}
+              >
+                {(scopeMode === 'throughput' || scopeMode === 'split') && (
+                  <div className="h-[272px] rounded-[6px] border border-[#1E2733] bg-[#0B0F15] p-2">
+                    <ResponsiveContainer width="100%" height="100%">
+                      <AreaChart data={chartData}>
+                        <defs>
+                          <linearGradient id="scopePduGrad" x1="0" y1="0" x2="0" y2="1">
+                            <stop offset="5%" stopColor="#38BDF8" stopOpacity={0.28} />
+                            <stop offset="95%" stopColor="#38BDF8" stopOpacity={0} />
+                          </linearGradient>
+                        </defs>
+                        <CartesianGrid strokeDasharray="2 4" stroke="#1F2A37" />
+                        <XAxis dataKey="sec" stroke="#64748B" fontSize={11} />
+                        <YAxis stroke="#64748B" fontSize={11} />
+                        <Tooltip
+                          contentStyle={{
+                            backgroundColor: '#161E29',
+                            borderColor: '#334155',
+                            borderRadius: '6px',
+                            fontSize: '12px',
+                            color: '#E6EDF5',
+                          }}
+                        />
+                        <Legend wrapperStyle={{ fontSize: '11px' }} />
+                        <Area
+                          type="monotone"
+                          dataKey="pduTps"
+                          name="PDU TPS"
+                          stroke="#38BDF8"
+                          fill="url(#scopePduGrad)"
+                          strokeWidth={2}
+                          isAnimationActive={false}
+                        />
+                        <Area
+                          type="monotone"
+                          dataKey="respTps"
+                          name="响应 TPS"
+                          stroke="#34D399"
+                          fill="transparent"
+                          strokeWidth={1.8}
+                          isAnimationActive={false}
+                        />
+                        <Area
+                          type="monotone"
+                          dataKey="reportTps"
+                          name="回执 TPS"
+                          stroke="#A78BFA"
+                          fill="transparent"
+                          strokeWidth={1.6}
+                          isAnimationActive={false}
+                        />
+                        <Line
+                          type="stepAfter"
+                          dataKey="targetQps"
+                          name="目标 QPS"
+                          stroke="#F59E0B"
+                          strokeDasharray="4 4"
+                          dot={false}
+                          isAnimationActive={false}
+                        />
+                      </AreaChart>
+                    </ResponsiveContainer>
+                  </div>
+                )}
+
+                {(scopeMode === 'latency' || scopeMode === 'split') && (
+                  <div className="h-[272px] rounded-[6px] border border-[#1E2733] bg-[#0B0F15] p-2">
+                    <ResponsiveContainer width="100%" height="100%">
+                      <LineChart data={chartData}>
+                        <CartesianGrid strokeDasharray="2 4" stroke="#1F2A37" />
+                        <XAxis dataKey="sec" stroke="#64748B" fontSize={11} />
+                        <YAxis stroke="#64748B" fontSize={11} unit="ms" />
+                        <Tooltip
+                          contentStyle={{
+                            backgroundColor: '#161E29',
+                            borderColor: '#334155',
+                            borderRadius: '6px',
+                            fontSize: '12px',
+                            color: '#E6EDF5',
+                          }}
+                        />
+                        <Legend wrapperStyle={{ fontSize: '11px' }} />
+                        <Line
+                          type="monotone"
+                          dataKey="p50"
+                          name="P50"
+                          stroke="#34D399"
+                          dot={false}
+                          strokeWidth={1.8}
+                          isAnimationActive={false}
+                        />
+                        <Line
+                          type="monotone"
+                          dataKey="p95"
+                          name="P95"
+                          stroke="#FBBF24"
+                          dot={false}
+                          strokeWidth={2}
+                          isAnimationActive={false}
+                        />
+                        <Line
+                          type="monotone"
+                          dataKey="p99"
+                          name="P99"
+                          stroke="#F87171"
+                          dot={false}
+                          strokeWidth={2}
+                          isAnimationActive={false}
+                        />
+                      </LineChart>
+                    </ResponsiveContainer>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Right Rate Control Bay */}
+          <div className="flex flex-col justify-between border-t border-scope-line bg-scope-bar p-4 lg:border-t-0 lg:border-l">
+            <div className="space-y-4">
+              <div>
+                <div className="text-xs text-[#94A3B8]">实时 PDU 吞吐</div>
+                <div className="mt-1 flex items-baseline gap-2">
+                  <span className="font-mono text-3xl font-semibold text-[#38BDF8] tabular-nums">
+                    {s?.pduTps ?? 0}
+                  </span>
+                  <span className="text-xs text-[#94A3B8]">PDU/s</span>
+                </div>
+                <div className="mt-1 font-mono text-xs text-[#CBD5E1] tabular-nums">
+                  逻辑短信速率 {s?.logicalTps ?? 0} 条/s
+                </div>
+              </div>
+
+              {activeRun ? (
+                <div className="space-y-2.5 border-t border-scope-line pt-3">
+                  <div className="text-xs font-medium text-[#CBD5E1]">运行中调速 (QPS)</div>
+                  <div className="grid grid-cols-4 gap-1.5">
+                    {[50, 200, 500, 1000].map((preset) => (
+                      <button
+                        key={preset}
+                        onClick={() => applyQps(preset)}
+                        disabled={busy}
+                        className="rounded-[4px] border border-[#2B3748] bg-scope py-1 font-mono text-xs text-[#CBD5E1] transition-colors hover:border-[#38BDF8] hover:text-white disabled:opacity-50"
+                      >
+                        {preset}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="flex gap-1.5">
+                    <input
+                      type="number"
+                      min={1}
+                      max={50000}
+                      value={qpsInput}
+                      onChange={(e) => setQpsInput(e.target.value)}
+                      aria-label="目标QPS"
+                      className="min-w-0 flex-1 rounded-[4px] border border-[#2B3748] bg-scope px-2.5 py-1.5 font-mono text-sm text-white focus:border-[#38BDF8] focus:outline-none"
+                    />
+                    <button
+                      onClick={() => applyQps(Number(qpsInput))}
+                      disabled={busy}
+                      className="rounded-[4px] bg-brand px-3 py-1.5 text-xs font-medium text-white hover:bg-brand-hover disabled:opacity-50"
+                    >
+                      应用速率
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-1.5 border-t border-scope-line pt-3 text-xs text-[#94A3B8]">
+                  <p>支持恒定、阶梯、脉冲及固定总量压测模式。</p>
+                  <p>可同时混压 CMPP 2.0/3.0、SGIP 1.2 与 SMGP 3.0。</p>
+                </div>
+              )}
+            </div>
+
+            <div className="mt-4 space-y-2 border-t border-scope-line pt-3">
+              {activeRun ? (
+                <button
+                  onClick={handleStop}
+                  disabled={busy}
+                  className="flex w-full items-center justify-center gap-2 rounded-[6px] bg-danger px-4 py-2 text-sm font-medium text-white hover:opacity-90 disabled:opacity-50"
+                >
+                  <Square className="h-3.5 w-3.5 fill-current" />
+                  <span>停止压测</span>
+                </button>
+              ) : (
+                <>
+                  <button
+                    onClick={handleQuickDemoRun}
+                    disabled={busy}
+                    className="flex w-full items-center justify-center gap-1.5 rounded-[6px] border border-[#2B3748] bg-scope px-4 py-2 text-xs font-medium text-[#7DD3FC] transition-colors hover:border-[#38BDF8] hover:text-white disabled:opacity-50"
+                  >
+                    <Zap className="h-3.5 w-3.5" />
+                    <span>一键 10 秒体验压测</span>
+                  </button>
+                  <button
+                    onClick={onNavigateLoadTest}
+                    className="flex w-full items-center justify-center gap-2 rounded-[6px] bg-brand px-4 py-2 text-sm font-medium text-white hover:bg-brand-hover"
+                  >
+                    <Play className="h-3.5 w-3.5 fill-current" />
+                    <span>编排新压测</span>
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Hairline Ledger Strip */}
+      <section className="grid grid-cols-1 gap-px overflow-hidden rounded-[10px] border border-line bg-line shadow-panel sm:grid-cols-2 lg:grid-cols-4">
+        <div className="flex flex-col justify-between bg-panel p-4">
+          <div className="flex items-center justify-between text-xs">
+            <span className="text-ink-3">Submit 提交成功率</span>
+            <span className="font-mono text-ok tabular-nums">
+              Resp {s?.respTps ?? 0}/s
+            </span>
+          </div>
+          <div className="mt-1.5 font-mono text-2xl font-semibold text-ok tabular-nums">
+            {s?.submitSuccessRate ?? 100}%
+          </div>
+          <div className="mt-2 flex items-center justify-between font-mono text-xs text-ink-2 tabular-nums">
+            <span>成功 {s?.totalPduSuccess ?? 0}</span>
+            <span>失败 {s?.totalPduFailed ?? 0}</span>
+            <span>超时 {s?.totalSubmitTimeout ?? 0}</span>
+          </div>
+        </div>
+
+        <div className="flex flex-col justify-between bg-panel p-4">
+          <div className="flex items-center justify-between text-xs">
+            <span className="text-ink-3">Submit 响应延迟 (P95)</span>
+            <span className="font-mono text-warn tabular-nums">
+              P99 {s?.submitLatency.p99 ?? 0}ms
+            </span>
+          </div>
+          <div className="mt-1.5 flex items-baseline gap-1.5 font-mono tabular-nums">
+            <span className="text-2xl font-semibold text-ink">
+              {s?.submitLatency.p95 ?? 0}
+            </span>
+            <span className="text-xs text-ink-3">ms</span>
+          </div>
+          <div className="mt-2 flex items-center justify-between font-mono text-xs text-ink-2 tabular-nums">
+            <span>P50 {s?.submitLatency.p50 ?? 0}ms</span>
+            <span>均值 {s?.submitLatency.avg ?? 0}ms</span>
+            <span>峰值 {s?.submitLatency.max ?? 0}ms</span>
+          </div>
+        </div>
+
+        <div className="flex flex-col justify-between bg-panel p-4">
+          <div className="flex items-center justify-between text-xs">
+            <span className="text-ink-3">状态回执送达率</span>
+            <span className="font-mono text-ink-2 tabular-nums">
+              回执 {s?.reportTps ?? 0}/s
+            </span>
+          </div>
+          <div className="mt-1.5 font-mono text-2xl font-semibold text-brand tabular-nums">
+            {s?.reportDeliveryRate ?? 100}%
+          </div>
+          <div className="mt-2 flex items-center justify-between font-mono text-xs text-ink-2 tabular-nums">
+            <span>已收 {s?.totalReportsReceived ?? 0}</span>
+            <span>DELIVRD {s?.totalReportsDelivered ?? 0}</span>
+            <span>均耗 {s?.reportLatency.avg ?? 0}ms</span>
+          </div>
+        </div>
+
+        <div className="flex flex-col justify-between bg-panel p-4">
+          <div className="flex items-center justify-between text-xs">
+            <span className="text-ink-3">累计发送总量</span>
+            <span className="font-mono text-ink-2 tabular-nums">
+              在途 {s?.pendingReports ?? 0}
+            </span>
+          </div>
+          <div className="mt-1.5 flex items-baseline gap-1.5 font-mono tabular-nums">
+            <span className="text-2xl font-semibold text-ink">
+              {s?.totalPduSent ?? 0}
+            </span>
+            <span className="text-xs text-ink-3">PDU</span>
+          </div>
+          <div className="mt-2 flex items-center justify-between font-mono text-xs text-ink-2 tabular-nums">
+            <span>逻辑 {s?.totalLogicalSent ?? 0} 条</span>
+            <span>目标 {s?.targetQps ?? 0}/s</span>
+          </div>
+        </div>
+      </section>
+
+      {/* Bottom Asymmetric Split */}
+      <div className="grid grid-cols-1 items-stretch gap-5 xl:grid-cols-[1.85fr_1fr]">
+        <section className="flex flex-col overflow-hidden rounded-[10px] border border-line bg-panel shadow-panel">
+          <div className="flex items-center justify-between border-b border-line px-4 py-3">
+            <h2 className="text-sm font-semibold text-ink">
+              通道连接与滑动窗口水位
+            </h2>
+            <span className="text-xs text-ink-3 tabular-nums">
+              {(s?.channelMetrics ?? []).length} 个活动通道
+            </span>
+          </div>
+          <div className="flex-1 overflow-x-auto">
+            <table className="w-full text-left text-[13px]">
+              <thead>
+                <tr className="border-b border-line bg-bench text-xs text-ink-2">
+                  <th className="py-2.5 pl-4 pr-3 font-medium">通道名称</th>
+                  <th className="px-3 py-2.5 font-medium">协议</th>
+                  <th className="px-3 py-2.5 font-medium">连接</th>
+                  <th className="px-3 py-2.5 font-medium">窗口占用</th>
+                  <th className="px-3 py-2.5 font-medium">当前 TPS</th>
+                  <th className="px-3 py-2.5 font-medium">成功 / 失败</th>
+                  <th className="px-3 py-2.5 pr-4 font-medium">回执</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(s?.channelMetrics ?? []).length === 0 ? (
+                  <tr>
+                    <td colSpan={7} className="px-4 py-8 text-center text-ink-3">
+                      压测启动后将在此实时显示各通道 TCP 连接数与滑动窗口水位
+                    </td>
+                  </tr>
+                ) : (
+                  s?.channelMetrics.map((c) => {
+                    const winPct =
+                      c.windowCapacity > 0
+                        ? Math.min(100, Math.round((c.inFlight / c.windowCapacity) * 100))
+                        : 0;
+                    return (
+                      <tr
+                        key={c.channelId}
+                        className="border-b border-line/60 last:border-b-0 hover:bg-hover"
+                      >
+                        <td className="py-2.5 pl-4 pr-3 font-medium text-ink">
+                          {c.channelName}
+                        </td>
+                        <td className="px-3 py-2.5">
+                          <ProtocolBadge protocol={c.protocol} />
+                        </td>
+                        <td className="px-3 py-2.5 font-mono text-ink-2 tabular-nums">
+                          {c.activeConnections} 条
+                        </td>
+                        <td className="px-3 py-2.5">
+                          <div className="flex items-center gap-2">
+                            <div className="h-1.5 w-20 overflow-hidden rounded-full bg-well">
+                              <div
+                                className="h-full bg-brand"
+                                style={{ width: `${winPct}%` }}
+                              />
+                            </div>
+                            <span className="font-mono text-[11px] text-ink-2 tabular-nums">
+                              {c.inFlight}/{c.windowCapacity}
+                            </span>
+                          </div>
+                        </td>
+                        <td className="px-3 py-2.5 font-mono font-medium text-brand tabular-nums">
+                          {c.currentPduTps}
+                        </td>
+                        <td className="px-3 py-2.5 font-mono tabular-nums">
+                          <span className="text-ok">{c.pduSuccess}</span>
+                          <span className="mx-1 text-line-strong">/</span>
+                          <span className="text-danger">{c.pduFailed}</span>
+                        </td>
+                        <td className="px-3 py-2.5 pr-4 font-mono text-ink-2 tabular-nums">
+                          {c.reportsDelivered}/{c.reportsReceived}
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section className="flex flex-col overflow-hidden rounded-[10px] border border-line bg-panel shadow-panel">
+          <div className="flex items-center justify-between border-b border-line px-4 py-2.5">
+            <div className="flex items-center gap-1 rounded-[5px] border border-line bg-bench p-0.5 text-xs">
+              <button
+                onClick={() => setDiagTab('errors')}
+                className={`rounded-[4px] px-2.5 py-1 font-medium transition-colors ${
+                  diagTab === 'errors'
+                    ? 'bg-panel text-ink shadow-xs'
+                    : 'text-ink-3 hover:text-ink'
+                }`}
+              >
+                错误码 ({totalErrors})
+              </button>
+              <button
+                onClick={() => setDiagTab('failures')}
+                className={`rounded-[4px] px-2.5 py-1 font-medium transition-colors ${
+                  diagTab === 'failures'
+                    ? 'bg-panel text-ink shadow-xs'
+                    : 'text-ink-3 hover:text-ink'
+                }`}
+              >
+                失败样本 ({s?.failedSamplesCount ?? latestHistoryRun?.failedSamples?.length ?? 0})
+              </button>
+            </div>
+            <span className="font-mono text-[11px] text-ink-3 tabular-nums">
+              最近 100 条留样
+            </span>
+          </div>
+          <div className="flex flex-1 flex-col justify-center p-4">
+            {diagTab === 'errors' ? (
+              errorEntries.length === 0 ? (
+                <div className="rounded-[6px] border border-ok/30 bg-ok/10 px-4 py-7 text-center text-xs font-medium text-ok">
+                  当前全程 0 错误码，协议响应与回执状态正常
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  {errorEntries.map(([code, cnt]) => {
+                    const pct = totalErrors > 0 ? Math.round((cnt / totalErrors) * 100) : 0;
+                    return (
+                      <div key={code} className="space-y-1">
+                        <div className="flex items-center justify-between text-xs">
+                          <span className="font-mono font-medium text-danger">{code}</span>
+                          <span className="font-mono text-ink-2 tabular-nums">
+                            {cnt} ({pct}%)
+                          </span>
+                        </div>
+                        <div className="h-1.5 w-full overflow-hidden rounded-full bg-well">
+                          <div
+                            className="h-full bg-danger"
+                            style={{ width: `${pct}%` }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )
+            ) : activeFailures.length === 0 ? (
+              <div className="rounded-[6px] border border-ok/30 bg-ok/10 px-4 py-7 text-center text-xs font-medium text-ok">
+                暂无失败或异常回执样本
+              </div>
+            ) : (
+              <div className="max-h-[220px] space-y-1.5 overflow-y-auto pr-1 text-xs">
+                {activeFailures.slice(0, 20).map((f) => (
+                  <div
+                    key={f.id}
+                    className="rounded-[5px] border border-line bg-bench px-2.5 py-1.5"
+                  >
+                    <div className="flex items-center justify-between font-mono text-[11px]">
+                      <span className="font-semibold text-danger">
+                        {f.kind === 'report_failed'
+                          ? '回执异常'
+                          : f.kind === 'timeout'
+                            ? '提交超时'
+                            : f.kind === 'net_error'
+                              ? '网络异常'
+                              : '提交拒收'}{' '}
+                        · {f.code}
+                      </span>
+                      <span className="text-ink-3">{f.protocol.toUpperCase()}</span>
+                    </div>
+                    <div className="mt-0.5 flex items-center justify-between text-[11px] text-ink-2">
+                      <span className="truncate">{f.message || f.phone || '-'}</span>
+                      {f.msgId && (
+                        <span className="ml-2 shrink-0 font-mono text-[10px] text-ink-3">
+                          {f.msgId.slice(-8)}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </section>
+      </div>
+    </div>
+  );
+}

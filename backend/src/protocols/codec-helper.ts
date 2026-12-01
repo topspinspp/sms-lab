@@ -1,0 +1,230 @@
+import iconv from 'iconv-lite';
+import {
+  LongSmsReassembler,
+  bytesToHex,
+  decodeAscii,
+  decodeUtf16BE,
+  parseUdh,
+  splitSmsContent,
+  type CustomCharsetEncoder,
+  type EncodingMode,
+  type MockInboxItem,
+  type ProtocolType,
+  type SplitSmsOutput,
+  type UdhMode,
+} from '@sms-lab/shared';
+
+/**
+ * Encode text into GBK or GB18030 using iconv-lite with accurate unmappable character detection.
+ */
+export const iconvCharsetEncoder: CustomCharsetEncoder = (text, encoding) => {
+  const enc = encoding === 'gb18030' ? 'gb18030' : 'gbk';
+  const chunks: Buffer[] = [];
+  const unmappable = new Set<string>();
+
+  for (const cp of Array.from(text)) {
+    const encoded = iconv.encode(cp, enc);
+    const decoded = iconv.decode(encoded, enc);
+    if (cp !== '?' && (decoded !== cp || (encoded.length === 1 && encoded[0] === 0x3f))) {
+      unmappable.add(cp);
+    }
+    chunks.push(encoded);
+  }
+
+  return {
+    bytes: new Uint8Array(Buffer.concat(chunks)),
+    unmappableChars: Array.from(unmappable),
+  };
+};
+
+export function prepareSmsSegments(
+  text: string,
+  options: {
+    encodingMode?: EncodingMode;
+    udhMode?: UdhMode;
+    normalizeCrlf?: boolean;
+    refNum?: number;
+  } = {}
+): SplitSmsOutput {
+  return splitSmsContent(text, {
+    ...options,
+    customEncoder: iconvCharsetEncoder,
+  });
+}
+
+export function decodeSmsBody(bytes: Uint8Array, msgFmt: number): string {
+  const buf = Buffer.from(bytes);
+  switch (msgFmt) {
+    case 0:
+      return decodeAscii(bytes);
+    case 8:
+      return decodeUtf16BE(bytes);
+    case 15:
+      // GB18030 is a strict superset of GBK
+      return iconv.decode(buf, 'gb18030');
+    case 3:
+    case 4:
+      return buf.toString('hex');
+    default:
+      return buf.toString('utf8');
+  }
+}
+
+export function writeFixedString(
+  buf: Buffer,
+  offset: number,
+  length: number,
+  str: string
+): void {
+  buf.fill(0, offset, offset + length);
+  if (!str) return;
+  const raw = Buffer.from(str, 'utf8');
+  const copyLen = Math.min(raw.length, length);
+  raw.copy(buf, offset, 0, copyLen);
+}
+
+export function readFixedString(buf: Buffer, offset: number, length: number): string {
+  const slice = buf.subarray(offset, offset + length);
+  const nullIdx = slice.indexOf(0);
+  const end = nullIdx === -1 ? slice.length : nullIdx;
+  return slice.subarray(0, end).toString('utf8');
+}
+
+export function formatTimestampMMDDHHMMSS(date = new Date()): {
+  str: string;
+  num: number;
+} {
+  const mm = String(date.getMonth() + 1).padStart(2, '0');
+  const dd = String(date.getDate()).padStart(2, '0');
+  const hh = String(date.getHours()).padStart(2, '0');
+  const mi = String(date.getMinutes()).padStart(2, '0');
+  const ss = String(date.getSeconds()).padStart(2, '0');
+  const str = `${mm}${dd}${hh}${mi}${ss}`;
+  return { str, num: Number.parseInt(str, 10) };
+}
+
+export function formatSubmitTimeYYMMDDHHMM(date = new Date()): string {
+  const yy = String(date.getFullYear() % 100).padStart(2, '0');
+  const mm = String(date.getMonth() + 1).padStart(2, '0');
+  const dd = String(date.getDate()).padStart(2, '0');
+  const hh = String(date.getHours()).padStart(2, '0');
+  const mi = String(date.getMinutes()).padStart(2, '0');
+  return `${yy}${mm}${dd}${hh}${mi}`;
+}
+
+export function encodingLabelForMsgFmt(msgFmt: number): string {
+  switch (msgFmt) {
+    case 0:
+      return 'ASCII (0)';
+    case 8:
+      return 'UCS-2 / UTF-16BE (8)';
+    case 15:
+      return 'GBK/GB18030 (15)';
+    default:
+      return `Fmt(${msgFmt})`;
+  }
+}
+
+export function buildMockInboxItem(params: {
+  protocol: ProtocolType;
+  phone: string;
+  spId: string;
+  msgId: string;
+  msgFmt: number;
+  tpUdhi: number;
+  rawPayload: Uint8Array;
+  reassembler: LongSmsReassembler;
+  pkTotalHint?: number;
+  pkNumberHint?: number;
+}): MockInboxItem {
+  const { protocol, phone, spId, msgId, msgFmt, tpUdhi, rawPayload, reassembler } = params;
+  const parsedUdh = tpUdhi === 1 ? parseUdh(rawPayload) : null;
+
+  if (parsedUdh && parsedUdh.total > 1) {
+    const udhHex = bytesToHex(rawPayload.subarray(0, parsedUdh.udhLength));
+    const bodyHex = bytesToHex(parsedUdh.bodyBytes);
+    const res = reassembler.push({
+      protocol,
+      phone,
+      refNum: parsedUdh.refNum,
+      total: parsedUdh.total,
+      seq: parsedUdh.seq,
+      bodyBytes: parsedUdh.bodyBytes,
+      msgFmt,
+      udhHex,
+      bodyHex,
+      rawLength: rawPayload.length,
+      msgId,
+      spId,
+    });
+
+    return {
+      id: `${protocol}:${phone}:${parsedUdh.refNum}:${parsedUdh.total}:${res.createdAt}`,
+      protocol,
+      phone,
+      spId,
+      msgId,
+      isLongSms: true,
+      refNum: parsedUdh.refNum,
+      totalParts: parsedUdh.total,
+      receivedParts: res.receivedParts,
+      completed: res.completed,
+      msgFmt,
+      encodingName: encodingLabelForMsgFmt(msgFmt),
+      text: decodeSmsBody(res.combinedBytes, msgFmt),
+      segments: res.segments.map((s) => ({
+        seq: s.seq,
+        total: s.total,
+        refNum: s.refNum,
+        udhHex: s.udhHex,
+        bodyHex: s.bodyHex,
+        msgFmt: s.msgFmt,
+        rawLength: s.rawLength,
+        receivedAt: s.receivedAt,
+      })),
+      receivedAt: res.createdAt,
+      updatedAt: res.updatedAt,
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  return {
+    id: `${protocol}:${msgId}:${phone}`,
+    protocol,
+    phone,
+    spId,
+    msgId,
+    isLongSms: false,
+    refNum: 0,
+    totalParts: params.pkTotalHint || 1,
+    receivedParts: params.pkNumberHint || 1,
+    completed: true,
+    msgFmt,
+    encodingName: encodingLabelForMsgFmt(msgFmt),
+    text: decodeSmsBody(rawPayload, msgFmt),
+    segments: [
+      {
+        seq: 1,
+        total: 1,
+        refNum: 0,
+        udhHex: '',
+        bodyHex: bytesToHex(rawPayload),
+        msgFmt,
+        rawLength: rawPayload.length,
+        receivedAt: nowIso,
+      },
+    ],
+    receivedAt: nowIso,
+    updatedAt: nowIso,
+  };
+}
+
+export class SequenceGenerator {
+  private seq = 0;
+
+  next(): number {
+    this.seq = (this.seq + 1) >>> 0;
+    if (this.seq === 0) this.seq = 1;
+    return this.seq;
+  }
+}
