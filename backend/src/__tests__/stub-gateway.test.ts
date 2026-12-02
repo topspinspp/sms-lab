@@ -425,7 +425,11 @@ describe('Carrier Stub Service (Multi-Port, Strict Auth, Rules, Performance & SG
       assert.equal(mockPackets.length, 0);
       assert.equal(appCtx.mockManager.getInbox('cmpp2').length, 0);
 
-      const telemetry = await (await fetch(`${baseUrl}/api/stub/telemetry`)).json();
+      let telemetry = await (await fetch(`${baseUrl}/api/stub/telemetry`)).json();
+      for (let i = 0; i < 10 && telemetry.totalReceived < 20; i++) {
+        await new Promise((r) => setTimeout(r, 50));
+        telemetry = await (await fetch(`${baseUrl}/api/stub/telemetry`)).json();
+      }
       assert.ok(telemetry.totalReceived >= 20);
     } finally {
       await fetch(`${baseUrl}/api/stub/instances/mock-cmpp2`, {

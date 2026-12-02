@@ -17,6 +17,8 @@ export type LoadMode = 'constant' | 'step' | 'burst' | 'fixed_count';
 
 export type PhoneMode = 'sequence' | 'random' | 'pool';
 
+export type PacketCaptureMode = 'all' | 'sample' | 'off';
+
 export type TestRunStatus = 'running' | 'draining' | 'completed' | 'stopped' | 'failed';
 
 export interface ChannelConfig {
@@ -107,6 +109,9 @@ export interface LoadTestConfig {
   enableReportTracking: boolean;
   drainTimeoutSec: number;
   normalizeCrlf: boolean;
+  packetCaptureMode?: PacketCaptureMode;
+  packetSampleRate?: number; // Capture 1 of every N frames when packetCaptureMode='sample'
+  loadWorkers?: number; // 0=auto, 1=single-thread, 2..16=multi-core worker_threads
   sla?: SlaConfig;
   webhookUrl?: string;
 }
@@ -167,6 +172,7 @@ export interface MetricsSnapshot {
   status: TestRunStatus;
   elapsedMs: number;
   timestamp: string;
+  rateLimitUnit?: RateLimitUnit;
   targetQps: number;
   pduTps: number;
   logicalTps: number;

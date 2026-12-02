@@ -69,6 +69,44 @@ export interface RawPacketEvent {
   frame: Buffer;
 }
 
+/**
+ * O(1) FIFO waiter queue avoiding Array.prototype.shift() O(N) memmoves under full sliding windows.
+ */
+export class WaiterQueue {
+  private items: Array<(() => void) | undefined> = [];
+  private head = 0;
+
+  push(fn: () => void): void {
+    this.items.push(fn);
+  }
+
+  shift(): (() => void) | undefined {
+    if (this.head >= this.items.length) return undefined;
+    const fn = this.items[this.head];
+    this.items[this.head] = undefined;
+    this.head++;
+    if (this.head >= this.items.length) {
+      this.items.length = 0;
+      this.head = 0;
+    } else if (this.head > 64 && this.head * 2 >= this.items.length) {
+      this.items = this.items.slice(this.head);
+      this.head = 0;
+    }
+    return fn;
+  }
+
+  drain(): void {
+    while (this.head < this.items.length) {
+      const fn = this.items[this.head];
+      this.items[this.head] = undefined;
+      this.head++;
+      fn?.();
+    }
+    this.items.length = 0;
+    this.head = 0;
+  }
+}
+
 export interface ISmsClient {
   readonly protocol: ProtocolType;
   readonly channelId: string;
@@ -78,6 +116,8 @@ export interface ISmsClient {
   isConnected(): boolean;
   getInFlight(): number;
   getWindowSize(): number;
+  cork?(): void;
+  uncork?(): void;
   onReport?: (event: DeliveryReportEvent) => void;
   onDeliver?: (event: MoDeliverEvent) => void;
   onPacket?: (event: RawPacketEvent) => void;

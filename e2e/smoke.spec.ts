@@ -341,6 +341,32 @@ test.describe.serial('SMS-Lab Full-Stack UI E2E Smoke Suite', () => {
     await monitor.getByRole('button', { name: /总监控面板/ }).click();
     await expect(monitor.getByText('三网运营商挡板总吞吐示波器')).toBeVisible();
 
+    // Regression: switching to Load Test (selecting PDU/s), toggling Stub performance mode, and returning must preserve PDU/s
+    await page.locator('nav[aria-label="主导航"] button', { hasText: '压测编排' }).click();
+    await page.getByRole('button', { name: '底层 PDU/s' }).click();
+    await expect(page.locator('label', { hasText: '目标速率 (PDU/s)' })).toBeVisible();
+    await page.locator('div:has(> label:text-is("目标速率 (PDU/s)")) input').fill('250');
+
+    await page.locator('nav[aria-label="主导航"] button', { hasText: '运营商挡板' }).click();
+    const perfBtn = page.getByRole('button', { name: /一键高速挡板模式|已开启全量高速模式/ });
+    await perfBtn.click();
+    await expect(page.getByRole('button', { name: '已开启全量高速模式' })).toBeVisible();
+    await page.getByRole('button', { name: '已开启全量高速模式' }).click();
+    await expect(page.getByRole('button', { name: '一键高速挡板模式' })).toBeVisible();
+
+    await page.locator('nav[aria-label="主导航"] button', { hasText: '压测编排' }).click();
+    await expect(page.locator('label', { hasText: '目标速率 (PDU/s)' })).toBeVisible();
+    await expect(page.locator('div:has(> label:text-is("目标速率 (PDU/s)")) input')).toHaveValue('250');
+
+    // Verify client packet capture mode switch (off / sample with preset) & multi-core worker selector
+    await page.getByRole('button', { name: '按比例抽样' }).click();
+    await page.getByRole('button', { name: '0.1% (1/1000)' }).click();
+    await expect(page.getByText(/每 1000 帧抽样 1 帧/)).toBeVisible();
+    await page.getByRole('button', { name: '关闭抓包 (高速)' }).click();
+    await expect(page.getByText('关闭(高速)')).toBeVisible();
+    await page.getByLabel('发压多核并行引擎').selectOption('4');
+    await expect(page.getByText('4核')).toBeVisible();
+
     expect(pageErrors).toEqual([]);
   });
 });

@@ -4,6 +4,37 @@
 
 ---
 
+## [1.2.0] - 2026-12-02 (正式封版 Release)
+
+### 新增 (Added)
+- **客户端报文抓包开关与按比例抽样 (`packetCaptureMode` / `packetSampleRate`)**：
+  - 在「压测编排」页及 `POST /api/load-tests/start` API 新增客户端抓包模式控制，支持 `全量抓包 (all)`、`按比例抽样 (sample)`（内置 `10% (1/10)`、`1% (1/100)`、`0.1% (1/1000)` 预设与自定义 `1..10000` 帧间隔）及 `关闭抓包 (高速) (off)`，彻底消除极限吞吐场景下的客户端解码瓶颈。
+- **多核 `worker_threads` 并行发压引擎 (`loadWorkers`)**：
+  - 新增 [`load-worker.ts`](backend/src/engine/load-worker.ts)，支持 `自动`（高 QPS 自动开启）、`1`（主线程）、`2`、`4`、`8`（最高支持 `16`）核并行发压，自动将通道连接分片至多个工作线程并发编码与收发，SGIP 同回调端口通道自动归组避免 `EADDRINUSE`，并支持运行中按权重动态广播调速 (`setQps`)、SLA 自动熔断停压与抽样抓包/MO 回传。
+  - 在「挡板开启高速模式 + 4/8 核 Worker 发压」组合下，本机全链路压测实测达成 **31,054 PDU/s（含全量异步回执，P95 0.87ms）** 至 **48,978 PDU/s（0.1% 抽样，P95 1.26ms）**。
+- **默认开启挡板多核 Worker 隔离模式 (`SMS_LAB_STUB_WORKERS=1`)**：
+  - `createSmsLabApp()`、Docker 镜像、Docker Compose 与离线打包 `start.sh` / `start-high-perf.sh` 默认开启挡板 Worker 隔离模式（可通过 `SMS_LAB_STUB_WORKERS=0` 或 `--no-stub-workers` 显式关闭）。
+- **Linux RHEL 7 / 8 / 9 兼容性加固与图文版用户使用操作手册**：
+  - 加固离线启动脚本 `start.sh`（POSIX `sh` 兼容、Node ≥ 22.13 与 RHEL 7 `glibc 2.17` 检查、`ulimit -n 65535` 自动放宽）并新增 `start-high-perf.sh`；在 [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) 新增第 10 章 RHEL 7/8/9 兼容性与 30,000+ PDU/s 内核参数配置指南。
+  - 新增基于真实控制台截图与架构拓扑图的离线 **PDF / Word (`.docx`) 图文版用户使用操作手册**（位于 `docs/`）。
+
+### 性能优化 (Performance)
+- **发压协议客户端热路径深度优化**：
+  - `CmppClient` / `SgipClient` / `SmgpClient` 将每 PDU 独立 `setTimeout`/`clearTimeout` 替换为单连接 500ms 周期超时巡检，消除每秒数万次定时器开销；引入 O(1) `WaiterQueue` 替代数组 `shift()`，全面采用 `parser.pushInto` 零拷贝分帧、`socket.cork()/uncork()` 批写及仅在挂载 `onPacket` 时拷贝缓冲。
+  - `codec-helper.ts` 新增 `prepareSmsSegmentsFast()` 与静态模板预编译 `materializePreparedSms()`，常规单条短信免 `Intl.Segmenter` 原生单次编码，静态模板发压零重复编码分配；`DynamicRateLimiter` 放开 `maxBurst` 至 `10,000` 并配合高频 `setImmediate` 调度。
+  - `PacketCaptureBuffer` 重构为真正 O(1) 循环环形队列与轻量单调 ID，消除高负载下 500 元素数组 `unshift` 搬移与 UUID 生成开销。
+
+### 修复 (Fixed)
+- **多片长短信 PDU 限速扣牌计算 Bug**：修复 `load-runner.ts` 在 `rateLimitUnit: 'pdu'` 模式下多片短信提前 `break` 丢弃 `tryAcquire` 已预扣剩余令牌、导致实际 PDU 速率异常偏低的计算缺陷，并在 `MetricsSnapshot` 透传 `rateLimitUnit`。
+- **压测编排跨页签配置重置与单位显示**：将 `LoadTestConfigPage` 表单草稿保留在 `App` 顶层引用中，切换至「运营商挡板」开关高速模式再切回后不再丢失 `底层 PDU/s` 及速率/场景参数；压测编排页与监控大盘目标速度单位随 `rateLimitUnit` 动态联动显示 `PDU/s` 或 `条/s`。
+- **Worker 模式下 MO 推送竞态与心跳延迟**：修复 `triggerMockMo` 在缓存会话刚断开时抛异常未回退至临时接收客户端的边界竞态，并将 `stub-worker.ts` 遥测心跳间隔从 `250ms` 优化为 `150ms`。
+
+### 验证 (Verified)
+- 后端 **8 个测试套件 / 55 项单元测试与集成测试**（默认启用 Worker 隔离）全部通过（新增多片 PDU 控速精度与关闭/抽样抓包 + 多核 Worker 并发回归测试）。
+- Playwright Chromium **8/8 全栈 E2E 测试** 全部通过（新增跨页签 `PDU/s` 保留、客户端抓包模式开关与多核引擎选择器验证）。
+
+---
+
 ## [1.1.0] - 2026-12-01 (正式封版 Release)
 
 ### 新增 (Added)

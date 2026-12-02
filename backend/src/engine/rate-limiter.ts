@@ -54,7 +54,7 @@ export class DynamicRateLimiter {
     this.lastRefillMs = now;
 
     const qps = this.getTargetQps(elapsedMs);
-    const maxBurst = Math.max(2, Math.min(500, qps * 0.15));
+    const maxBurst = Math.max(2, Math.min(10_000, qps * 0.25));
     this.tokens = Math.min(maxBurst, this.tokens + dtSec * qps);
 
     if (this.tokens < 1) {
@@ -73,7 +73,7 @@ export class DynamicRateLimiter {
   consumeExtra(count: number, elapsedMs = 0): boolean {
     if (count <= 0) return this.tokens >= 1;
     const qps = this.getTargetQps(elapsedMs);
-    const maxDebt = Math.max(10, qps * 0.5);
+    const maxDebt = Math.max(20, qps * 0.5);
     this.tokens = Math.max(-maxDebt, this.tokens - count);
     return this.tokens >= 1;
   }

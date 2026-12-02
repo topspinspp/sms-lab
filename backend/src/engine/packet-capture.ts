@@ -1,4 +1,3 @@
-import crypto from 'node:crypto';
 import type { CapturedPacket, PacketField, ProtocolType } from '@sms-lab/shared';
 import type { RawPacketEvent } from '../protocols/common.js';
 import { inspectProtocolPacket } from '../protocols/inspector.js';
@@ -14,11 +13,15 @@ function matchFields(fields: PacketField[], query: string): boolean {
 
 export class PacketCaptureBuffer {
   private readonly maxItems: number;
-  private readonly buffer: CapturedPacket[] = [];
+  private readonly ring: Array<CapturedPacket | undefined>;
+  private writeIndex = 0;
+  private count = 0;
+  private seq = 0;
   private readonly listeners = new Set<(pkt: CapturedPacket) => void>();
 
   constructor(maxItems = 500) {
-    this.maxItems = maxItems;
+    this.maxItems = Math.max(1, maxItems);
+    this.ring = new Array<CapturedPacket | undefined>(this.maxItems);
   }
 
   subscribe(fn: (pkt: CapturedPacket) => void): () => void {
@@ -29,7 +32,7 @@ export class PacketCaptureBuffer {
   record(event: RawPacketEvent): CapturedPacket {
     const meta = inspectProtocolPacket(event.protocol, event.frame);
     const pkt: CapturedPacket = {
-      id: crypto.randomUUID(),
+      id: `pkt-${++this.seq}`,
       timestamp: new Date().toISOString(),
       protocol: event.protocol,
       channelId: event.channelId,
@@ -45,9 +48,10 @@ export class PacketCaptureBuffer {
       summary: meta.summary,
     };
 
-    this.buffer.unshift(pkt);
-    if (this.buffer.length > this.maxItems) {
-      this.buffer.length = this.maxItems;
+    this.ring[this.writeIndex] = pkt;
+    this.writeIndex = (this.writeIndex + 1) % this.maxItems;
+    if (this.count < this.maxItems) {
+      this.count++;
     }
 
     for (const fn of this.listeners) {
@@ -55,6 +59,15 @@ export class PacketCaptureBuffer {
     }
 
     return pkt;
+  }
+
+  private toNewestFirstArray(): CapturedPacket[] {
+    const result: CapturedPacket[] = new Array(this.count);
+    for (let i = 0; i < this.count; i++) {
+      const idx = (this.writeIndex - 1 - i + this.maxItems) % this.maxItems;
+      result[i] = this.ring[idx]!;
+    }
+    return result;
   }
 
   query(filters?: {
@@ -67,7 +80,7 @@ export class PacketCaptureBuffer {
     q?: string;
     limit?: number;
   }): CapturedPacket[] {
-    let list = this.buffer;
+    let list = this.toNewestFirstArray();
     if (filters?.protocol) {
       list = list.filter((p) => p.protocol === filters.protocol);
     }
@@ -126,6 +139,8 @@ export class PacketCaptureBuffer {
   }
 
   clear(): void {
-    this.buffer.length = 0;
+    this.ring.fill(undefined);
+    this.writeIndex = 0;
+    this.count = 0;
   }
 }

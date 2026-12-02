@@ -98,6 +98,9 @@ const LoadTestSchema = z.object({
   normalizeCrlf: z.boolean().default(false),
   rateLimitUnit: z.enum(['logical', 'pdu']).default('logical'),
   batchPhonesPerSubmit: z.number().int().min(1).max(100).default(1),
+  packetCaptureMode: z.enum(['all', 'sample', 'off']).default('all'),
+  packetSampleRate: z.number().int().min(1).max(10000).default(100),
+  loadWorkers: z.number().int().min(0).max(16).default(0),
   sla: z
     .object({
       enabled: z.boolean().default(false),

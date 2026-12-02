@@ -1,6 +1,6 @@
-# SMS-Lab 升级指南 (`v1.0.0` → `v1.1.0`)
+# SMS-Lab 升级指南 (`v1.0.0 / v1.1.0` → `v1.2.0`)
 
-本文档面向已部署旧版本（`v1.0.0` 及早期版本）的平台管理员与运维人员，说明如何安全平滑地升级至 **`v1.1.0`**，涵盖变更评估、数据库自动迁移、离线包/源码/Docker 升级步骤、验收清单与秒级回滚预案。
+本文档面向已部署旧版本（`v1.0.0`、`v1.1.0`）的平台管理员与运维人员，说明如何安全平滑地升级至 **`v1.2.0`**，涵盖变更评估、数据库自动迁移、离线包/源码/Docker 升级步骤、验收清单与秒级回滚预案。
 
 ---
 
@@ -19,15 +19,15 @@
 
 ## 1. 升级前必读：核心行为变化与兼容性
 
-`v1.1.0` 对历史通道、自定义场景模板、压测方案与历史报告保持 **100% 向下兼容**，但有以下几项默认运行行为变化需在升级前评估：
+`v1.2.0` 对历史通道、自定义场景模板、压测方案与历史报告保持 **100% 向下兼容**，以下是升级至 `v1.2.0` 需重点了解的默认行为与新能力变化：
 
-| 变更项 | `v1.0.0` 行为 | `v1.1.0` 行为 | 运维建议 |
+| 变更项 | 旧版行为 (`v1.0.0` / `v1.1.0`) | `v1.2.0` 行为 | 运维建议 |
 | :--- | :--- | :--- | :--- |
-| **内置挡板默认监听地址** | 仅监听 `127.0.0.1` | 默认监听 **`0.0.0.0`**（对外提供三大运营商协议挡板服务：`7890` / `7891` / `8801` / `8890`） | 如仅限本机访问，启动时设置 `SMS_LAB_MOCK_HOST=127.0.0.1` 或在控制台点击「切回本机」，并在防火墙控制来源 IP |
-| **SGIP 默认回调目标** | `127.0.0.1:8802` | 默认 `sgipCallbackHost="auto"`（自动回连外部客户端来源 IP） | 本机压测时来源 IP 即 `127.0.0.1`，完全兼容；跨机外部压测端无需手填宿主机 IP |
-| **默认 SP 鉴权账号** | 无内置 SP 账号表 | 首次启动自动预置 4 个默认 SP 账号（`100001`/`100002`/`10003`/`100004`，密码 `mock-secret`） | 仅在开启「严格鉴权模式 (`authMode=strict`)」时强制校验；生产外部接入建议修改默认密码并配置 IP 白名单 |
-| **Prometheus 指标标签** | `sms_lab_mock_received_total{protocol}` 等 3 项指标仅含 `protocol` | 统一补充 `id` 与 `port` 标签并新增 6 项 `sms_lab_stub_*` 指标 | 若已有 Grafana 面板按 `sms_lab_mock_*` 聚合，请检查是否需要 `sum by (protocol)` 以兼容多端口挡板 |
-| **Worker 多核隔离（可选）** | 仅单线程事件循环 | 可通过 `SMS_LAB_STUB_WORKERS=1` 或 `--stub-workers` 启用每实例独立 Worker 线程 | 默认关闭，按需在万级 TPS 纯挡板压测场景下开启 |
+| **Worker 挡板隔离默认开关** | 需显式传 `SMS_LAB_STUB_WORKERS=1` 才启用 | **默认开启 (`true`)**，服务入口/Docker/离线包均默认启用多核 Worker 隔离 | 仅在调试单线程内存态时通过 `SMS_LAB_STUB_WORKERS=0` 或 `--no-stub-workers` 回退 |
+| **多核并行发压与客户端抓包开关** | 发压客户端固定全量逐帧解码抓包、主线程发压 | 新增 `packetCaptureMode` (`all`/`sample`/`off`) 与 `loadWorkers` (`0=auto`, `1..16`)；`targetQps >= 2000` 自动扩展多核 Worker | 压测 > 5,000 PDU/s 建议在编排页开启「关闭抓包」或 `1/1000` 抽样 |
+| **内置挡板默认监听地址** | `v1.0.0` 仅 `127.0.0.1`；`v1.1.0+` 为 `0.0.0.0` | 默认监听 **`0.0.0.0`**（`7890` / `7891` / `8801` / `8890`） | 如仅限本机，设 `SMS_LAB_MOCK_HOST=127.0.0.1` 或于控制台切回本机 |
+| **SGIP 默认回调目标 & SP 账号** | `v1.1.0` 起支持 `auto` 与 4 组默认账号 | 保持一致（`100001`~`100004` / `mock-secret`） | 开启严格鉴权前建议先改密并配置 IP 白名单 |
+| **RHEL 7/8/9 部署支持** | 通用 Linux 说明 | 加固 `start.sh` 并新增 `start-high-perf.sh` 与 RHEL 7 (`glibc 2.17`) 容器/二进制方案 | RHEL 7 推荐直接 `--network host` 容器部署 |
 
 ---
 
@@ -74,27 +74,27 @@
 sha256sum -c SHA256SUMS.txt
 
 # 2. 解压至新版本目录（保留旧版目录以便秒级回滚）
-tar -xzf sms-lab-v1.1.0.tar.gz -C /opt
-chmod +x /opt/sms-lab-v1.1.0/start.sh
+tar -xzf sms-lab-v1.2.0.tar.gz -C /opt
+chmod +x /opt/sms-lab-v1.2.0/start.sh /opt/sms-lab-v1.2.0/start-high-perf.sh
 
 # 3. 优雅停止旧版服务（等待 SQLite WAL 刷新与连接关闭）
 sudo systemctl stop sms-lab
 
 # 4. 复制历史数据目录到新版（若数据库已外置至独立 SMS_LAB_DB_PATH 可跳过）
-mkdir -p /opt/sms-lab-v1.1.0/backend/data
-cp -a /opt/sms-lab-v1.0.0/backend/data/sms-lab.db* /opt/sms-lab-v1.1.0/backend/data/
+mkdir -p /opt/sms-lab-v1.2.0/backend/data
+cp -a /opt/sms-lab-v1.1.0/backend/data/sms-lab.db* /opt/sms-lab-v1.2.0/backend/data/
 
-# 5. 更新软链接或 systemd WorkingDirectory/ExecStart 指向 /opt/sms-lab-v1.1.0
+# 5. 更新软链接或 systemd WorkingDirectory/ExecStart 指向 /opt/sms-lab-v1.2.0
 sudo systemctl daemon-reload
 sudo systemctl start sms-lab
 ```
 
 ### Windows 服务器
 
-1. 校验哈希：`Get-FileHash sms-lab-v1.1.0.zip -Algorithm SHA256` 并对照 `SHA256SUMS.txt`。
+1. 校验哈希：`Get-FileHash sms-lab-v1.2.0.zip -Algorithm SHA256` 并对照 `SHA256SUMS.txt`。
 2. 停止旧版进程（`pm2 stop sms-lab` / `nssm stop sms-lab` 或 `Ctrl+C` 优雅退出）。
-3. 解压 `sms-lab-v1.1.0.zip` 至新目录（如 `C:\opt\sms-lab-v1.1.0\`），将旧版 `backend\data\sms-lab.db*` 复制至新版 `backend\data\`。
-4. 启动新版：`.\start.ps1`（如需启用多核挡板隔离，可执行 `.\start.ps1 --stub-workers`）。
+3. 解压 `sms-lab-v1.2.0.zip` 至新目录（如 `C:\opt\sms-lab-v1.2.0\`），将旧版 `backend\data\sms-lab.db*` 复制至新版 `backend\data\`。
+4. 启动新版：`.\start.ps1`（默认已开启挡板 Worker 多核隔离；如需关闭可执行 `.\start.ps1 --no-stub-workers`）。
 
 ---
 
@@ -121,10 +121,10 @@ curl -s http://127.0.0.1:3100/api/health
 # 1. 优雅停止服务
 sudo systemctl stop sms-lab
 
-# 2. 拉取 v1.1.0 代码并安装依赖
+# 2. 拉取 v1.2.0 代码并安装依赖
 cd /opt/sms-lab
 git fetch --tags
-git checkout v1.1.0
+git checkout v1.2.0
 npm ci
 
 # 3. 编译并运行全量后端测试校验
@@ -140,9 +140,9 @@ sudo systemctl start sms-lab
 ## 7. 升级后验收检查清单
 
 ```bash
-# 1. 验证版本号为 1.1.0 且 4 个运营商挡板均在线
+# 1. 验证版本号为 1.2.0 且 4 个运营商挡板均在线
 curl -s http://127.0.0.1:3100/api/health
-# 预期: "ok":true, "version":"1.1.0", mockGateways 中 4 个端口 running:true
+# 预期: "ok":true, "version":"1.2.0", mockGateways 中 4 个端口 running:true
 
 # 2. 验证挡板监控遥测与默认 SP 账号已就绪
 curl -s http://127.0.0.1:3100/api/stub/telemetry | head -c 300

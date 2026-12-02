@@ -1,4 +1,7 @@
 import crypto from 'node:crypto';
+import os from 'node:os';
+import { fileURLToPath } from 'node:url';
+import { Worker } from 'node:worker_threads';
 import {
   RefNumGenerator,
   type ChannelConfig,
@@ -18,17 +21,37 @@ import {
 } from '@sms-lab/shared';
 import type { SmsLabDatabase } from '../db/database.js';
 import type { MockManager } from '../mock/mock-manager.js';
-import { prepareSmsSegments } from '../protocols/codec-helper.js';
+import {
+  materializePreparedSms,
+  prepareSmsSegments,
+  prepareSmsSegmentsFast,
+  type FastPreparedSms,
+} from '../protocols/codec-helper.js';
 import {
   normalizeDestPhone,
   type DeliveryReportEvent,
   type ISmsClient,
+  type MoDeliverEvent,
+  type RawPacketEvent,
 } from '../protocols/common.js';
 import { createSmsClient } from '../protocols/inspector.js';
+import type {
+  LoadWorkerChannelShard,
+  LoadWorkerInitData,
+  WorkerMetricsDelta,
+} from './load-worker.js';
 import { MetricsCollector } from './metrics.js';
 import type { PacketCaptureBuffer } from './packet-capture.js';
 import { DynamicRateLimiter } from './rate-limiter.js';
 import { sendRunWebhookNotification } from './webhook.js';
+
+const PLACEHOLDER_RE = /\{(seq|rand6|time|phone)\}/;
+
+interface ActiveLoadWorkerHandle {
+  workerId: number;
+  worker: Worker;
+  weight: number;
+}
 
 export interface LoadRunnerDeps {
   db: SmsLabDatabase;
@@ -49,6 +72,7 @@ export class LoadRunner {
   private activeRun: TestRunRecord | null = null;
   private activeMetrics: MetricsCollector | null = null;
   private activeRateLimiter: DynamicRateLimiter | null = null;
+  private activeWorkers: ActiveLoadWorkerHandle[] = [];
   private starting = false;
   private stopRequested = false;
   private activeLoopPromise: Promise<void> | null = null;
@@ -92,12 +116,21 @@ export class LoadRunner {
       throw new Error('当前没有正在运行的压测任务');
     }
     this.activeRateLimiter.setTargetQps(qps);
+    for (const h of this.activeWorkers) {
+      h.worker.postMessage({
+        type: 'setQps',
+        qps: Math.max(1, Math.round(qps * h.weight)),
+      });
+    }
     return { ok: true, targetQps: qps };
   }
 
   async stopRun(): Promise<void> {
     if (!this.activeRun && !this.starting) return;
     this.stopRequested = true;
+    for (const h of this.activeWorkers) {
+      h.worker.postMessage({ type: 'stop' });
+    }
     if (this.activeLoopPromise) {
       await this.activeLoopPromise;
     }
@@ -137,16 +170,6 @@ export class LoadRunner {
       scenarios.push({ weight: 1, content: fallback.content });
     }
 
-    const totalWeight = scenarios.reduce((acc, s) => acc + s.weight, 0);
-    const pickContent = (): string => {
-      let r = Math.random() * totalWeight;
-      for (const s of scenarios) {
-        r -= s.weight;
-        if (r <= 0) return s.content;
-      }
-      return scenarios[0].content;
-    };
-
     const runId = `run-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
     const startedAt = new Date().toISOString();
     const runRecord: TestRunRecord = {
@@ -157,12 +180,46 @@ export class LoadRunner {
       startedAt,
     };
 
-    const metrics = new MetricsCollector(runId, selectedChannels, config.sla);
+    const metrics = new MetricsCollector(
+      runId,
+      selectedChannels,
+      config.sla,
+      config.rateLimitUnit ?? 'logical'
+    );
     const rateLimiter = new DynamicRateLimiter(config);
+    const connsPerChannel = Math.max(1, Math.min(32, config.connectionsPerChannel || 1));
+
+    // Decide whether to fan out across multi-core worker_threads (Scheme B)
+    const workerPlan = this.planWorkerShards(config, selectedChannels, connsPerChannel);
+    if (workerPlan.length >= 2) {
+      return await this.startMultiWorkerRun({
+        runRecord,
+        config,
+        metrics,
+        rateLimiter,
+        scenarios,
+        workerPlan,
+      });
+    }
+
+    // Single-thread fast path (with client capture mode / sampling & Scheme A optimizations)
+    const captureMode = config.packetCaptureMode ?? 'all';
+    const sampleRate = Math.max(1, Math.min(10000, config.packetSampleRate ?? 100));
+    let clientFrameCounter = 0;
+    const clientOnPacket =
+      captureMode === 'off'
+        ? undefined
+        : captureMode === 'sample'
+          ? (pkt: RawPacketEvent) => {
+              clientFrameCounter++;
+              if (clientFrameCounter % sampleRate === 0) {
+                this.deps.packetCapture.record(pkt);
+              }
+            }
+          : (pkt: RawPacketEvent) => this.deps.packetCapture.record(pkt);
 
     // Connect all channel client pools
     const pools: ActiveChannelPool[] = [];
-    const connsPerChannel = Math.max(1, Math.min(32, config.connectionsPerChannel || 1));
 
     try {
       for (const ch of selectedChannels) {
@@ -174,18 +231,22 @@ export class LoadRunner {
         pools.push({ config: effectiveCfg, clients, rrIndex: 0 });
         for (let i = 0; i < connsPerChannel; i++) {
           const client = createSmsClient(effectiveCfg);
-          client.onPacket = (pkt) => this.deps.packetCapture.record(pkt);
+          if (clientOnPacket) {
+            client.onPacket = clientOnPacket;
+          }
           client.onDeliver = (mo) => this.deps.mockManager.recordMoMessage(mo);
-          client.onReport = (rpt) => {
-            metrics.recordReport(
-              rpt.protocol,
-              ch.id,
-              rpt.msgId,
-              rpt.isDelivered,
-              rpt.stat,
-              rpt.destPhone
-            );
-          };
+          if (config.enableReportTracking) {
+            client.onReport = (rpt) => {
+              metrics.recordReport(
+                rpt.protocol,
+                ch.id,
+                rpt.msgId,
+                rpt.isDelivered,
+                rpt.stat,
+                rpt.destPhone
+              );
+            };
+          }
           clients.push(client);
           await client.connect();
         }
@@ -221,7 +282,7 @@ export class LoadRunner {
       pools,
       metrics,
       rateLimiter,
-      pickContent,
+      scenarios,
     });
 
     return runRecord;
@@ -230,15 +291,364 @@ export class LoadRunner {
     }
   }
 
+  private planWorkerShards(
+    config: LoadTestConfig,
+    channels: ChannelConfig[],
+    connsPerChannel: number
+  ): Array<{ shards: LoadWorkerChannelShard[]; weight: number; totalConnections: number }> {
+    const requested = config.loadWorkers ?? 0;
+    if (requested === 1) return [];
+
+    const peakQps =
+      config.loadMode === 'step'
+        ? Math.max(config.stepStartQps || 10, config.stepMaxQps || 200)
+        : config.loadMode === 'burst'
+          ? Math.max(config.burstBaseQps || 20, config.burstPeakQps || 200)
+          : config.targetQps || 50;
+
+    const cpuCount =
+      typeof os.availableParallelism === 'function'
+        ? os.availableParallelism()
+        : os.cpus().length || 2;
+
+    let desiredWorkers: number;
+    if (requested >= 2) {
+      desiredWorkers = Math.min(16, requested);
+    } else {
+      // Auto mode: stay on main thread for low/medium QPS, automatically scale for high QPS
+      if (peakQps < 2000) return [];
+      desiredWorkers = Math.min(8, Math.max(2, cpuCount - 1));
+    }
+
+    // Group SGIP channels sharing the same callback bind address into a single shard to avoid EADDRINUSE,
+    // while spreading CMPP/SMGP connections evenly across all workers.
+    const buckets: Array<Map<string, LoadWorkerChannelShard>> = Array.from(
+      { length: desiredWorkers },
+      () => new Map()
+    );
+    const bucketConnCounts = new Array<number>(desiredWorkers).fill(0);
+
+    const sgipPortToBucket = new Map<string, number>();
+    let nextRr = 0;
+
+    for (const ch of channels) {
+      if (ch.protocol === 'sgip12') {
+        const cbKey = `${ch.sgipCallbackHost || '0.0.0.0'}:${ch.sgipCallbackPort || 8802}`;
+        let targetBucket = sgipPortToBucket.get(cbKey);
+        if (targetBucket === undefined) {
+          // Pick the lightest bucket so far
+          targetBucket = 0;
+          for (let i = 1; i < desiredWorkers; i++) {
+            if (bucketConnCounts[i] < bucketConnCounts[targetBucket]) {
+              targetBucket = i;
+            }
+          }
+          sgipPortToBucket.set(cbKey, targetBucket);
+        }
+        buckets[targetBucket].set(ch.id, { channel: ch, connections: connsPerChannel });
+        bucketConnCounts[targetBucket] += connsPerChannel;
+      } else {
+        for (let c = 0; c < connsPerChannel; c++) {
+          const b = nextRr % desiredWorkers;
+          nextRr++;
+          const existing = buckets[b].get(ch.id);
+          if (existing) {
+            existing.connections++;
+          } else {
+            buckets[b].set(ch.id, { channel: ch, connections: 1 });
+          }
+          bucketConnCounts[b]++;
+        }
+      }
+    }
+
+    const nonEmpty = buckets
+      .map((m, idx) => ({
+        shards: Array.from(m.values()),
+        totalConnections: bucketConnCounts[idx],
+      }))
+      .filter((b) => b.totalConnections > 0);
+
+    if (nonEmpty.length < 2) return [];
+    const grandTotal = nonEmpty.reduce((s, b) => s + b.totalConnections, 0);
+    return nonEmpty.map((b) => ({
+      shards: b.shards,
+      totalConnections: b.totalConnections,
+      weight: b.totalConnections / grandTotal,
+    }));
+  }
+
+  private spawnLoadWorker(initData: LoadWorkerInitData): Worker {
+    const thisFile = fileURLToPath(import.meta.url);
+    const isTs = thisFile.endsWith('.ts');
+    const workerUrl = new URL(isTs ? './load-worker.ts' : './load-worker.js', import.meta.url);
+
+    if (isTs) {
+      const bootstrap = `
+        const { workerData } = require('node:worker_threads');
+        import('tsx/esm/api').then((m) => {
+          m.register();
+          return import(workerData.__workerEntry);
+        }).catch((err) => {
+          console.error('[load-worker bootstrap]', err);
+          process.exit(1);
+        });
+      `;
+      return new Worker(bootstrap, {
+        eval: true,
+        execArgv: [],
+        workerData: {
+          ...initData,
+          __workerEntry: workerUrl.href,
+        },
+      });
+    }
+
+    return new Worker(workerUrl, { workerData: initData });
+  }
+
+  private async startMultiWorkerRun(ctx: {
+    runRecord: TestRunRecord;
+    config: LoadTestConfig;
+    metrics: MetricsCollector;
+    rateLimiter: DynamicRateLimiter;
+    scenarios: Array<{ weight: number; content: string }>;
+    workerPlan: Array<{ shards: LoadWorkerChannelShard[]; weight: number; totalConnections: number }>;
+  }): Promise<TestRunRecord> {
+    const { runRecord, config, metrics, rateLimiter, scenarios, workerPlan } = ctx;
+    const handles: ActiveLoadWorkerHandle[] = [];
+    const readyPromises: Promise<void>[] = [];
+    const donePromises: Promise<void>[] = [];
+
+    let allocatedFixedMsgs = 0;
+    const totalFixed = Math.max(1, config.totalMessages || 1000);
+
+    try {
+      for (let i = 0; i < workerPlan.length; i++) {
+        const plan = workerPlan[i];
+        const isLast = i === workerPlan.length - 1;
+        const workerFixedMsgs = isLast
+          ? Math.max(1, totalFixed - allocatedFixedMsgs)
+          : Math.max(1, Math.round(totalFixed * plan.weight));
+        allocatedFixedMsgs += workerFixedMsgs;
+
+        const scaleRate = (v: number) => Math.max(1, Math.round((v || 1) * plan.weight));
+        const workerCfg: LoadTestConfig = {
+          ...config,
+          targetQps: scaleRate(config.targetQps),
+          stepStartQps: scaleRate(config.stepStartQps),
+          stepIncrementQps: Math.max(0, Math.round((config.stepIncrementQps || 0) * plan.weight)),
+          stepMaxQps: scaleRate(config.stepMaxQps),
+          burstBaseQps: scaleRate(config.burstBaseQps),
+          burstPeakQps: scaleRate(config.burstPeakQps),
+          totalMessages: workerFixedMsgs,
+        };
+
+        const worker = this.spawnLoadWorker({
+          workerId: i,
+          config: workerCfg,
+          channelShards: plan.shards,
+          scenarios,
+          seqStartOffset: i * 10_000_000,
+        });
+
+        handles.push({ workerId: i, worker, weight: plan.weight });
+
+        let readyResolve!: () => void;
+        let readyReject!: (e: Error) => void;
+        let doneResolve!: () => void;
+        let settledReady = false;
+        let settledDone = false;
+
+        readyPromises.push(
+          new Promise<void>((res, rej) => {
+            readyResolve = () => {
+              if (!settledReady) {
+                settledReady = true;
+                res();
+              }
+            };
+            readyReject = (e) => {
+              if (!settledReady) {
+                settledReady = true;
+                rej(e);
+              }
+            };
+          })
+        );
+
+        donePromises.push(
+          new Promise<void>((res) => {
+            doneResolve = () => {
+              if (!settledDone) {
+                settledDone = true;
+                res();
+              }
+            };
+          })
+        );
+
+        worker.on(
+          'message',
+          (msg: {
+            type: string;
+            delta?: WorkerMetricsDelta;
+            packet?: {
+              protocol: ProtocolType;
+              channelId?: string;
+              channelName?: string;
+              direction: 'outbound' | 'inbound';
+              source: 'client' | 'mock';
+              frame: Uint8Array;
+            };
+            mo?: MoDeliverEvent;
+            error?: string;
+          }) => {
+            if (msg.type === 'ready') {
+              readyResolve();
+            } else if (msg.type === 'delta' && msg.delta) {
+              metrics.mergeWorkerDelta(msg.delta);
+            } else if (msg.type === 'packet' && msg.packet) {
+              this.deps.packetCapture.record({
+                ...msg.packet,
+                frame: Buffer.from(msg.packet.frame),
+              });
+            } else if (msg.type === 'mo' && msg.mo) {
+              this.deps.mockManager.recordMoMessage(msg.mo);
+            } else if (msg.type === 'done') {
+              doneResolve();
+            } else if (msg.type === 'error') {
+              const err = new Error(msg.error || `Load worker #${i} error`);
+              readyReject(err);
+              doneResolve();
+            }
+          }
+        );
+
+        worker.on('error', (err) => {
+          readyReject(err instanceof Error ? err : new Error(String(err)));
+          doneResolve();
+        });
+
+        worker.on('exit', () => {
+          readyReject(new Error(`Load worker #${i} exited prematurely`));
+          doneResolve();
+        });
+      }
+
+      await Promise.all(readyPromises);
+    } catch (err) {
+      await Promise.allSettled(handles.map((h) => h.worker.terminate()));
+      throw err;
+    }
+
+    if (this.stopRequested) {
+      await Promise.allSettled(handles.map((h) => h.worker.terminate()));
+      throw new Error('压测任务在启动期间被中止');
+    }
+
+    this.deps.db.insertTestRun(runRecord);
+    this.activeRun = runRecord;
+    this.activeMetrics = metrics;
+    this.activeRateLimiter = rateLimiter;
+    this.activeWorkers = handles;
+    this.stopRequested = false;
+    this.deps.onRunStateChange?.(runRecord);
+
+    const startMs = performance.now();
+    for (const h of handles) {
+      h.worker.postMessage({ type: 'start' });
+    }
+
+    this.activeLoopPromise = (async () => {
+      const snapshotTimer = setInterval(() => {
+        const elapsed = performance.now() - startMs;
+        const snap = metrics.snapshot(rateLimiter.getTargetQps(elapsed), true);
+        if (snap.sla?.breached && config.sla?.autoStopOnBreach && !this.stopRequested) {
+          metrics.markCircuitBroken();
+          snap.sla.circuitBroken = true;
+          this.stopRequested = true;
+          for (const h of handles) {
+            h.worker.postMessage({ type: 'stop' });
+          }
+        }
+        this.deps.db.appendRunSnapshot(runRecord.id, snap);
+        this.deps.onMetricsTick?.(snap);
+      }, 1000);
+
+      try {
+        await Promise.allSettled(donePromises);
+        clearInterval(snapshotTimer);
+
+        const finalStatus = this.stopRequested ? 'stopped' : 'completed';
+        metrics.setStatus(finalStatus);
+        const finalSnap = metrics.snapshot(
+          rateLimiter.getTargetQps(performance.now() - startMs),
+          true
+        );
+        this.deps.db.appendRunSnapshot(runRecord.id, finalSnap);
+        this.deps.onMetricsTick?.(finalSnap);
+
+        const finishedAt = new Date().toISOString();
+        const failedSamples = metrics.getFailedSamples();
+        runRecord.status = finalStatus;
+        runRecord.finishedAt = finishedAt;
+        runRecord.summary = finalSnap;
+        runRecord.failedSamples = failedSamples;
+        this.deps.db.updateTestRun(
+          runRecord.id,
+          finalStatus,
+          finalSnap,
+          finishedAt,
+          failedSamples
+        );
+        if (config.webhookUrl) {
+          void sendRunWebhookNotification(config.webhookUrl, runRecord);
+        }
+      } catch (err) {
+        clearInterval(snapshotTimer);
+        metrics.setStatus('failed');
+        const finalSnap = metrics.snapshot(0, true);
+        const finishedAt = new Date().toISOString();
+        const failedSamples = metrics.getFailedSamples();
+        runRecord.status = 'failed';
+        runRecord.finishedAt = finishedAt;
+        runRecord.summary = finalSnap;
+        runRecord.failedSamples = failedSamples;
+        this.deps.db.updateTestRun(
+          runRecord.id,
+          'failed',
+          finalSnap,
+          finishedAt,
+          failedSamples
+        );
+        if (config.webhookUrl) {
+          void sendRunWebhookNotification(config.webhookUrl, runRecord);
+        }
+        console.error('[LoadRunner] Multi-worker run error:', err);
+      } finally {
+        await Promise.allSettled(handles.map((h) => h.worker.terminate()));
+        this.activeWorkers = [];
+        this.activeRun = null;
+        this.activeMetrics = null;
+        this.activeRateLimiter = null;
+        this.activeLoopPromise = null;
+        this.deps.onRunStateChange?.(runRecord);
+      }
+    })();
+
+    return runRecord;
+  }
+
   private async executeRunLoop(ctx: {
     runRecord: TestRunRecord;
     config: LoadTestConfig;
     pools: ActiveChannelPool[];
     metrics: MetricsCollector;
     rateLimiter: DynamicRateLimiter;
-    pickContent: () => string;
+    scenarios: Array<{ weight: number; content: string }>;
   }): Promise<void> {
-    const { runRecord, config, pools, metrics, rateLimiter, pickContent } = ctx;
+    const { runRecord, config, pools, metrics, rateLimiter, scenarios } = ctx;
     const refNumGen = new RefNumGenerator();
     const startMs = performance.now();
     const maxDurationMs =
@@ -250,30 +660,79 @@ export class LoadRunner {
         ? Math.max(1, config.totalMessages || 1000)
         : Number.POSITIVE_INFINITY;
 
+    const compiledScenarios = scenarios.map((s) => {
+      const hasPlaceholders = PLACEHOLDER_RE.test(s.content);
+      let precompiled: FastPreparedSms | undefined;
+      if (!hasPlaceholders) {
+        try {
+          precompiled = prepareSmsSegmentsFast(s.content, {
+            encodingMode: config.encodingMode,
+            udhMode: config.udhMode,
+            normalizeCrlf: config.normalizeCrlf,
+            refNum: 1,
+          });
+        } catch {
+          precompiled = undefined;
+        }
+      }
+      return {
+        weight: s.weight,
+        content: s.content,
+        hasPlaceholders,
+        precompiled,
+      };
+    });
+    const totalScenarioWeight = compiledScenarios.reduce((acc, s) => acc + s.weight, 0);
+    const pickScenario = () => {
+      if (compiledScenarios.length === 1) return compiledScenarios[0];
+      let r = Math.random() * totalScenarioWeight;
+      for (const s of compiledScenarios) {
+        r -= s.weight;
+        if (r <= 0) return s;
+      }
+      return compiledScenarios[0];
+    };
+
+    const allClients: ISmsClient[] = [];
+    for (const p of pools) {
+      for (const c of p.clients) allClients.push(c);
+    }
+
     let seqCounter = 0;
     let poolRr = 0;
-    let inFlightDispatchPromises = new Set<Promise<void>>();
+    const inFlightDispatchPromises = new Set<Promise<void>>();
 
+    const phonePrefix =
+      (config.phonePrefix || '1380013').replace(/\D/g, '').slice(0, 7) || '1380013';
     const nextPhone = (seq: number): string => {
-      const prefix = (config.phonePrefix || '1380013').replace(/\D/g, '').slice(0, 7) || '1380013';
       if (config.phoneMode === 'pool' && config.phonePool?.length > 0) {
         return config.phonePool[seq % config.phonePool.length];
       }
       if (config.phoneMode === 'random') {
         const suffix = String(Math.floor(Math.random() * 10000)).padStart(4, '0');
-        return `${prefix}${suffix}`;
+        return `${phonePrefix}${suffix}`;
       }
       const suffix = String(seq % 10000).padStart(4, '0');
-      return `${prefix}${suffix}`;
+      return `${phonePrefix}${suffix}`;
+    };
+
+    let cachedTimeSec = 0;
+    let cachedTimeStr = '00:00:00';
+    const getTimeStr = (): string => {
+      const sec = Math.floor(Date.now() / 1000);
+      if (sec !== cachedTimeSec) {
+        cachedTimeSec = sec;
+        cachedTimeStr = new Date(sec * 1000).toISOString().slice(11, 19);
+      }
+      return cachedTimeStr;
     };
 
     const expandTemplate = (tpl: string, seq: number, phone: string): string => {
       const rand6 = String(Math.floor(100000 + Math.random() * 900000));
-      const timeStr = new Date().toISOString().slice(11, 19);
       return tpl
         .replace(/\{seq\}/g, String(seq))
         .replace(/\{rand6\}/g, rand6)
-        .replace(/\{time\}/g, timeStr)
+        .replace(/\{time\}/g, getTimeStr())
         .replace(/\{phone\}/g, phone);
     };
 
@@ -295,6 +754,11 @@ export class LoadRunner {
       this.deps.onMetricsTick?.(snap);
     }, 1000);
 
+    const yieldTick = (qps: number) =>
+      qps >= 500
+        ? new Promise<void>((r) => setImmediate(r))
+        : new Promise<void>((r) => setTimeout(r, 4));
+
     try {
       while (!this.stopRequested) {
         const elapsed = performance.now() - startMs;
@@ -302,142 +766,158 @@ export class LoadRunner {
           break;
         }
 
+        const currentQps = rateLimiter.getTargetQps(elapsed);
         // Prevent runaway promise queue buildup if all windows are full
         const totalCap = pools.reduce(
           (acc, p) => acc + p.clients.reduce((s, c) => s + c.getWindowSize(), 0),
           0
         );
         if (inFlightDispatchPromises.size >= totalCap * 3) {
-          await new Promise((r) => setTimeout(r, 8));
+          await yieldTick(currentQps);
           continue;
         }
 
         const remainingMsgs = targetTotalMsgs - seqCounter;
-        const batchMax = Math.min(64, remainingMsgs);
+        const dynamicBatch = Math.min(512, Math.max(64, Math.ceil(currentQps / 50)));
+        const batchMax =
+          config.rateLimitUnit === 'pdu'
+            ? dynamicBatch
+            : Math.min(dynamicBatch, remainingMsgs);
         const granted = rateLimiter.tryAcquire(elapsed, batchMax);
 
         if (granted <= 0) {
-          await new Promise((r) => setTimeout(r, 8));
+          await yieldTick(currentQps);
           continue;
         }
 
-        let phoneCursor = 0;
-        for (let i = 0; i < granted; i++) {
-          if (this.stopRequested || seqCounter >= targetTotalMsgs) break;
-          seqCounter++;
+        for (const c of allClients) c.cork?.();
+        try {
+          let budget = granted;
+          while (budget > 0 && !this.stopRequested && seqCounter < targetTotalMsgs) {
+            seqCounter++;
 
-          const pool = pools[poolRr % pools.length];
-          poolRr++;
-          const connectedClients = pool.clients.filter((c) => c.isConnected());
-          const client =
-            connectedClients.length > 0
-              ? connectedClients[pool.rrIndex++ % connectedClients.length]
-              : pool.clients[0];
+            const pool = pools[poolRr % pools.length];
+            poolRr++;
+            const connectedClients = pool.clients.filter((c) => c.isConnected());
+            const client =
+              connectedClients.length > 0
+                ? connectedClients[pool.rrIndex++ % connectedClients.length]
+                : pool.clients[0];
 
-          const batchSize = Math.max(1, Math.min(100, config.batchPhonesPerSubmit ?? 1));
-          const phones: string[] = [];
-          for (let b = 0; b < batchSize; b++) {
-            phoneCursor++;
-            phones.push(nextPhone(seqCounter * batchSize + b));
-          }
-          const primaryPhone = phones[0];
-          const rawText = expandTemplate(pickContent(), seqCounter, primaryPhone);
-          const refNum = refNumGen.next(primaryPhone, config.udhMode);
-          let split: ReturnType<typeof prepareSmsSegments>;
-          try {
-            split = prepareSmsSegments(rawText, {
-              encodingMode: config.encodingMode,
-              udhMode: config.udhMode,
-              normalizeCrlf: config.normalizeCrlf,
-              refNum,
-            });
-          } catch (err) {
-            metrics.recordLogicalSent(pool.config.id);
-            metrics.recordPduDispatched(pool.config.id);
-            metrics.recordSubmitFailure(
-              pool.config.id,
-              pool.config.protocol,
-              'ENCODE_ERROR',
-              false,
-              {
-                phone: primaryPhone,
-                message: err instanceof Error ? err.message : String(err),
-              }
-            );
-            continue;
-          }
-
-          let stopBatchForPduBudget = false;
-          if (config.rateLimitUnit === 'pdu' && split.chunks.length > 1) {
-            const hasMore = rateLimiter.consumeExtra(split.chunks.length - 1, elapsed);
-            if (!hasMore) {
-              stopBatchForPduBudget = true;
+            const batchSize = Math.max(1, Math.min(100, config.batchPhonesPerSubmit ?? 1));
+            const phones: string[] = [];
+            for (let b = 0; b < batchSize; b++) {
+              phones.push(nextPhone(seqCounter * batchSize + b));
             }
-          }
+            const primaryPhone = phones[0];
+            const scenario = pickScenario();
+            const refNum = refNumGen.next(primaryPhone, config.udhMode);
 
-          metrics.recordLogicalSent(pool.config.id);
-
-          const task = (async () => {
-            const pkTotal = split.chunks.length;
-            const tpUdhi = pkTotal > 1 ? 1 : 0;
-            for (const chunk of split.chunks) {
+            let chunks: Array<{ index: number; msgFmt: number; payloadBytes: Uint8Array }>;
+            try {
+              if (scenario.precompiled) {
+                chunks = materializePreparedSms(scenario.precompiled, refNum);
+              } else {
+                const rawText = scenario.hasPlaceholders
+                  ? expandTemplate(scenario.content, seqCounter, primaryPhone)
+                  : scenario.content;
+                chunks = prepareSmsSegmentsFast(rawText, {
+                  encodingMode: config.encodingMode,
+                  udhMode: config.udhMode,
+                  normalizeCrlf: config.normalizeCrlf,
+                  refNum,
+                }).chunks;
+              }
+            } catch (err) {
+              budget -= 1;
+              metrics.recordLogicalSent(pool.config.id);
               metrics.recordPduDispatched(pool.config.id);
-              try {
-                const ack = await client.submit({
-                  destPhone: primaryPhone,
-                  destPhones: phones.length > 1 ? phones : undefined,
-                  srcId: pool.config.spId,
-                  serviceId: pool.config.serviceId,
-                  msgFmt: chunk.msgFmt,
-                  tpUdhi,
-                  pkTotal,
-                  pkNumber: chunk.index,
-                  payloadBytes: chunk.payloadBytes,
-                });
-                if (ack.result === 0) {
-                  metrics.recordSubmitSuccess(
-                    pool.config.id,
-                    pool.config.protocol,
-                    ack.msgId,
-                    ack.latencyMs,
-                    config.enableReportTracking,
-                    phones.length
-                  );
-                } else {
+              metrics.recordSubmitFailure(
+                pool.config.id,
+                pool.config.protocol,
+                'ENCODE_ERROR',
+                false,
+                {
+                  phone: primaryPhone,
+                  message: err instanceof Error ? err.message : String(err),
+                }
+              );
+              continue;
+            }
+
+            const tokenCost =
+              config.rateLimitUnit === 'pdu' ? Math.max(1, chunks.length) : 1;
+            budget -= tokenCost;
+            if (budget < 0) {
+              rateLimiter.consumeExtra(-budget, elapsed);
+              budget = 0;
+            }
+
+            metrics.recordLogicalSent(pool.config.id);
+
+            const task = (async () => {
+              const pkTotal = chunks.length;
+              const tpUdhi = pkTotal > 1 ? 1 : 0;
+              for (const chunk of chunks) {
+                metrics.recordPduDispatched(pool.config.id);
+                try {
+                  const ack = await client.submit({
+                    destPhone: primaryPhone,
+                    destPhones: phones.length > 1 ? phones : undefined,
+                    srcId: pool.config.spId,
+                    serviceId: pool.config.serviceId,
+                    msgFmt: chunk.msgFmt,
+                    tpUdhi,
+                    pkTotal,
+                    pkNumber: chunk.index,
+                    payloadBytes: chunk.payloadBytes,
+                  });
+                  if (ack.result === 0) {
+                    metrics.recordSubmitSuccess(
+                      pool.config.id,
+                      pool.config.protocol,
+                      ack.msgId,
+                      ack.latencyMs,
+                      config.enableReportTracking,
+                      phones.length
+                    );
+                  } else {
+                    metrics.recordSubmitFailure(
+                      pool.config.id,
+                      pool.config.protocol,
+                      ack.result,
+                      false,
+                      {
+                        phone: phones.join(','),
+                        segmentIndex: chunk.index,
+                        message: ack.resultMessage,
+                        latencyMs: ack.latencyMs,
+                      }
+                    );
+                  }
+                } catch (err) {
+                  const msg = err instanceof Error ? err.message : String(err);
+                  const isTimeout = msg.toLowerCase().includes('timeout');
                   metrics.recordSubmitFailure(
                     pool.config.id,
                     pool.config.protocol,
-                    ack.result,
-                    false,
+                    isTimeout ? 'TIMEOUT' : 'NET_ERR',
+                    isTimeout,
                     {
                       phone: phones.join(','),
                       segmentIndex: chunk.index,
-                      message: ack.resultMessage,
-                      latencyMs: ack.latencyMs,
+                      message: msg,
                     }
                   );
                 }
-              } catch (err) {
-                const msg = err instanceof Error ? err.message : String(err);
-                const isTimeout = msg.toLowerCase().includes('timeout');
-                metrics.recordSubmitFailure(
-                  pool.config.id,
-                  pool.config.protocol,
-                  isTimeout ? 'TIMEOUT' : 'NET_ERR',
-                  isTimeout,
-                  {
-                    phone: phones.join(','),
-                    segmentIndex: chunk.index,
-                    message: msg,
-                  }
-                );
               }
-            }
-          })();
+            })();
 
-          inFlightDispatchPromises.add(task);
-          task.finally(() => inFlightDispatchPromises.delete(task));
-          if (stopBatchForPduBudget) break;
+            inFlightDispatchPromises.add(task);
+            task.finally(() => inFlightDispatchPromises.delete(task));
+          }
+        } finally {
+          for (const c of allClients) c.uncork?.();
         }
       }
 
@@ -852,8 +1332,14 @@ export class LoadRunner {
     }
   ): Promise<{ pushedSegments: number }> {
     if (this.deps.mockManager.hasActiveSession(protocol)) {
-      const pushedSegments = await this.deps.mockManager.pushMockMo(protocol, payload);
-      return { pushedSegments };
+      try {
+        const pushedSegments = await this.deps.mockManager.pushMockMo(protocol, payload);
+        if (pushedSegments > 0) {
+          return { pushedSegments };
+        }
+      } catch {
+        // Cached worker session may have just disconnected; fall through to temporary receiver
+      }
     }
 
     const allChannels = this.deps.db.listChannels();

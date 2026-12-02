@@ -5,6 +5,7 @@ import type {
   LoadMode,
   LoadTestConfig,
   LoadTestPlan,
+  PacketCaptureMode,
   PhoneMode,
   RateLimitUnit,
   SmsTemplate,
@@ -107,10 +108,54 @@ function LoadProfilePreviewSvg({
   );
 }
 
+export interface LoadTestDraftState {
+  name: string;
+  selectedChannels: string[];
+  loadMode: LoadMode;
+  rateLimitUnit: RateLimitUnit;
+  batchPhonesPerSubmit: number;
+  targetQps: number;
+  stepStartQps: number;
+  stepIncrementQps: number;
+  stepIntervalSec: number;
+  stepMaxQps: number;
+  burstBaseQps: number;
+  burstPeakQps: number;
+  burstCycleSec: number;
+  burstPeakSec: number;
+  totalMessages: number;
+  durationSec: number;
+  connectionsPerChannel: number;
+  windowSize: number;
+  encodingMode: EncodingMode;
+  udhMode: UdhMode;
+  phoneMode: PhoneMode;
+  phonePrefix: string;
+  phonePoolText: string;
+  enableReportTracking: boolean;
+  drainTimeoutSec: number;
+  normalizeCrlf: boolean;
+  packetCaptureMode: PacketCaptureMode;
+  packetSampleRate: number;
+  loadWorkers: number;
+  advancedOpen: boolean;
+  slaEnabled: boolean;
+  minSuccessRatePct: number;
+  maxP99LatencyMs: number;
+  maxConsecutiveFailures: number;
+  autoStopOnBreach: boolean;
+  webhookUrl: string;
+  selectedPlanId: string;
+  weights: Record<string, number>;
+  weightsInitialized: boolean;
+}
+
 export function LoadTestConfigPage({
   channels,
   templates,
   isRunning,
+  draft,
+  onDraftChange,
   prefillConfig,
   onConsumePrefill,
   onSelectedChannelsChange,
@@ -119,53 +164,78 @@ export function LoadTestConfigPage({
   channels: ChannelConfig[];
   templates: SmsTemplate[];
   isRunning: boolean;
+  draft?: LoadTestDraftState | null;
+  onDraftChange?: (draft: LoadTestDraftState) => void;
   prefillConfig?: LoadTestConfig | null;
   onConsumePrefill?: () => void;
   onSelectedChannelsChange?: (ids: string[]) => void;
   onStarted: () => void;
 }) {
   const { pushToast } = useToast();
-  const [name, setName] = useState('三大运营商全场景混压测试');
-  const [selectedChannels, setSelectedChannels] = useState<string[]>([]);
-  const [loadMode, setLoadMode] = useState<LoadMode>('constant');
-  const [rateLimitUnit, setRateLimitUnit] = useState<RateLimitUnit>('logical');
-  const [batchPhonesPerSubmit, setBatchPhonesPerSubmit] = useState(1);
-  const [targetQps, setTargetQps] = useState(100);
-  const [stepStartQps, setStepStartQps] = useState(20);
-  const [stepIncrementQps, setStepIncrementQps] = useState(30);
-  const [stepIntervalSec, setStepIntervalSec] = useState(5);
-  const [stepMaxQps, setStepMaxQps] = useState(200);
-  const [burstBaseQps, setBurstBaseQps] = useState(30);
-  const [burstPeakQps, setBurstPeakQps] = useState(300);
-  const [burstCycleSec, setBurstCycleSec] = useState(12);
-  const [burstPeakSec, setBurstPeakSec] = useState(4);
-  const [totalMessages, setTotalMessages] = useState(1000);
-  const [durationSec, setDurationSec] = useState(20);
-  const [connectionsPerChannel, setConnectionsPerChannel] = useState(2);
-  const [windowSize, setWindowSize] = useState(64);
-  const [encodingMode, setEncodingMode] = useState<EncodingMode>('auto');
-  const [udhMode, setUdhMode] = useState<UdhMode>('6byte');
-  const [phoneMode, setPhoneMode] = useState<PhoneMode>('sequence');
-  const [phonePrefix, setPhonePrefix] = useState('1380013');
-  const [phonePoolText, setPhonePoolText] = useState('');
-  const [enableReportTracking, setEnableReportTracking] = useState(true);
-  const [drainTimeoutSec, setDrainTimeoutSec] = useState(3);
-  const [normalizeCrlf, setNormalizeCrlf] = useState(false);
+  const [name, setName] = useState(draft?.name ?? '三大运营商全场景混压测试');
+  const [selectedChannels, setSelectedChannels] = useState<string[]>(
+    draft?.selectedChannels ?? []
+  );
+  const [loadMode, setLoadMode] = useState<LoadMode>(draft?.loadMode ?? 'constant');
+  const [rateLimitUnit, setRateLimitUnit] = useState<RateLimitUnit>(
+    draft?.rateLimitUnit ?? 'logical'
+  );
+  const [batchPhonesPerSubmit, setBatchPhonesPerSubmit] = useState(
+    draft?.batchPhonesPerSubmit ?? 1
+  );
+  const [targetQps, setTargetQps] = useState(draft?.targetQps ?? 100);
+  const [stepStartQps, setStepStartQps] = useState(draft?.stepStartQps ?? 20);
+  const [stepIncrementQps, setStepIncrementQps] = useState(draft?.stepIncrementQps ?? 30);
+  const [stepIntervalSec, setStepIntervalSec] = useState(draft?.stepIntervalSec ?? 5);
+  const [stepMaxQps, setStepMaxQps] = useState(draft?.stepMaxQps ?? 200);
+  const [burstBaseQps, setBurstBaseQps] = useState(draft?.burstBaseQps ?? 30);
+  const [burstPeakQps, setBurstPeakQps] = useState(draft?.burstPeakQps ?? 300);
+  const [burstCycleSec, setBurstCycleSec] = useState(draft?.burstCycleSec ?? 12);
+  const [burstPeakSec, setBurstPeakSec] = useState(draft?.burstPeakSec ?? 4);
+  const [totalMessages, setTotalMessages] = useState(draft?.totalMessages ?? 1000);
+  const [durationSec, setDurationSec] = useState(draft?.durationSec ?? 20);
+  const [connectionsPerChannel, setConnectionsPerChannel] = useState(
+    draft?.connectionsPerChannel ?? 2
+  );
+  const [windowSize, setWindowSize] = useState(draft?.windowSize ?? 64);
+  const [encodingMode, setEncodingMode] = useState<EncodingMode>(
+    draft?.encodingMode ?? 'auto'
+  );
+  const [udhMode, setUdhMode] = useState<UdhMode>(draft?.udhMode ?? '6byte');
+  const [phoneMode, setPhoneMode] = useState<PhoneMode>(draft?.phoneMode ?? 'sequence');
+  const [phonePrefix, setPhonePrefix] = useState(draft?.phonePrefix ?? '1380013');
+  const [phonePoolText, setPhonePoolText] = useState(draft?.phonePoolText ?? '');
+  const [enableReportTracking, setEnableReportTracking] = useState(
+    draft?.enableReportTracking ?? true
+  );
+  const [drainTimeoutSec, setDrainTimeoutSec] = useState(draft?.drainTimeoutSec ?? 3);
+  const [normalizeCrlf, setNormalizeCrlf] = useState(draft?.normalizeCrlf ?? false);
+  const [packetCaptureMode, setPacketCaptureMode] = useState<PacketCaptureMode>(
+    draft?.packetCaptureMode ?? 'all'
+  );
+  const [packetSampleRate, setPacketSampleRate] = useState(draft?.packetSampleRate ?? 100);
+  const [loadWorkers, setLoadWorkers] = useState(draft?.loadWorkers ?? 0);
 
-  const [advancedOpen, setAdvancedOpen] = useState(false);
-  const [slaEnabled, setSlaEnabled] = useState(false);
-  const [minSuccessRatePct, setMinSuccessRatePct] = useState(95);
-  const [maxP99LatencyMs, setMaxP99LatencyMs] = useState(500);
-  const [maxConsecutiveFailures, setMaxConsecutiveFailures] = useState(20);
-  const [autoStopOnBreach, setAutoStopOnBreach] = useState(true);
-  const [webhookUrl, setWebhookUrl] = useState('');
+  const [advancedOpen, setAdvancedOpen] = useState(draft?.advancedOpen ?? false);
+  const [slaEnabled, setSlaEnabled] = useState(draft?.slaEnabled ?? false);
+  const [minSuccessRatePct, setMinSuccessRatePct] = useState(
+    draft?.minSuccessRatePct ?? 95
+  );
+  const [maxP99LatencyMs, setMaxP99LatencyMs] = useState(draft?.maxP99LatencyMs ?? 500);
+  const [maxConsecutiveFailures, setMaxConsecutiveFailures] = useState(
+    draft?.maxConsecutiveFailures ?? 20
+  );
+  const [autoStopOnBreach, setAutoStopOnBreach] = useState(
+    draft?.autoStopOnBreach ?? true
+  );
+  const [webhookUrl, setWebhookUrl] = useState(draft?.webhookUrl ?? '');
 
   const [plans, setPlans] = useState<LoadTestPlan[]>([]);
-  const [selectedPlanId, setSelectedPlanId] = useState('');
+  const [selectedPlanId, setSelectedPlanId] = useState(draft?.selectedPlanId ?? '');
   const [planNameInput, setPlanNameInput] = useState('');
 
-  const [weights, setWeights] = useState<Record<string, number>>({});
-  const weightsInitializedRef = useRef(false);
+  const [weights, setWeights] = useState<Record<string, number>>(draft?.weights ?? {});
+  const weightsInitializedRef = useRef(Boolean(draft?.weightsInitialized));
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -173,6 +243,90 @@ export function LoadTestConfigPage({
   useEffect(() => {
     onSelectedChannelsChange?.(selectedChannels);
   }, [selectedChannels, onSelectedChannelsChange]);
+
+  useEffect(() => {
+    onDraftChange?.({
+      name,
+      selectedChannels,
+      loadMode,
+      rateLimitUnit,
+      batchPhonesPerSubmit,
+      targetQps,
+      stepStartQps,
+      stepIncrementQps,
+      stepIntervalSec,
+      stepMaxQps,
+      burstBaseQps,
+      burstPeakQps,
+      burstCycleSec,
+      burstPeakSec,
+      totalMessages,
+      durationSec,
+      connectionsPerChannel,
+      windowSize,
+      encodingMode,
+      udhMode,
+      phoneMode,
+      phonePrefix,
+      phonePoolText,
+      enableReportTracking,
+      drainTimeoutSec,
+      normalizeCrlf,
+      packetCaptureMode,
+      packetSampleRate,
+      loadWorkers,
+      advancedOpen,
+      slaEnabled,
+      minSuccessRatePct,
+      maxP99LatencyMs,
+      maxConsecutiveFailures,
+      autoStopOnBreach,
+      webhookUrl,
+      selectedPlanId,
+      weights,
+      weightsInitialized: weightsInitializedRef.current,
+    });
+  }, [
+    onDraftChange,
+    name,
+    selectedChannels,
+    loadMode,
+    rateLimitUnit,
+    batchPhonesPerSubmit,
+    targetQps,
+    stepStartQps,
+    stepIncrementQps,
+    stepIntervalSec,
+    stepMaxQps,
+    burstBaseQps,
+    burstPeakQps,
+    burstCycleSec,
+    burstPeakSec,
+    totalMessages,
+    durationSec,
+    connectionsPerChannel,
+    windowSize,
+    encodingMode,
+    udhMode,
+    phoneMode,
+    phonePrefix,
+    phonePoolText,
+    enableReportTracking,
+    drainTimeoutSec,
+    normalizeCrlf,
+    packetCaptureMode,
+    packetSampleRate,
+    loadWorkers,
+    advancedOpen,
+    slaEnabled,
+    minSuccessRatePct,
+    maxP99LatencyMs,
+    maxConsecutiveFailures,
+    autoStopOnBreach,
+    webhookUrl,
+    selectedPlanId,
+    weights,
+  ]);
 
   const applyConfig = (cfg: LoadTestConfig) => {
     setName(cfg.name);
@@ -205,6 +359,9 @@ export function LoadTestConfigPage({
     setEnableReportTracking(cfg.enableReportTracking);
     setDrainTimeoutSec(cfg.drainTimeoutSec);
     setNormalizeCrlf(cfg.normalizeCrlf);
+    setPacketCaptureMode(cfg.packetCaptureMode ?? 'all');
+    setPacketSampleRate(cfg.packetSampleRate ?? 100);
+    setLoadWorkers(cfg.loadWorkers ?? 0);
     if (cfg.sla) {
       setSlaEnabled(cfg.sla.enabled);
       setMinSuccessRatePct(cfg.sla.minSuccessRatePct);
@@ -321,6 +478,9 @@ export function LoadTestConfigPage({
       enableReportTracking,
       drainTimeoutSec,
       normalizeCrlf,
+      packetCaptureMode,
+      packetSampleRate: Math.max(1, Math.min(10000, Math.round(packetSampleRate || 100))),
+      loadWorkers: Math.max(0, Math.min(16, Math.round(loadWorkers || 0))),
       sla: slaEnabled
         ? {
             enabled: true,
@@ -628,7 +788,9 @@ export function LoadTestConfigPage({
 
               {(loadMode === 'constant' || loadMode === 'fixed_count') && (
                 <div>
-                  <label className="mb-1 block text-xs text-ink-2">目标速率 (条/s)</label>
+                  <label className="mb-1 block text-xs text-ink-2">
+                    目标速率 ({rateLimitUnit === 'pdu' ? 'PDU/s' : '条/s'})
+                  </label>
                   <input
                     type="number"
                     min={1}
@@ -870,6 +1032,125 @@ export function LoadTestConfigPage({
                 className="w-full rounded-[6px] border border-line-strong bg-bench p-2.5 font-mono text-xs text-ink focus:border-brand focus:bg-panel focus:outline-none"
               />
             )}
+
+            {/* High-Speed Client Packet Capture & Multi-Core Worker Engine */}
+            <div className="rounded-[6px] border border-line bg-bench p-3.5 space-y-3 text-xs">
+              <div className="grid grid-cols-1 gap-3 lg:grid-cols-[1.35fr_1fr]">
+                <div>
+                  <div className="mb-1.5 flex items-center justify-between">
+                    <label className="font-medium text-ink">
+                      客户端报文抓包模式（高速压测开关）
+                    </label>
+                    <span className="text-[11px] text-ink-3">
+                      {packetCaptureMode === 'off'
+                        ? '零解码开销，释放极限发压吞吐'
+                        : packetCaptureMode === 'sample'
+                          ? `每 ${Math.max(1, packetSampleRate)} 帧抽样 1 帧 (${(100 / Math.max(1, packetSampleRate)).toFixed(packetSampleRate >= 1000 ? 2 : 1)}%)`
+                          : '逐帧全量解码与审计'}
+                    </span>
+                  </div>
+                  <div className="grid h-9 grid-cols-3 rounded-[6px] border border-line bg-well p-0.5 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => setPacketCaptureMode('all')}
+                      className={`rounded-[4px] font-medium transition-colors ${
+                        packetCaptureMode === 'all'
+                          ? 'bg-panel text-ink shadow-xs'
+                          : 'text-ink-2 hover:text-ink'
+                      }`}
+                    >
+                      全量抓包
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPacketCaptureMode('sample')}
+                      className={`rounded-[4px] font-medium transition-colors ${
+                        packetCaptureMode === 'sample'
+                          ? 'bg-panel text-brand shadow-xs'
+                          : 'text-ink-2 hover:text-ink'
+                      }`}
+                    >
+                      按比例抽样
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPacketCaptureMode('off')}
+                      className={`rounded-[4px] font-medium transition-colors ${
+                        packetCaptureMode === 'off'
+                          ? 'bg-brand text-white shadow-xs'
+                          : 'text-ink-2 hover:text-ink'
+                      }`}
+                    >
+                      关闭抓包 (高速)
+                    </button>
+                  </div>
+                </div>
+
+                <div>
+                  <div className="mb-1.5 flex items-center justify-between">
+                    <label className="font-medium text-ink">发压多核并行引擎</label>
+                    <span className="text-[11px] text-ink-3">
+                      Worker Threads 并行编码发包
+                    </span>
+                  </div>
+                  <select
+                    value={loadWorkers}
+                    onChange={(e) => setLoadWorkers(Number(e.target.value))}
+                    aria-label="发压多核并行引擎"
+                    className="h-9 w-full rounded-[6px] border border-line-strong bg-panel px-2.5 text-xs text-ink"
+                  >
+                    <option value={0}>自动（高 QPS 自动启用多核 Worker）</option>
+                    <option value={1}>单核主线程 (1)</option>
+                    <option value={2}>2 核并行 Worker</option>
+                    <option value={4}>4 核并行 Worker（推荐万级 PDU）</option>
+                    <option value={8}>8 核并行 Worker（30,000+ PDU 冲刺）</option>
+                  </select>
+                </div>
+              </div>
+
+              {packetCaptureMode === 'sample' && (
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line pt-2.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-ink-2">抽样比例预设：</span>
+                    {[
+                      { label: '10% (1/10)', val: 10 },
+                      { label: '1% (1/100)', val: 100 },
+                      { label: '0.1% (1/1000)', val: 1000 },
+                    ].map((preset) => (
+                      <button
+                        key={preset.val}
+                        type="button"
+                        onClick={() => setPacketSampleRate(preset.val)}
+                        className={`rounded-[4px] border px-2 py-0.5 font-mono text-[11px] transition-colors ${
+                          packetSampleRate === preset.val
+                            ? 'border-brand bg-brand/10 font-semibold text-brand'
+                            : 'border-line bg-panel text-ink-2 hover:border-brand/50 hover:text-ink'
+                        }`}
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-ink-2">自定义：每</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={10000}
+                      value={packetSampleRate}
+                      onChange={(e) =>
+                        setPacketSampleRate(
+                          Math.max(1, Math.min(10000, Number(e.target.value) || 1))
+                        )
+                      }
+                      aria-label="抓包抽样间隔"
+                      className="w-20 rounded-[4px] border border-line-strong bg-panel px-2 py-1 font-mono text-xs tabular-nums"
+                    />
+                    <span className="text-ink-2">帧抽 1 帧</span>
+                  </div>
+                </div>
+              )}
+            </div>
 
             <div className="flex flex-wrap items-center justify-between gap-4 border-t border-line pt-3 text-xs text-ink-2">
               <div className="flex flex-wrap items-center gap-6">
@@ -1140,6 +1421,23 @@ export function LoadTestConfigPage({
             <dt className="text-ink-2">总并发滑动窗口槽位</dt>
             <dd className="font-mono font-semibold text-brand tabular-nums">
               {totalWindowSlots}
+            </dd>
+          </div>
+          <div className="flex items-center justify-between px-3 py-2">
+            <dt className="text-ink-2">限速控制口径</dt>
+            <dd className="font-mono font-semibold text-ink tabular-nums">
+              {rateLimitUnit === 'pdu' ? '底层 PDU/s' : '逻辑短信/s'}
+            </dd>
+          </div>
+          <div className="flex items-center justify-between px-3 py-2">
+            <dt className="text-ink-2">客户端抓包 / 引擎</dt>
+            <dd className="font-mono font-semibold text-ink tabular-nums">
+              {packetCaptureMode === 'off'
+                ? '关闭(高速)'
+                : packetCaptureMode === 'sample'
+                  ? `1/${packetSampleRate}抽样`
+                  : '全量'}{' '}
+              · {loadWorkers === 0 ? '自动核' : `${loadWorkers}核`}
             </dd>
           </div>
           <div className="flex items-center justify-between px-3 py-2">

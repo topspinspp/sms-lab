@@ -103,11 +103,14 @@ export async function createSmsLabApp(options: SmsLabAppOptions = {}) {
 
   const stubOnly =
     process.env.SMS_LAB_MODE === 'stub' || process.argv.includes('--stub-only');
+  const envStubWorkers = process.env.SMS_LAB_STUB_WORKERS?.trim().toLowerCase();
   const stubWorkers =
     options.stubWorkers ??
-    (process.env.SMS_LAB_STUB_WORKERS === '1' ||
-      process.env.SMS_LAB_STUB_WORKERS === 'true' ||
-      process.argv.includes('--stub-workers'));
+    (process.argv.includes('--no-stub-workers') ||
+    envStubWorkers === '0' ||
+    envStubWorkers === 'false'
+      ? false
+      : true);
   const mockHost = options.mockHost ?? process.env.SMS_LAB_MOCK_HOST ?? '0.0.0.0';
 
   const mockManager = new MockManager({
@@ -232,13 +235,14 @@ if (isMain) {
     .then(({ port, mockManager, shutdown }) => {
       installGracefulShutdown(shutdown);
       console.log(`[SMS-Lab] Server listening on http://127.0.0.1:${port}`);
-      const endpoints = mockManager
-        .getStatuses()
+      const statuses = mockManager.getStatuses();
+      const endpoints = statuses
         .filter((m) => m.running)
         .map((m) => `${m.protocol.toUpperCase()}=${m.host}:${m.port}`)
         .join(', ');
+      const workerMode = statuses.some((m) => m.workerIsolated) ? 'worker-isolated' : 'in-process';
       if (endpoints) {
-        console.log(`[SMS-Lab] Carrier Stubs listening: ${endpoints}`);
+        console.log(`[SMS-Lab] Carrier Stubs listening (${workerMode}): ${endpoints}`);
       }
     })
     .catch((err) => {

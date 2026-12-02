@@ -19,4 +19,4 @@ services:
       SMS_LAB_DB_PATH: "/app/backend/data/sms-lab.db"
       # Optional: run stub-only mode or isolate protocol stubs onto dedicated worker threads
       # SMS_LAB_MODE: "stub"
-      # SMS_LAB_STUB_WORKERS: "1"
+      SMS_LAB_STUB_WORKERS: "1"

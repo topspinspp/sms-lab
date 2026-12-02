@@ -37,6 +37,102 @@ export const iconvCharsetEncoder: CustomCharsetEncoder = (text, encoding) => {
   };
 };
 
+export interface FastPreparedChunk {
+  index: number;
+  msgFmt: number;
+  payloadBytes: Buffer;
+}
+
+export interface FastPreparedSms {
+  chunks: FastPreparedChunk[];
+  udhMode: UdhMode;
+}
+
+function isPureAsciiFast(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) > 0x7f) return false;
+  }
+  return true;
+}
+
+/**
+ * High-speed SMS segment preparation for load generation.
+ * Uses native single-call Buffer encoding for single-segment ASCII/UCS-2 SMS (avoiding
+ * Intl.Segmenter + per-character Uint8Array + UI hex string allocations), and falls back
+ * to full grapheme-safe splitSmsContent() for multi-part SMS or GBK/GB18030.
+ */
+export function prepareSmsSegmentsFast(
+  text: string,
+  options: {
+    encodingMode?: EncodingMode;
+    udhMode?: UdhMode;
+    normalizeCrlf?: boolean;
+    refNum?: number;
+  } = {}
+): FastPreparedSms {
+  const encodingMode = options.encodingMode ?? 'auto';
+  const udhMode = options.udhMode ?? '6byte';
+  const normalized = options.normalizeCrlf
+    ? text.replace(/\r\n/g, '\n').replace(/\r/g, '\n')
+    : text;
+
+  if (encodingMode === 'ascii' || (encodingMode === 'auto' && isPureAsciiFast(normalized))) {
+    if (normalized.length <= 140) {
+      return {
+        udhMode,
+        chunks: [{ index: 1, msgFmt: 0, payloadBytes: Buffer.from(normalized, 'ascii') }],
+      };
+    }
+  } else if (encodingMode === 'auto' || encodingMode === 'ucs2') {
+    if (normalized.length <= 70) {
+      const buf = Buffer.from(normalized, 'utf16le');
+      buf.swap16();
+      return {
+        udhMode,
+        chunks: [{ index: 1, msgFmt: 8, payloadBytes: buf }],
+      };
+    }
+  }
+
+  const full = prepareSmsSegments(normalized, options);
+  return {
+    udhMode,
+    chunks: full.chunks.map((c) => ({
+      index: c.index,
+      msgFmt: c.msgFmt,
+      payloadBytes: Buffer.from(c.payloadBytes),
+    })),
+  };
+}
+
+/**
+ * Clone precompiled multi-part chunks with an updated UDH reference number,
+ * or return the precompiled single-segment array zero-copy.
+ */
+export function materializePreparedSms(
+  precompiled: FastPreparedSms,
+  refNum: number
+): FastPreparedChunk[] {
+  if (precompiled.chunks.length <= 1) {
+    return precompiled.chunks;
+  }
+  const is7Byte = precompiled.udhMode === '7byte';
+  return precompiled.chunks.map((c) => {
+    const copy = Buffer.from(c.payloadBytes);
+    if (is7Byte && copy.length >= 5) {
+      copy[3] = (refNum >> 8) & 0xff;
+      copy[4] = refNum & 0xff;
+    } else if (!is7Byte && copy.length >= 4) {
+      copy[3] = refNum & 0xff;
+    }
+    return {
+      index: c.index,
+      msgFmt: c.msgFmt,
+      payloadBytes: copy,
+    };
+  });
+}
+
 export function prepareSmsSegments(
   text: string,
   options: {

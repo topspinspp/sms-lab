@@ -168,16 +168,42 @@ function main() {
       'set -eu',
       'DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"',
       'cd "$DIR"',
+      'if ! command -v node >/dev/null 2>&1; then',
+      '  echo "[ERROR] Node.js 22.13+ / 24+ is required (on RHEL 7 glibc 2.17, use Docker/Podman or Node 22 glibc-217 build)." >&2',
+      '  exit 1',
+      'fi',
+      'if ! node -e "const [maj, min] = process.versions.node.split(\'.\').map(Number); if (maj < 22 || (maj === 22 && min < 13)) process.exit(1);" 2>/dev/null; then',
+      '  echo "[ERROR] Node.js >= 22.13 is required for built-in node:sqlite and worker_threads." >&2',
+      '  echo "        If running on RHEL 7 (glibc 2.17), please run via Docker/Podman container or Node 22 glibc-217 unofficial build." >&2',
+      '  exit 1',
+      'fi',
+      'ulimit -n 65535 2>/dev/null || true',
+      'mkdir -p "$DIR/backend/data"',
       'export PORT="${PORT:-3100}"',
+      'export SMS_LAB_STUB_WORKERS="${SMS_LAB_STUB_WORKERS:-1}"',
       'export SMS_LAB_DB_PATH="${SMS_LAB_DB_PATH:-$DIR/backend/data/sms-lab.db}"',
-      'echo "[SMS-Lab] Starting server on http://127.0.0.1:${PORT}"',
+      'echo "[SMS-Lab] Starting server on http://127.0.0.1:${PORT} (stubWorkers=${SMS_LAB_STUB_WORKERS})"',
       'exec node backend/dist/index.js "$@"',
+      '',
+    ].join('\n'),
+    'utf8'
+  );
+  const startPerfShPath = path.join(stageDir, 'start-high-perf.sh');
+  fs.writeFileSync(
+    startPerfShPath,
+    [
+      '#!/usr/bin/env sh',
+      'set -eu',
+      'DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"',
+      'export SMS_LAB_STUB_WORKERS="${SMS_LAB_STUB_WORKERS:-1}"',
+      'exec "$DIR/start.sh" "$@"',
       '',
     ].join('\n'),
     'utf8'
   );
   try {
     fs.chmodSync(startShPath, 0o755);
+    fs.chmodSync(startPerfShPath, 0o755);
   } catch {
     // Ignore chmod errors on non-POSIX filesystems
   }

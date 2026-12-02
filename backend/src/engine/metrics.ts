@@ -6,10 +6,12 @@ import type {
   LatencyStats,
   MetricsSnapshot,
   ProtocolType,
+  RateLimitUnit,
   SlaConfig,
   SlaEvaluation,
   TestRunStatus,
 } from '@sms-lab/shared';
+import type { WorkerMetricsDelta } from './load-worker.js';
 
 class BoundedLatencySampler {
   private readonly samples: number[] = [];
@@ -86,6 +88,7 @@ export class MetricsCollector {
   private readonly runId: string;
   private readonly startedAtMs: number;
   private readonly sla?: SlaConfig;
+  private readonly rateLimitUnit: RateLimitUnit;
   private status: TestRunStatus = 'running';
 
   private totalLogicalSent = 0;
@@ -112,12 +115,23 @@ export class MetricsCollector {
   private readonly channelMap = new Map<string, ChannelCounters>();
   private readonly failedSamples: FailedSample[] = [];
   private readonly maxFailedSamples = 100;
+  private readonly workerPendingMap = new Map<number, number>();
+  private readonly workerChannelState = new Map<
+    string,
+    Map<number, { activeConnections: number; inFlight: number; windowCapacity: number }>
+  >();
 
-  constructor(runId: string, channels: ChannelConfig[], sla?: SlaConfig) {
+  constructor(
+    runId: string,
+    channels: ChannelConfig[],
+    sla?: SlaConfig,
+    rateLimitUnit: RateLimitUnit = 'logical'
+  ) {
     this.runId = runId;
     this.startedAtMs = performance.now();
     this.lastTickMs = this.startedAtMs;
     this.sla = sla;
+    this.rateLimitUnit = rateLimitUnit;
 
     for (const ch of channels) {
       this.channelMap.set(ch.id, {
@@ -190,6 +204,77 @@ export class MetricsCollector {
 
   markCircuitBroken(): void {
     this.circuitBroken = true;
+  }
+
+  mergeWorkerDelta(delta: WorkerMetricsDelta): void {
+    this.totalLogicalSent += delta.logicalSent;
+    this.tickLogicalSent += delta.logicalSent;
+    this.totalPduSent += delta.pduSent;
+    this.tickPduSent += delta.pduSent;
+    this.totalPduSuccess += delta.pduSuccess;
+    this.totalPduFailed += delta.pduFailed;
+    this.totalSubmitTimeout += delta.submitTimeout;
+    this.tickRespCount += delta.respCount;
+    this.totalReportsReceived += delta.reportCount;
+    this.tickReportCount += delta.reportCount;
+    this.totalReportsDelivered += delta.reportsDelivered;
+    this.totalReportsFailed += delta.reportsFailed;
+
+    if (delta.pduSuccess > 0 && delta.consecutiveFailures === 0) {
+      this.consecutiveFailures = 0;
+    } else if (delta.consecutiveFailures > this.consecutiveFailures) {
+      this.consecutiveFailures = delta.consecutiveFailures;
+    }
+
+    this.workerPendingMap.set(delta.workerId, delta.pendingReports);
+
+    for (const ms of delta.submitLatencies) {
+      this.submitLatency.record(ms);
+    }
+    for (const ms of delta.reportLatencies) {
+      this.reportLatency.record(ms);
+    }
+    for (const [code, cnt] of Object.entries(delta.errorCodes)) {
+      this.errorCodes.set(code, (this.errorCodes.get(code) ?? 0) + cnt);
+    }
+    for (const sample of delta.failedSamples) {
+      this.pushFailedSample(sample);
+    }
+    for (const cd of delta.channelDeltas) {
+      const c = this.channelMap.get(cd.channelId);
+      if (!c) continue;
+      c.pduSent += cd.pduSent;
+      c.tickPduSent += cd.pduSent;
+      c.pduSuccess += cd.pduSuccess;
+      c.pduFailed += cd.pduFailed;
+      c.logicalSent += cd.logicalSent;
+      c.reportsReceived += cd.reportsReceived;
+      c.reportsDelivered += cd.reportsDelivered;
+      c.reportsFailed += cd.reportsFailed;
+
+      let perWorker = this.workerChannelState.get(cd.channelId);
+      if (!perWorker) {
+        perWorker = new Map();
+        this.workerChannelState.set(cd.channelId, perWorker);
+      }
+      perWorker.set(delta.workerId, {
+        activeConnections: cd.activeConnections,
+        inFlight: cd.inFlight,
+        windowCapacity: cd.windowCapacity,
+      });
+
+      let sumConns = 0;
+      let sumInFlight = 0;
+      let sumCap = 0;
+      for (const st of perWorker.values()) {
+        sumConns += st.activeConnections;
+        sumInFlight += st.inFlight;
+        sumCap += st.windowCapacity;
+      }
+      c.activeConnections = sumConns;
+      c.inFlight = sumInFlight;
+      c.windowCapacity = sumCap;
+    }
   }
 
   recordSubmitSuccess(
@@ -362,6 +447,11 @@ export class MetricsCollector {
   }
 
   getPendingReportCount(): number {
+    if (this.workerPendingMap.size > 0) {
+      let total = 0;
+      for (const n of this.workerPendingMap.values()) total += n;
+      return total;
+    }
     return this.pendingReports.size;
   }
 
@@ -420,6 +510,7 @@ export class MetricsCollector {
       status: this.status,
       elapsedMs: Math.round(now - this.startedAtMs),
       timestamp: new Date().toISOString(),
+      rateLimitUnit: this.rateLimitUnit,
       targetQps,
       pduTps,
       logicalTps,
@@ -433,7 +524,7 @@ export class MetricsCollector {
       totalReportsReceived: this.totalReportsReceived,
       totalReportsDelivered: this.totalReportsDelivered,
       totalReportsFailed: this.totalReportsFailed,
-      pendingReports: this.pendingReports.size,
+      pendingReports: this.getPendingReportCount(),
       submitSuccessRate,
       reportDeliveryRate,
       submitLatency: this.submitLatency.stats(),

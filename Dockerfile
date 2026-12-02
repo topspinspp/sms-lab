@@ -16,6 +16,7 @@ FROM node:24-slim AS runner
 WORKDIR /app
 ENV NODE_ENV=production
 ENV PORT=3100
+ENV SMS_LAB_STUB_WORKERS=1
 ENV SMS_LAB_DB_PATH=/app/backend/data/sms-lab.db
 
 COPY package.json package-lock.json ./

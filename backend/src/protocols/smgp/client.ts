@@ -2,6 +2,7 @@ import net from 'node:net';
 import type { ChannelConfig } from '@sms-lab/shared';
 import { decodeSmsBody, SequenceGenerator } from '../codec-helper.js';
 import {
+  WaiterQueue,
   composeSrcId,
   normalizeDestPhone,
   type DeliveryReportEvent,
@@ -32,7 +33,6 @@ interface PendingSmgpSubmit {
   sentAtMs: number;
   resolve: (ack: SubmitAck) => void;
   reject: (err: Error) => void;
-  timer: NodeJS.Timeout;
 }
 
 export class SmgpClient implements ISmsClient {
@@ -45,12 +45,14 @@ export class SmgpClient implements ISmsClient {
   private connected = false;
   private manuallyClosed = false;
   private heartbeatTimer: NodeJS.Timeout | null = null;
+  private timeoutSweepTimer: NodeJS.Timeout | null = null;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private reconnectAttempts = 0;
 
   private readonly pendingSubmits = new Map<number, PendingSmgpSubmit>();
-  private readonly windowWaiters: Array<() => void> = [];
+  private readonly windowWaiters = new WaiterQueue();
   private windowReserved = 0;
+  private readonly submitTimeoutMs = 15_000;
   private loginWaiter: {
     seq: number;
     resolve: () => void;
@@ -78,6 +80,41 @@ export class SmgpClient implements ISmsClient {
 
   getWindowSize(): number {
     return Math.max(1, this.config.windowSize || 32);
+  }
+
+  cork(): void {
+    if (this.socket && !this.socket.destroyed) {
+      this.socket.cork();
+    }
+  }
+
+  uncork(): void {
+    if (this.socket && !this.socket.destroyed) {
+      this.socket.uncork();
+    }
+  }
+
+  private startTimeoutSweep(): void {
+    this.stopTimeoutSweep();
+    this.timeoutSweepTimer = setInterval(() => {
+      if (this.pendingSubmits.size === 0) return;
+      const now = performance.now();
+      for (const [seq, req] of this.pendingSubmits) {
+        if (now - req.sentAtMs >= this.submitTimeoutMs) {
+          this.pendingSubmits.delete(seq);
+          this.notifyWindowWaiter();
+          req.reject(new Error(`SMGP SUBMIT_RESP timeout (seq=${seq})`));
+        }
+      }
+    }, 500);
+    this.timeoutSweepTimer.unref?.();
+  }
+
+  private stopTimeoutSweep(): void {
+    if (this.timeoutSweepTimer) {
+      clearInterval(this.timeoutSweepTimer);
+      this.timeoutSweepTimer = null;
+    }
   }
 
   async connect(): Promise<void> {
@@ -127,6 +164,7 @@ export class SmgpClient implements ISmsClient {
             this.connected = true;
             this.reconnectAttempts = 0;
             this.startHeartbeat();
+            this.startTimeoutSweep();
             resolve();
           },
           reject: (err) => failEarly(err),
@@ -145,13 +183,15 @@ export class SmgpClient implements ISmsClient {
 
       socket.on('data', (chunk) => {
         if (this.socket !== socket) return;
+        if (!socket.destroyed) socket.cork();
         try {
-          const frames = this.parser.push(chunk);
-          for (const frame of frames) {
+          this.parser.pushInto(chunk, (frame) => {
             this.handleFrame(frame);
-          }
+          });
         } catch (err) {
           socket.destroy(err instanceof Error ? err : new Error(String(err)));
+        } finally {
+          if (!socket.destroyed) socket.uncork();
         }
       });
 
@@ -160,6 +200,7 @@ export class SmgpClient implements ISmsClient {
         const wasConnected = this.connected;
         this.connected = false;
         this.stopHeartbeat();
+        this.stopTimeoutSweep();
         if (this.loginWaiter) {
           clearTimeout(this.loginWaiter.timer);
           const lw = this.loginWaiter;
@@ -167,7 +208,6 @@ export class SmgpClient implements ISmsClient {
           lw.reject(new Error('SMGP socket closed during LOGIN'));
         }
         for (const [seq, req] of this.pendingSubmits) {
-          clearTimeout(req.timer);
           req.reject(new Error('SMGP socket closed before SUBMIT_RESP'));
           this.pendingSubmits.delete(seq);
         }
@@ -229,14 +269,16 @@ export class SmgpClient implements ISmsClient {
   }
 
   private handleFrame(frame: Buffer): void {
-    this.onPacket?.({
-      protocol: 'smgp3',
-      channelId: this.channelId,
-      channelName: this.config.name,
-      direction: 'inbound',
-      source: 'client',
-      frame,
-    });
+    if (this.onPacket) {
+      this.onPacket({
+        protocol: 'smgp3',
+        channelId: this.channelId,
+        channelName: this.config.name,
+        direction: 'inbound',
+        source: 'client',
+        frame: Buffer.from(frame),
+      });
+    }
 
     const header = decodeSmgpHeader(frame);
     switch (header.requestId) {
@@ -260,7 +302,6 @@ export class SmgpClient implements ISmsClient {
         const resp = decodeSmgpSubmitResp(frame);
         const pending = this.pendingSubmits.get(header.sequenceId);
         if (pending) {
-          clearTimeout(pending.timer);
           this.pendingSubmits.delete(header.sequenceId);
           this.notifyWindowWaiter();
           pending.resolve({
@@ -352,9 +393,7 @@ export class SmgpClient implements ISmsClient {
   }
 
   private drainWindowWaiters(): void {
-    while (this.windowWaiters.length > 0) {
-      this.windowWaiters.shift()?.();
-    }
+    this.windowWaiters.drain();
   }
 
   async submit(input: SubmitSegmentInput): Promise<SubmitAck> {
@@ -408,31 +447,29 @@ export class SmgpClient implements ISmsClient {
         srcTermId,
         chargeTermId: '',
         destTermIds: phones,
-        msgContent: Buffer.from(input.payloadBytes),
+        msgContent: Buffer.isBuffer(input.payloadBytes)
+          ? input.payloadBytes
+          : Buffer.from(
+              input.payloadBytes.buffer,
+              input.payloadBytes.byteOffset,
+              input.payloadBytes.byteLength
+            ),
         reserve: '',
         tlvs,
       });
 
       return await new Promise<SubmitAck>((resolve, reject) => {
-        const timer = setTimeout(() => {
-          this.pendingSubmits.delete(seq);
-          this.notifyWindowWaiter();
-          reject(new Error(`SMGP SUBMIT_RESP timeout (seq=${seq})`));
-        }, 15_000);
-
         this.windowReserved = Math.max(0, this.windowReserved - 1);
         transferredToPending = true;
         this.pendingSubmits.set(seq, {
           sentAtMs: performance.now(),
           resolve,
           reject,
-          timer,
         });
 
         try {
           this.sendFrame(pkt);
         } catch (err) {
-          clearTimeout(timer);
           this.pendingSubmits.delete(seq);
           this.notifyWindowWaiter();
           reject(err instanceof Error ? err : new Error(String(err)));
@@ -453,6 +490,7 @@ export class SmgpClient implements ISmsClient {
       this.reconnectTimer = null;
     }
     this.stopHeartbeat();
+    this.stopTimeoutSweep();
     const sock = this.socket;
     if (!sock || sock.destroyed) {
       this.connected = false;

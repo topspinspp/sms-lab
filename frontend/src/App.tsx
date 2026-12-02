@@ -20,7 +20,10 @@ import {
 import { ToastProvider } from './components/Toast.tsx';
 import { ChannelsPage } from './pages/ChannelsPage.tsx';
 import { DashboardPage } from './pages/DashboardPage.tsx';
-import { LoadTestConfigPage } from './pages/LoadTestConfigPage.tsx';
+import {
+  LoadTestConfigPage,
+  type LoadTestDraftState,
+} from './pages/LoadTestConfigPage.tsx';
 import { MockGatewayPage } from './pages/MockGatewayPage.tsx';
 import { PacketInspectorPage } from './pages/PacketInspectorPage.tsx';
 import { ReportsPage } from './pages/ReportsPage.tsx';
@@ -79,6 +82,10 @@ export default function App() {
   const [latestHistoryRun, setLatestHistoryRun] = useState<TestRunRecord | null>(null);
   const [prefillConfig, setPrefillConfig] = useState<LoadTestConfig | null>(null);
   const [loadTestChannelIds, setLoadTestChannelIds] = useState<string[]>([]);
+  const loadTestDraftRef = useRef<LoadTestDraftState | null>(null);
+  const handleLoadTestDraftChange = useCallback((nextDraft: LoadTestDraftState) => {
+    loadTestDraftRef.current = nextDraft;
+  }, []);
 
   const pausedRef = useRef(packetsPaused);
   pausedRef.current = packetsPaused;
@@ -321,6 +328,8 @@ export default function App() {
             channels={channels}
             templates={templates}
             isRunning={activeRun !== null}
+            draft={loadTestDraftRef.current}
+            onDraftChange={handleLoadTestDraftChange}
             prefillConfig={prefillConfig}
             onConsumePrefill={() => setPrefillConfig(null)}
             onSelectedChannelsChange={setLoadTestChannelIds}

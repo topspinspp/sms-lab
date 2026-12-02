@@ -75,6 +75,12 @@ export function DashboardPage({
   }, [diagTab, activeRunId, latestHistoryRun]);
 
   const s = latestSnapshot;
+  const rateUnit =
+    s?.rateLimitUnit ??
+    activeRun?.config.rateLimitUnit ??
+    latestHistoryRun?.config.rateLimitUnit ??
+    'logical';
+  const rateUnitLabel = rateUnit === 'pdu' ? 'PDU/s' : '条/s';
   const chartData = historySeries.map((pt) => ({
     sec: `${Math.round(pt.elapsedMs / 1000)}s`,
     pduTps: pt.pduTps,
@@ -105,7 +111,7 @@ export function DashboardPage({
     setBusy(true);
     try {
       await api.updateRunningQps(val);
-      pushToast('success', `目标速率已实时调整为 ${val} 条/s`);
+      pushToast('success', `目标速率已实时调整为 ${val} ${rateUnitLabel}`);
     } catch (err) {
       pushToast('error', err instanceof Error ? err.message : String(err));
     } finally {
@@ -206,7 +212,9 @@ export function DashboardPage({
             {s && (
               <div className="flex items-center gap-4 font-mono text-xs text-scope-ink-3 tabular-nums">
                 <span>耗时 {(s.elapsedMs / 1000).toFixed(1)}s</span>
-                <span>目标 {s.targetQps} 条/s</span>
+                <span>
+                  目标 {s.targetQps} {rateUnitLabel}
+                </span>
                 <span>待回执 {s.pendingReports}</span>
               </div>
             )}
@@ -337,7 +345,7 @@ export function DashboardPage({
                         <Line
                           type="stepAfter"
                           dataKey="targetQps"
-                          name="目标 QPS"
+                          name={`目标 (${rateUnitLabel})`}
                           stroke="var(--scope-warn)"
                           strokeDasharray="4 4"
                           dot={false}
@@ -418,7 +426,9 @@ export function DashboardPage({
 
               {activeRun ? (
                 <div className="space-y-2.5 border-t border-scope-line pt-3">
-                  <div className="text-xs font-medium text-scope-ink-2">运行中调速 (QPS)</div>
+                  <div className="text-xs font-medium text-scope-ink-2">
+                    运行中调速 ({rateUnitLabel})
+                  </div>
                   <div className="grid grid-cols-4 gap-1.5">
                     {[50, 200, 500, 1000].map((preset) => (
                       <button
@@ -563,7 +573,9 @@ export function DashboardPage({
           </div>
           <div className="mt-2 flex items-center justify-between font-mono text-xs text-ink-2 tabular-nums">
             <span>逻辑 {s?.totalLogicalSent ?? 0} 条</span>
-            <span>目标 {s?.targetQps ?? 0}/s</span>
+            <span>
+              目标 {s?.targetQps ?? 0} {rateUnitLabel}
+            </span>
           </div>
         </div>
       </section>

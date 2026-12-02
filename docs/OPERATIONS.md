@@ -1,6 +1,6 @@
-# SMS-Lab 运维手册 (`v1.1.0`)
+# SMS-Lab 运维手册 (`v1.2.0`)
 
-本文档面向平台管理员与测试运维人员，涵盖 SMS-Lab 的运行架构与有界资源模型（含 Worker 多核隔离与 `DelayWheel` 时间轮）、Prometheus `/metrics` 监控与日常巡检、SQLite 数据库备份/迁移/容灾恢复、高并发与万级 TPS 挡板调优、安全基线、三大运营商协议错误码及故障排查 SOP。
+本文档面向平台管理员与测试运维人员，涵盖 SMS-Lab 的多核并发架构与有界资源模型（含 **发压/挡板双侧 Worker 线程隔离**、`DelayWheel` 时间轮与客户端抓包抽样）、Prometheus `/metrics` 监控与日常巡检、SQLite 数据库备份/迁移/容灾恢复、30,000+ PDU/s 高并发调优、安全基线、三大运营商协议错误码及故障排查 SOP。
 
 ---
 
@@ -17,7 +17,7 @@
 
 ## 1. 运行架构与有界资源边界
 
-SMS-Lab 默认采用单进程 Node.js 事件驱动架构（`backend/dist/index.js`），并支持通过 `SMS_LAB_STUB_WORKERS=1` / `--stub-workers` 启用 **Worker 线程多核挡板隔离模式**（将每个协议挡板实例运行在独立的 `worker_threads` 线程事件循环上，主线程仅负责 HTTP/WS/SQLite 与 250ms 周期的轻量遥测聚合）。所有核心缓冲区均实施严格的有界容量控制与背压保护：
+SMS-Lab 默认同时采用 **挡板多核 Worker 隔离（`SMS_LAB_STUB_WORKERS=1` 默认开启）** 与 **压测引擎自动/手动多核分片（`load-worker.ts`）**：挡板侧四个协议端口分别独占 `worker_threads` 线程事件循环，发压侧在高 QPS 下自动将 TCP 连接分布至多个 Worker 线程并发编码与 `socket.cork()` 批写，主线程仅负责 HTTP/WS/SQLite 与 500ms/150ms 轻量状态聚合。所有核心缓冲区均实施严格的有界容量控制与背压保护：
 
 | 组件 | 内存 / 存储策略 | 说明 |
 | :--- | :--- | :--- |
@@ -28,6 +28,7 @@ SMS-Lab 默认采用单进程 Node.js 事件驱动架构（`backend/dist/index.j
 | **延迟分位数采样器** | Reservoir Sampling，上限 `4,096` 样本 | `O(1)` 恒定内存计算 `Min/Avg/P50/P90/P95/P99/Max` |
 | **在途回执追踪 (`pendingReports`)** | 上限 `200,000` 条，超时 `60s~120s` 自动清理 | 支持单包多收件人按人数倒计数递减；压测结束排空后整体释放 |
 | **Mock 长短信重组与规则索引** | 下行与上行各上限 `5,000` 条未完成分片（TTL `120s`）；规则按 `(instanceId, protocol)` 预编译缓存 | 0 规则实例走 $O(1)$ 快速短路；内置 ReDoS 正则安全拦截 |
+| **客户端协议零定时器与环形抓包** | 客户端采用单连接 `500ms` 周期超时巡检 + O(1) `WaiterQueue`；`PacketCaptureBuffer` 为真 O(1) 循环队列（`500` 帧） | 消除每秒数万次 `setTimeout` 及 `unshift` 搬移；压测可设 `packetCaptureMode="off"` 或 `"sample"` |
 | **环形缓冲区集合** | MT/MO 收件箱各 `200` 条；抓包 `500` 帧；失败留样 `100` 条；挡板遥测历史 `120` 秒 | 满额自动淘汰最旧记录；WebSocket 带 `bufferedAmount < 4MB` 背压保护 |
 | **SQLite 持久化** | `WAL` 日志模式，`synchronous = NORMAL` | 压测期间**每秒仅写入 1 条**聚合快照 (`run_snapshots`)；挡板规则/账号/实例配置持久化于 `stub_*` 三张表 |
 
@@ -47,7 +48,7 @@ curl -sf http://127.0.0.1:3100/api/health
 ```json
 {
   "ok": true,
-  "version": "1.1.0",
+  "version": "1.2.0",
   "mode": "full",
   "timestamp": "2026-12-01T10:00:00.000Z",
   "runningLoadTest": false,
@@ -156,19 +157,21 @@ import('node:sqlite').then(({ DatabaseSync }) => {
 
 ## 4. 高并发压测系统调优
 
-### 4.1 并发容量与吞吐计算公式
+### 4.1 并发容量与 30,000+ PDU/s 吞吐计算公式
 
 压测端理论最大 PDU 吞吐满足 **Little's Law（利特尔法则）**：
 
 $$\text{Max PDU TPS} \approx \frac{\text{通道数} \times \text{每通道连接数} \times \text{单连接滑动窗口}}{\text{网关平均响应延迟 } (\text{秒})}$$
 
-若目标 QPS 达不到预期，请按此公式核查对端响应耗时或适当增大 `connectionsPerChannel` 与 `windowSize`（同时可对比「底层 PDU/s」与「逻辑短信/s」两种限速口径差异）。
+若目标设为 `30,000 PDU/s`，而实测稳定在 `8,000 PDU/s` 左右，请立即按上式检查滑动窗口是否顶满（监控大盘显示 `inFlight = windowCapacity`）：
+- 例如单通道 `8 连接 × 64 窗口 = 512 槽位`，若挡板设置了 `50ms` 模拟延迟（平均耗时 `~61ms`），物理极限即为 $512 / 0.061 \approx 8,390\text{ PDU/s}$。
+- **突破方法**：将滑动窗口增大至 **`512`**（`4,096` 并发槽位）、或将测极限的挡板 `submitDelayMs` 设为 `0`，同时在 **「压测编排」** 关闭客户端抓包（或设为 `1/1000` 抽样）并选择 `4~8 核` 并行 Worker。
 
 ### 4.2 高吞吐运营商挡板专项调优与基准校验
 
-面对外部压测机万级至数万级 TPS 冲击时，建议按以下清单调优挡板：
-1. **开启高速挡板模式 (`performanceMode=true`)**：点击控制台「一键高速挡板模式」或调用 `POST /api/stub/performance-mode`，跳过逐帧抓包解码与收件箱重组，启用零拷贝快解码路径。
-2. **开启多核 Worker 线程隔离**：启动时配置 `SMS_LAB_STUB_WORKERS=1`（或 `--stub-workers`），使 CMPP 2.0 / CMPP 3.0 / SGIP 1.2 / SMGP 3.0 各自独占独立 Worker 线程与事件循环。
+面对外部压测机或本机发压引擎万级至数万级 TPS 冲击时，建议按以下清单配置：
+1. **开启高速挡板模式 (`performanceMode=true`)**：点击控制台「一键高速挡板模式」或调用 `POST /api/stub/performance-mode`，跳过服务端逐帧抓包解码与收件箱重组。
+2. **确认挡板多核 Worker 线程隔离已启用**：`v1.2.0` 默认开启（各卡片亮起 `Worker 隔离` 徽标），可按需显式切换 `SMS_LAB_STUB_WORKERS=0` 或 `--no-stub-workers`。
 3. **调优 SGIP 反向回调连接池**：SGIP 1.2 回执高并发时，在挡板配置中将 `sgipCallbackPoolSize` 调大至 `2 ~ 8`，并发轮询回推 `SGIP_REPORT`。
 4. **背压监控**：观察 `sms_lab_stub_backpressure_dropped_total` 指标；如出现非零增长，说明外部客户端读取 `DELIVER`/`REPORT` 过慢，可适当提高客户端消费能力或通过 API 调大 `maxWriteBufferBytes`（默认 `8388608` 字节 = 8 MB）。
 5. **本机压测基准复现**：执行 `npm run bench:stub`（或发布包内 `npm run bench:stub` / `node backend/dist/scripts/bench-stub.js`）即可实时测得单进程与 Worker 隔离模式下三网完整 Submit + Report 吞吐与延迟分位。
@@ -236,7 +239,7 @@ $$\text{Max PDU TPS} \approx \frac{\text{通道数} \times \text{每通道连接
 # 1. 编译前后端及共享协议层
 npm run build
 
-# 2. 后端 8 套 / 53 项单测、安全、挡板及 Worker 性能测试
+# 2. 后端 8 套 / 55 项单测、安全、挡板、多核 Worker 及高性能发压测试
 npm test
 
 # 3. 前端 + 后端真实浏览器 E2E 冒烟测试（使用独立端口 3310、内存库与 +19000 Mock 端口偏移，不干扰 3100 线上进程）

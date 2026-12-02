@@ -1,4 +1,4 @@
-# SMS-Lab · 中国三大运营商短信协议压力测试与挡板服务平台 (`v1.1.0`)
+# SMS-Lab · 中国三大运营商短信协议压力测试与挡板服务平台 (`v1.2.0`)
 
 全功能、开箱即用、可独立部署的中国三大运营商短信协议压力测试、**全规则运营商挡板服务**、全场景仿真与协议调试平台，完整支持：
 
@@ -16,20 +16,22 @@
    - 自动估算运营商商业计费条数（UCS-2 `70/67`、ASCII `140/134`），检测 GBK 不可映射字符、NUL/零宽字符及 `\r\n` 换行风险。
    - 支持 **自定义场景模板 CRUD 管理** 及 **一键全场景协议合规性自动化验收**。
 
-2. **高并发压测引擎与 SLA 自动熔断**
+2. **高并发多核压测引擎、客户端抓包调优与 SLA 自动熔断**
    - 支持恒定 (`constant`)、阶梯 (`step`)、脉冲 (`burst`)、固定总量 (`fixed_count`) 四种施压模式，支持运行中动态调速 (`POST /api/load-tests/qps`)。
-   - 支持 **限速口径切换**（逻辑短信/s vs 底层 PDU/s）、**单包群发多号码**（`batchPhonesPerSubmit: 1..100`）、被叫 **`+86` 前缀规范化**、SP **扩展码后缀拼接 (`extCode`)**，以及顺序/随机/**自定义号码池（粘贴 + `.txt`/`.csv` 导入）**。
+   - **多核 `worker_threads` 并行发压引擎 (`loadWorkers`)**：支持 `自动`（高 QPS 自动开启）/ `1` / `2` / `4` / `8` 核并行发压，结合协议客户端单连接周期超时巡检（零每包 `setTimeout`）、O(1) `WaiterQueue`、批量 `socket.cork()/uncork()` 写包及无占位符模板预编译直编路径，本机多核实测可达 **31,000 ~ 48,900+ PDU/s**。
+   - **客户端报文抓包开关与按比例抽样 (`packetCaptureMode`)**：支持 **全量抓包 (`all`) / 按比例抽样 (`sample`，preset `10%`/`1%`/`0.1%` 或 `1/N`) / 关闭抓包 (`off`)**，消除极限吞吐场景下逐帧解码 CPU 开销。
+   - 支持 **限速口径切换**（逻辑短信/s vs 底层 PDU/s，跨页签自动保留草稿状态与动态单位展示）、**单包群发多号码**（`batchPhonesPerSubmit: 1..100`）、被叫 **`+86` 前缀规范化**、SP **扩展码后缀拼接 (`extCode`)**，以及顺序/随机/**自定义号码池（粘贴 + `.txt`/`.csv` 导入）**。
    - 内置 **压测方案 (`plans`) 保存与复用**、**历史报告一键复压**、**SLA 断言（最低成功率 / 最大 P99 延迟 / 最大连续失败）与自动熔断停压**、最近 100 条**失败与异常回执样本留样**，以及完成后自动推送 **Webhook 告警通知**（兼容钉钉、企业微信、飞书及通用 JSON）。
 
 3. **企业级三大运营商协议挡板服务 & 分运营商实时监控面板**
    - 4 个内置网关默认以 **`0.0.0.0` 对外运营商挡板服务** 运行：CMPP 2.0 (`0.0.0.0:7890`)、CMPP 3.0 (`0.0.0.0:7891`)、SGIP 1.2 (`0.0.0.0:8801`，回调支持 `auto` 自动回连与多连接回调池 `sgipCallbackPoolSize: 1..16`)、SMGP 3.0 (`0.0.0.0:8890`)，并预置 4 组默认 SP 鉴权账号（`100001`、`100002`、`10003`、`100004`，密码 `mock-secret`），支持动态新增多端口挡板与 `SMS_LAB_MODE=stub` 纯挡板独立启动。
    - **完整规则引擎 & SP 鉴权体系**：支持按 **手机号（精确/前缀/安全正则）、内容关键词、SP 账号** 命中规则（内置 ReDoS 防护与预编译索引），独立定制提交拒收错误码、**提交不回包超时 (`timeout`)**、回执失败码 (`BLACKLT`/`UNDELIV`)、静默丢弃回执 (`drop`) 以及延迟抖动与慢响应毛刺；支持 **宽松全放行 / 严格 MD5 与密码鉴权**（含来源 IP 白名单、单账号最大连接数及 **SGIP 多账号独立回调端口路由**）。
    - **运营商挡板全景监控面板**：内置总监控示波器（总吞吐波形 / 三网对比 / 双图并排）+ **中国移动 / 中国联通 / 中国电信** 三张独立运营商状态卡片与迷你折线图，点击可下钻至分运营商专属监控（分端口实例明细、协议拆解曲线、错误码分布及活跃外部客户端 TCP 会话列表），经 `/ws` `stub_telemetry` 1 秒相位锁定实时推送。
-   - **高性能万级 TPS 引擎**：零拷贝游标分帧 ($O(N)$)、10ms 分桶时间轮 (`DelayWheel`) + `socket.cork()` 批量写、高速模式快解码与时间戳缓存、TCP 写缓冲背压保护 (`maxWriteBufferBytes`)，以及可选 **`SMS_LAB_STUB_WORKERS=1` / `--stub-workers` 多核 Worker 线程隔离模式**（本机实测 CMPP 2.0 单实例可达 **65,000+ TPS** 含完整异步回执）。
+   - **高性能万级 TPS 引擎**：零拷贝游标分帧 ($O(N)$)、10ms 分桶时间轮 (`DelayWheel`) + `socket.cork()` 批量写、高速模式快解码与时间戳缓存、TCP 写缓冲背压保护 (`maxWriteBufferBytes`)，以及**默认开启的多核 Worker 线程隔离模式**（可通过 `SMS_LAB_STUB_WORKERS=0` 或 `--no-stub-workers` 显式关闭；本机实测 CMPP 2.0 单实例可达 **65,000+ TPS** 含完整异步回执）。
 
 4. **全链路报文抓包审计、明暗双主题示波器与安全加固**
-   - 全站监控框、波形示波器、协议字段解码树与 Hex 视图全面适配 **浅色 / 深色 / 跟随系统** 主题。
-   - 抓包环形缓冲（上限 500 帧）支持 **全链路关键词检索**（手机号 / MsgID / Sequence / 通道名 / 字段值 / Hex）、**按压测通道多选过滤 + 一键同步当前压测通道**、`↑/↓` 键盘切帧，以及 `JSON` / `TXT` 证据导出。
+    - 全站监控框、波形示波器、协议字段解码树与 Hex 视图全面适配 **浅色 / 深色 / 跟随系统** 主题。
+    - 抓包环形缓冲（O(1) 循环队列，上限 500 帧）支持 **全链路关键词检索**（手机号 / MsgID / Sequence / 通道名 / 字段值 / Hex）、**按压测通道多选过滤 + 一键同步当前压测通道**、`↑/↓` 键盘切帧，以及 `JSON` / `TXT` 证据导出。
    - 暴露标准 `GET /metrics` Prometheus 指标端点（含 6 项 `sms_lab_stub_*` 挡板遥测指标）、双历史报告并排对比及 `JSON` / `CSV`（防公式注入 + UTF-8 BOM）/ 离线 `HTML`（XSS 转义 + 内嵌 SVG 曲线与 SLA 失败样本）报告导出。
    - 持久化基于 Node.js 原生 `node:sqlite`（WAL 模式），支持旧表结构无损自动迁移、`SIGINT`/`SIGTERM` 优雅停机及启动时宕机残留任务自动恢复。
 
@@ -41,7 +43,7 @@
 # 1. 安装依赖（要求 Node.js v22.13+ 或 v24+）
 npm install
 
-# 2. 运行后端全量单元测试、安全/韧性/并发/挡板性能测试 (8 个套件, 53 项测试)
+# 2. 运行后端全量单元测试、安全/韧性/并发/挡板性能测试 (8 个套件, 55 项测试)
 npm test
 
 # 3. 编译构建全部工作区 (shared + backend + frontend)
@@ -56,13 +58,13 @@ npm run test:all
 # 5. 运行真实 TCP 流水线挡板吞吐基准测试（对比单进程与 Worker 多核隔离模式）
 npm run bench:stub
 
-# 6. 启动生产服务 (默认端口 http://127.0.0.1:3100)
+# 6. 启动生产服务 (默认端口 http://127.0.0.1:3100，已默认启用挡板 Worker 多核隔离)
 npm start
 
-# 或启动纯运营商挡板 + Worker 多核隔离模式
-SMS_LAB_MODE=stub SMS_LAB_STUB_WORKERS=1 npm start
+# 或仅启动纯运营商挡板模式（如需回退单进程模式可加 --no-stub-workers）
+SMS_LAB_MODE=stub npm start
 
-# 7. 一键校验构建、测试并封版生成离线发布包 (release/sms-lab-v1.1.0.tar.gz & .zip)
+# 7. 一键校验构建、测试并封版生成离线发布包 (release/sms-lab-v1.2.0.tar.gz & .zip)
 npm run release
 
 # 或开发模式（同时启动后端热重载与 Vite 前端 dev server http://localhost:5173）
@@ -79,12 +81,13 @@ docker compose up -d --build
 
 ## 文档导航
 
-- [用户操作手册 (docs/USER_MANUAL.md)](docs/USER_MANUAL.md) — 控制台使用、全场景长短信/Emoji/生僻字与合规验收、运营商挡板工作台与三网监控、SLA 压测编排、MO 上行、抓包通道过滤及全量 API/WS 速查
-- [部署文档 (docs/DEPLOYMENT.md)](docs/DEPLOYMENT.md) — 离线发布包部署、Windows/Linux systemd/Nginx/Docker 部署、纯挡板/Worker 模式与真实运营商网关网络配置
-- [升级指南 (docs/UPGRADE.md)](docs/UPGRADE.md) — `v1.0.0 → v1.1.0` 行为变更评估、SQLite 自动迁移清单、在线备份、平滑升级与秒级回滚 SOP
-- [运维文档 (docs/OPERATIONS.md)](docs/OPERATIONS.md) — 有界内存模型、Worker 线程隔离与 `DelayWheel` 架构、Prometheus `/metrics` 告警、SQLite 热备份、高并发调优及三大运营商错误码 SOP
-- [版本发布说明 (RELEASE_NOTES.md)](RELEASE_NOTES.md) — `v1.1.0` 封版能力清单、实测性能基准、全面代码审查修复汇总与产物校验指引
-- [更新日志 (CHANGELOG.md)](CHANGELOG.md) — `v1.1.0` 与 `v1.0.0` 完整变更记录
+- [用户操作手册 (docs/USER_MANUAL.md)](docs/USER_MANUAL.md) — 控制台使用、全场景长短信/Emoji/生僻字与合规验收、运营商挡板工作台与三网监控、SLA 压测编排、客户端抓包/抽样、MO 上行及全量 API/WS 速查
+- 图文版用户使用操作手册：[PDF 版本 (docs/SMS-Lab-v1.2.0-用户使用操作手册.pdf)](docs/SMS-Lab-v1.2.0-用户使用操作手册.pdf) / [Word 版本 (docs/SMS-Lab-v1.2.0-用户使用操作手册.docx)](docs/SMS-Lab-v1.2.0-用户使用操作手册.docx) — 含系统架构与协议时序图及 12 张真实控制台运行截图的详尽实操指南
+- [部署文档 (docs/DEPLOYMENT.md)](docs/DEPLOYMENT.md) — 离线发布包部署、Windows/Linux systemd/Nginx/Docker/RHEL 7/8/9 部署与 30,000+ PDU 调优指南
+- [升级指南 (docs/UPGRADE.md)](docs/UPGRADE.md) — `v1.0.0 / v1.1.0 → v1.2.0` 行为变更评估、SQLite 自动迁移清单、在线备份、平滑升级与秒级回滚 SOP
+- [运维文档 (docs/OPERATIONS.md)](docs/OPERATIONS.md) — 有界内存模型、多核 Worker 发压/挡板隔离架构、Prometheus `/metrics` 告警、SQLite 热备份、3 万级 PDU 调优及三大运营商错误码 SOP
+- [版本发布说明 (RELEASE_NOTES.md)](RELEASE_NOTES.md) — `v1.2.0` 封版能力清单、实测性能基准、关键缺陷修复汇总与产物校验指引
+- [更新日志 (CHANGELOG.md)](CHANGELOG.md) — `v1.2.0`、`v1.1.0` 与 `v1.0.0` 完整变更记录
 
 ---
 

@@ -6,6 +6,7 @@ import {
   SequenceGenerator,
 } from '../codec-helper.js';
 import {
+  WaiterQueue,
   composeSrcId,
   normalizeDestPhone,
   type DeliveryReportEvent,
@@ -275,7 +276,6 @@ interface PendingSgipSubmit {
   sentAtMs: number;
   resolve: (ack: SubmitAck) => void;
   reject: (err: Error) => void;
-  timer: NodeJS.Timeout;
 }
 
 export class SgipClient implements ISmsClient {
@@ -288,11 +288,13 @@ export class SgipClient implements ISmsClient {
   private connected = false;
   private manuallyClosed = false;
   private reconnectTimer: NodeJS.Timeout | null = null;
+  private timeoutSweepTimer: NodeJS.Timeout | null = null;
   private reconnectAttempts = 0;
 
   private readonly pendingSubmits = new Map<string, PendingSgipSubmit>();
-  private readonly windowWaiters: Array<() => void> = [];
+  private readonly windowWaiters = new WaiterQueue();
   private windowReserved = 0;
+  private readonly submitTimeoutMs = 15_000;
   private bindWaiter: {
     seqKey: string;
     resolve: () => void;
@@ -323,6 +325,41 @@ export class SgipClient implements ISmsClient {
 
   getWindowSize(): number {
     return Math.max(1, this.config.windowSize || 32);
+  }
+
+  cork(): void {
+    if (this.socket && !this.socket.destroyed) {
+      this.socket.cork();
+    }
+  }
+
+  uncork(): void {
+    if (this.socket && !this.socket.destroyed) {
+      this.socket.uncork();
+    }
+  }
+
+  private startTimeoutSweep(): void {
+    this.stopTimeoutSweep();
+    this.timeoutSweepTimer = setInterval(() => {
+      if (this.pendingSubmits.size === 0) return;
+      const now = performance.now();
+      for (const [k, req] of this.pendingSubmits) {
+        if (now - req.sentAtMs >= this.submitTimeoutMs) {
+          this.pendingSubmits.delete(k);
+          this.notifyWindowWaiter();
+          req.reject(new Error(`SGIP SUBMIT_RESP timeout (seq=${k})`));
+        }
+      }
+    }, 500);
+    this.timeoutSweepTimer.unref?.();
+  }
+
+  private stopTimeoutSweep(): void {
+    if (this.timeoutSweepTimer) {
+      clearInterval(this.timeoutSweepTimer);
+      this.timeoutSweepTimer = null;
+    }
   }
 
   private reportDispatchFn: ((e: DeliveryReportEvent) => void) | null = null;
@@ -417,6 +454,7 @@ export class SgipClient implements ISmsClient {
             settled = true;
             this.connected = true;
             this.reconnectAttempts = 0;
+            this.startTimeoutSweep();
             resolve();
           },
           reject: (err) => failEarly(err),
@@ -435,13 +473,15 @@ export class SgipClient implements ISmsClient {
 
       socket.on('data', (chunk) => {
         if (this.socket !== socket) return;
+        if (!socket.destroyed) socket.cork();
         try {
-          const frames = this.parser.push(chunk);
-          for (const frame of frames) {
+          this.parser.pushInto(chunk, (frame) => {
             this.handleFrame(frame);
-          }
+          });
         } catch (err) {
           socket.destroy(err instanceof Error ? err : new Error(String(err)));
+        } finally {
+          if (!socket.destroyed) socket.uncork();
         }
       });
 
@@ -449,6 +489,7 @@ export class SgipClient implements ISmsClient {
         if (this.socket !== socket) return;
         const wasConnected = this.connected;
         this.connected = false;
+        this.stopTimeoutSweep();
         if (this.bindWaiter) {
           clearTimeout(this.bindWaiter.timer);
           const bw = this.bindWaiter;
@@ -456,7 +497,6 @@ export class SgipClient implements ISmsClient {
           bw.reject(new Error('SGIP socket closed during BIND'));
         }
         for (const [k, req] of this.pendingSubmits) {
-          clearTimeout(req.timer);
           req.reject(new Error('SGIP socket closed before SUBMIT_RESP'));
           this.pendingSubmits.delete(k);
         }
@@ -501,14 +541,16 @@ export class SgipClient implements ISmsClient {
   }
 
   private handleFrame(frame: Buffer): void {
-    this.onPacket?.({
-      protocol: 'sgip12',
-      channelId: this.channelId,
-      channelName: this.config.name,
-      direction: 'inbound',
-      source: 'client',
-      frame,
-    });
+    if (this.onPacket) {
+      this.onPacket({
+        protocol: 'sgip12',
+        channelId: this.channelId,
+        channelName: this.config.name,
+        direction: 'inbound',
+        source: 'client',
+        frame: Buffer.from(frame),
+      });
+    }
 
     const header = decodeSgipHeader(frame);
     const seqKey = sgipSeqToKey(header.seq);
@@ -532,7 +574,6 @@ export class SgipClient implements ISmsClient {
         const resp = decodeSgipResultResp(frame);
         const pending = this.pendingSubmits.get(seqKey);
         if (pending) {
-          clearTimeout(pending.timer);
           this.pendingSubmits.delete(seqKey);
           this.notifyWindowWaiter();
           pending.resolve({
@@ -573,9 +614,7 @@ export class SgipClient implements ISmsClient {
   }
 
   private drainWindowWaiters(): void {
-    while (this.windowWaiters.length > 0) {
-      this.windowWaiters.shift()?.();
-    }
+    this.windowWaiters.drain();
   }
 
   async submit(input: SubmitSegmentInput): Promise<SubmitAck> {
@@ -622,17 +661,17 @@ export class SgipClient implements ISmsClient {
         tpUdhi: input.tpUdhi,
         messageCoding: input.msgFmt,
         messageType: 0,
-        messageContent: Buffer.from(input.payloadBytes),
+        messageContent: Buffer.isBuffer(input.payloadBytes)
+          ? input.payloadBytes
+          : Buffer.from(
+              input.payloadBytes.buffer,
+              input.payloadBytes.byteOffset,
+              input.payloadBytes.byteLength
+            ),
         reserve: '',
       });
 
       return await new Promise<SubmitAck>((resolve, reject) => {
-        const timer = setTimeout(() => {
-          this.pendingSubmits.delete(seqKey);
-          this.notifyWindowWaiter();
-          reject(new Error(`SGIP SUBMIT_RESP timeout (seq=${seqKey})`));
-        }, 15_000);
-
         this.windowReserved = Math.max(0, this.windowReserved - 1);
         transferredToPending = true;
         this.pendingSubmits.set(seqKey, {
@@ -640,13 +679,11 @@ export class SgipClient implements ISmsClient {
           sentAtMs: performance.now(),
           resolve,
           reject,
-          timer,
         });
 
         try {
           this.sendFrame(pkt);
         } catch (err) {
-          clearTimeout(timer);
           this.pendingSubmits.delete(seqKey);
           this.notifyWindowWaiter();
           reject(err instanceof Error ? err : new Error(String(err)));
@@ -662,6 +699,7 @@ export class SgipClient implements ISmsClient {
 
   async disconnect(): Promise<void> {
     this.manuallyClosed = true;
+    this.stopTimeoutSweep();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;

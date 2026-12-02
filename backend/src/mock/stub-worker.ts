@@ -78,7 +78,7 @@ const pushStats = () => {
   });
 };
 
-const statsTimer = setInterval(pushStats, 250);
+const statsTimer = setInterval(pushStats, 150);
 statsTimer.unref();
 
 // Serialize async RPC operations so start/stop/updateConfig never interleave

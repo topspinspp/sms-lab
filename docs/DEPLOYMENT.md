@@ -1,8 +1,8 @@
-# SMS-Lab 部署文档 (`v1.1.0`)
+# SMS-Lab 部署文档 (`v1.2.0`)
 
-本文档说明如何在 **离线发布包**、**Windows 服务器**、**Linux (systemd)**、**Nginx 反向代理** 以及 **Docker 容器** 环境中构建与部署 SMS-Lab（包含 **全功能压测平台模式** 与 **纯运营商挡板 / 多核 Worker 隔离模式**），并给出对接真实三大运营商网关时的网络与防火墙配置规范。
+本文档说明如何在 **离线发布包**、**Windows 服务器**、**Linux (systemd / RHEL 7/8/9)**、**Nginx 反向代理** 以及 **Docker 容器** 环境中构建与部署 SMS-Lab（包含 **全功能多核并行压测模式** 与 **纯运营商挡板 / 多核 Worker 隔离模式**），并给出对接真实三大运营商网关时的网络与防火墙配置规范。
 
-> 若您正在从 `v1.0.0` 升级至 `v1.1.0`，请先阅读 [升级指南 (UPGRADE.md)](UPGRADE.md)。
+> 若您正在从 `v1.0.0` / `v1.1.0` 升级至 `v1.2.0`，请先阅读 [升级指南 (UPGRADE.md)](UPGRADE.md)。
 
 ---
 
@@ -55,7 +55,7 @@
 | `SMS_LAB_DB_PATH` | `<工作目录>/backend/data/sms-lab.db` | SQLite 数据库文件路径；设为 `:memory:` 时使用纯内存模式（重启不保留数据） |
 | `SMS_LAB_MOCK_HOST` | `0.0.0.0` | 覆盖全部运营商挡板默认监听网卡地址（如设为 `127.0.0.1` 仅限本机） |
 | `SMS_LAB_MODE` / `--stub-only` | `full` | 设为 `stub` 或传入 `--stub-only` 以纯运营商挡板模式运行（`/api/health` 返回 `"mode":"stub"`） |
-| `SMS_LAB_STUB_WORKERS` / `--stub-workers` | `false` | 设为 `1`/`true` 或传入 `--stub-workers` 将每个协议挡板隔离至独立 Node.js `worker_threads` 线程，充分发挥多核 CPU 支撑万级 TPS 外部压测 |
+| `SMS_LAB_STUB_WORKERS` / `--no-stub-workers` | `1`（默认开启） | 自 `v1.2.0` 起默认开启每实例独立 `worker_threads` 线程隔离以充分发挥多核 CPU；如需回退单进程模式，设置 `SMS_LAB_STUB_WORKERS=0` 或传入 `--no-stub-workers` |
 
 ---
 
@@ -66,7 +66,7 @@
 ### 3.1 打包生成发布包（在构建机执行）
 
 ```bash
-# 全量构建 + 运行全量 8 套后端测试 + 生成 release/sms-lab-v1.1.0.tar.gz、.zip 及 SHA256SUMS.txt
+# 全量构建 + 运行全量 8 套后端测试 + 生成 release/sms-lab-v1.2.0.tar.gz、.zip 及 SHA256SUMS.txt
 npm run release
 ```
 
@@ -76,23 +76,22 @@ npm run release
 # 1. 校验压缩包 SHA-256
 sha256sum -c SHA256SUMS.txt
 
-# 2. 解压至部署目录并启动（start.sh 已带可执行权限并支持透传 CLI 参数）
-tar -xzf sms-lab-v1.1.0.tar.gz -C /opt
-cd /opt/sms-lab-v1.1.0
+# 2. 解压至部署目录并启动（start.sh 默认开启 Worker 隔离并自动校验 Node 版本）
+tar -xzf sms-lab-v1.2.0.tar.gz -C /opt
+cd /opt/sms-lab-v1.2.0
 
-# 3. 常规启动
+# 3. 常规启动（已默认开启 SMS_LAB_STUB_WORKERS=1）
 PORT=3100 ./start.sh
-
-# 或纯挡板 + 多核 Worker 隔离模式启动
-SMS_LAB_MODE=stub SMS_LAB_STUB_WORKERS=1 PORT=3100 ./start.sh
-# 也可直接透传参数：./start.sh --stub-only --stub-workers
+# 或使用高性能入口 / 纯挡板模式
+PORT=3100 ./start-high-perf.sh
+./start.sh --stub-only
 ```
 
 ### 3.3 Windows 离线解压启动
 
-1. 验证哈希：`Get-FileHash sms-lab-v1.1.0.zip -Algorithm SHA256` 并对照 `SHA256SUMS.txt`。
-2. 解压 `sms-lab-v1.1.0.zip` 至如 `C:\opt\sms-lab-v1.1.0\`。
-3. 双击 **`start.bat`**，或在 PowerShell 中运行 **`.\start.ps1`**（支持透传参数如 `.\start.ps1 --stub-only --stub-workers`）即可在 `http://127.0.0.1:3100` 启动服务。
+1. 验证哈希：`Get-FileHash sms-lab-v1.2.0.zip -Algorithm SHA256` 并对照 `SHA256SUMS.txt`。
+2. 解压 `sms-lab-v1.2.0.zip` 至如 `C:\opt\sms-lab-v1.2.0\`。
+3. 双击 **`start.bat`**，或在 PowerShell 中运行 **`.\start.ps1`**（支持透传参数如 `.\start.ps1 --stub-only` 或 `--no-stub-workers`）即可在 `http://127.0.0.1:3100` 启动服务。
 
 ---
 
@@ -279,7 +278,7 @@ node backend/dist/index.js --stub-only --stub-workers
 ```bash
 # 1. 健康探针与版本核验
 curl -s http://127.0.0.1:3100/api/health
-# 预期返回: {"ok":true,"version":"1.1.0","mode":"full",...,"mockGateways":[{"id":"mock-cmpp2","protocol":"cmpp2","running":true,"host":"0.0.0.0","port":7890},...]}
+# 预期返回: {"ok":true,"version":"1.2.0","mode":"full",...,"mockGateways":[{"id":"mock-cmpp2","protocol":"cmpp2","running":true,"host":"0.0.0.0","port":7890},...]}
 
 # 2. 验证挡板监控遥测与 Prometheus 指标端点
 curl -sf http://127.0.0.1:3100/api/stub/telemetry | head -c 240
@@ -295,3 +294,65 @@ curl -s -X POST http://127.0.0.1:3100/api/codec/preview \
 ```
 
 最后打开浏览器访问控制台，进入 **「场景实验室」**，对内置 4 个通道逐一点击 **「一键全场景合规验收」**，确认全场景模板均返回 `PASS`，即表示平台可正式投入使用。
+
+---
+
+## 10. Linux RHEL 7 / 8 / 9 兼容性与 30,000+ PDU/s 高并发部署指南
+
+SMS-Lab 后端仅依赖纯 JavaScript 运行时依赖（`express` / `ws` / `zod` / `iconv-lite`）以及 Node.js 原生内置模块（`node:sqlite` / `node:worker_threads` / `node:net`），**零原生 C++ Addon 编译依赖**，但不同 RHEL 大版本的 `glibc` 版本对 Node.js 22.13+/24+ 运行方式有明确差异：
+
+### 10.1 RHEL 7 / 8 / 9 兼容矩阵
+
+| 操作系统 | 系统 `glibc` | 推荐运行方式 | 注意事项 |
+| :--- | :--- | :--- | :--- |
+| **RHEL 9 / Rocky 9 / Alma 9** | `glibc 2.34` | 直接运行官方 Node.js 22.13+ / 24+ 或 Podman/Docker | 原生完美支持 `start-high-perf.sh` 与离线压缩包 |
+| **RHEL 8 / Rocky 8 / CentOS Stream 8** | `glibc 2.28` | 直接运行官方 Node.js 22.13+ / 24+ 或 Podman/Docker | 满足官方 Node.js 22+/24+ 最低 `glibc 2.28` 要求 |
+| **RHEL 7 / CentOS 7** | `glibc 2.17` | **首选 Docker 容器 (`--network host`)**；无容器环境使用 Node 22 `linux-x64-glibc-217` 社区构建 | 官方 Node 22+ 二进制会报 `GLIBC_2.28 not found`；Docker 镜像内自带独立 glibc，可直接在 RHEL 7 (Kernel 3.10+) 无痛运行 |
+
+> **RHEL 7 容器化高并发启动示例（推荐 `--network host` 避免 NAT 损耗）**：
+> ```bash
+> docker run -d --name sms-lab --restart unless-stopped \
+>   --network host \
+>   --ulimit nofile=65535:65535 \
+>   -e SMS_LAB_STUB_WORKERS=1 \
+>   -e SMS_LAB_DB_PATH=/app/backend/data/sms-lab.db \
+>   -v /opt/sms-lab/data:/app/backend/data \
+>   sms-lab:latest
+> ```
+> **RHEL 7 非容器宿主机方案**：从 `https://unofficial-builds.nodejs.org/download/release/` 下载 `node-v22.x.x-linux-x64-glibc-217.tar.xz` 解压加入 `PATH`，即可直接执行 `./start-high-perf.sh`。
+
+### 10.2 RHEL 7 / 8 / 9 防火墙 (`firewalld`) 与 SELinux
+
+```bash
+# 1. 放行控制台与四大运营商协议端口（含 SGIP 反向回调端口 8802）
+sudo firewall-cmd --permanent --add-port=3100/tcp
+sudo firewall-cmd --permanent --add-port=7890-7891/tcp
+sudo firewall-cmd --permanent --add-port=8801-8802/tcp
+sudo firewall-cmd --permanent --add-port=8890/tcp
+sudo firewall-cmd --reload
+
+# 2. 若通过 Nginx 反向代理且启用了 SELinux Enforcing，放行 httpd 转发本地端口
+sudo setsebool -P httpd_can_network_connect 1
+```
+
+### 10.3 30,000+ PDU/s 系统内核与 `systemd` 调优
+
+```bash
+# /etc/sysctl.d/99-sms-lab.conf
+net.core.somaxconn = 4096
+net.core.netdev_max_backlog = 16384
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
+net.ipv4.tcp_max_syn_backlog = 8192
+net.ipv4.tcp_tw_reuse = 1
+net.ipv4.ip_local_port_range = 10240 65000
+```
+
+执行 `sudo sysctl --system` 生效，并在 `systemd` 服务单元的 `[Service]` 中确保配置：
+
+```ini
+LimitNOFILE=65535
+Environment=SMS_LAB_STUB_WORKERS=1
+```
+
+在 Web 控制台 **「压测编排」** 中开启 **「关闭抓包 (高速)」**（或按比例抽样 `1/1000`），将 **「发压多核并行引擎」** 设为 `自动` 或 `4~8 核并行 Worker`，每通道连接数设为 `4~8`、滑动窗口设为 `256~512`，同时在 **「运营商挡板」** 开启 **「一键高速挡板模式」** 并将模拟延迟设为 `0ms`，即可稳定冲击 **30,000+ PDU/s**。

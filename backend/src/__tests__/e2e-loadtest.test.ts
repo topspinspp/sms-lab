@@ -556,4 +556,195 @@ describe('End-to-End 3-Carrier Protocol & Load Test Integration', () => {
       await new Promise<void>((resolve) => hookServer.close(() => resolve()));
     }
   });
+
+  it('7. Preserves accurate PDU pacing for multi-part SMS regardless of stub performanceMode', async () => {
+    const runPduCase = async (perfEnabled: boolean) => {
+      await fetch(`${baseUrl}/api/stub/performance-mode`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: perfEnabled }),
+      });
+
+      const startRes = await fetch(`${baseUrl}/api/load-tests/start`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: `多片PDU精准控速(perf=${perfEnabled})`,
+          channelIds: ['ch-mock-cmpp2'],
+          loadMode: 'constant',
+          rateLimitUnit: 'pdu',
+          targetQps: 300,
+          durationSec: 2,
+          connectionsPerChannel: 2,
+          windowSize: 64,
+          encodingMode: 'auto',
+          udhMode: '6byte',
+          phoneMode: 'sequence',
+          phonePrefix: '1380013',
+          scenarios: [{ templateId: 'tpl-long-marketing', weight: 1 }],
+          enableReportTracking: false,
+          drainTimeoutSec: 1,
+        }),
+      });
+      assert.equal(startRes.status, 201);
+      const run = (await startRes.json()) as { id: string };
+
+      for (let i = 0; i < 40; i++) {
+        await new Promise((r) => setTimeout(r, 150));
+        const act = (await (await fetch(`${baseUrl}/api/load-tests/active`)).json()) as {
+          running: boolean;
+        };
+        if (!act.running) break;
+      }
+
+      const detailRes = await fetch(`${baseUrl}/api/load-tests/${run.id}`);
+      const detail = (await detailRes.json()) as {
+        run: {
+          summary: {
+            rateLimitUnit?: string;
+            totalPduSent: number;
+            totalLogicalSent: number;
+            elapsedMs: number;
+          };
+        };
+      };
+      return detail.run.summary;
+    };
+
+    try {
+      const perfOff = await runPduCase(false);
+      const perfOn = await runPduCase(true);
+
+      for (const s of [perfOff, perfOn]) {
+        assert.equal(s.rateLimitUnit, 'pdu');
+        // Multi-part template sends > 1 PDU per logical SMS
+        assert.ok(s.totalPduSent > s.totalLogicalSent, 'Expected multi-part SMS PDU > logical');
+        // At 300 PDU/s over 2s, totalPduSent should stay close to ~600 (not collapse from dropped tokens)
+        assert.ok(
+          s.totalPduSent >= 420 && s.totalPduSent <= 800,
+          `Expected totalPduSent near 600 for 300 PDU/s * 2s, got ${s.totalPduSent} (logical=${s.totalLogicalSent})`
+        );
+      }
+    } finally {
+      await fetch(`${baseUrl}/api/stub/performance-mode`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: false }),
+      }).catch(() => {});
+    }
+  });
+
+  it('8. Supports client packetCaptureMode off/sample and multi-worker parallel load execution', async () => {
+    try {
+      // Enable stub performanceMode so only client packets could enter packetCapture
+      await fetch(`${baseUrl}/api/stub/performance-mode`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: true }),
+      });
+      await fetch(`${baseUrl}/api/packets`, { method: 'DELETE' });
+
+      // 8a. packetCaptureMode='off' with 2 parallel workers across CMPP2 + SGIP12 + SMGP3
+      const offRes = await fetch(`${baseUrl}/api/load-tests/start`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: '多核Worker关闭抓包验证',
+          channelIds: ['ch-mock-cmpp2', 'ch-mock-sgip12', 'ch-mock-smgp3'],
+          loadMode: 'fixed_count',
+          rateLimitUnit: 'pdu',
+          targetQps: 400,
+          totalMessages: 80,
+          durationSec: 10,
+          connectionsPerChannel: 2,
+          windowSize: 64,
+          encodingMode: 'auto',
+          udhMode: '6byte',
+          phoneMode: 'sequence',
+          phonePrefix: '1380013',
+          scenarios: [{ templateId: 'tpl-normal-otp', weight: 1 }],
+          enableReportTracking: true,
+          drainTimeoutSec: 2,
+          packetCaptureMode: 'off',
+          loadWorkers: 2,
+        }),
+      });
+      assert.equal(offRes.status, 201);
+      const offRun = (await offRes.json()) as { id: string };
+
+      for (let i = 0; i < 40; i++) {
+        await new Promise((r) => setTimeout(r, 150));
+        const act = (await (await fetch(`${baseUrl}/api/load-tests/active`)).json()) as {
+          running: boolean;
+        };
+        if (!act.running) break;
+      }
+
+      const offDetail = (await (await fetch(`${baseUrl}/api/load-tests/${offRun.id}`)).json()) as {
+        run: {
+          status: string;
+          summary: {
+            totalPduSent: number;
+            totalPduSuccess: number;
+            totalReportsDelivered: number;
+          };
+        };
+      };
+      assert.equal(offDetail.run.status, 'completed');
+      assert.equal(offDetail.run.summary.totalPduSent, 80);
+      assert.equal(offDetail.run.summary.totalPduSuccess, 80);
+      assert.ok(
+        offDetail.run.summary.totalReportsDelivered >= 70,
+        `Expected async reports delivered across workers, got ${offDetail.run.summary.totalReportsDelivered}`
+      );
+
+      const pktsAfterOff = (await (await fetch(`${baseUrl}/api/packets?limit=100`)).json()) as unknown[];
+      assert.equal(pktsAfterOff.length, 0, 'Expected zero captured packets when packetCaptureMode=off');
+
+      // 8b. packetCaptureMode='sample' (1/20) captures a small sampled subset
+      const sampleRes = await fetch(`${baseUrl}/api/load-tests/start`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: '抽样抓包验证',
+          channelIds: ['ch-mock-cmpp2'],
+          loadMode: 'fixed_count',
+          targetQps: 400,
+          totalMessages: 50,
+          durationSec: 10,
+          connectionsPerChannel: 1,
+          windowSize: 64,
+          encodingMode: 'auto',
+          udhMode: '6byte',
+          phoneMode: 'sequence',
+          phonePrefix: '1380013',
+          scenarios: [{ templateId: 'tpl-normal-otp', weight: 1 }],
+          enableReportTracking: true,
+          drainTimeoutSec: 2,
+          packetCaptureMode: 'sample',
+          packetSampleRate: 20,
+          loadWorkers: 1,
+        }),
+      });
+      assert.equal(sampleRes.status, 201);
+      for (let i = 0; i < 40; i++) {
+        await new Promise((r) => setTimeout(r, 150));
+        const act = (await (await fetch(`${baseUrl}/api/load-tests/active`)).json()) as {
+          running: boolean;
+        };
+        if (!act.running) break;
+      }
+      const pktsAfterSample = (await (await fetch(`${baseUrl}/api/packets?limit=200`)).json()) as unknown[];
+      assert.ok(
+        pktsAfterSample.length >= 1 && pktsAfterSample.length <= 25,
+        `Expected sampled packet count in [1..25], got ${pktsAfterSample.length}`
+      );
+    } finally {
+      await fetch(`${baseUrl}/api/stub/performance-mode`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: false }),
+      }).catch(() => {});
+    }
+  });
 });
