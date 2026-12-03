@@ -351,9 +351,11 @@ export function LoadTestConfigPage({
     setName(cfg.name);
     const validIds =
       channels.length > 0
-        ? cfg.channelIds.filter((id) => channels.some((c) => c.id === id))
+        ? cfg.channelIds.filter((id) =>
+            channels.some((c) => c.id === id && c.enabled !== false)
+          )
         : cfg.channelIds;
-    setSelectedChannels(validIds);
+    setSelectedChannels(Array.from(new Set(validIds)));
     setLoadMode(cfg.loadMode);
     setRateLimitUnit(cfg.rateLimitUnit ?? 'logical');
     setBatchPhonesPerSubmit(cfg.batchPhonesPerSubmit ?? 1);
@@ -407,6 +409,17 @@ export function LoadTestConfigPage({
   useEffect(() => {
     api.listPlans().then(setPlans).catch(() => {});
   }, []);
+
+  // Reconcile selectedChannels whenever channels change (prune disabled or deleted channels)
+  useEffect(() => {
+    if (channels.length === 0) return;
+    setSelectedChannels((prev) => {
+      const next = prev.filter((id) =>
+        channels.some((c) => c.id === id && c.enabled !== false)
+      );
+      return next.length === prev.length ? prev : next;
+    });
+  }, [channels]);
 
   useEffect(() => {
     if (prefillConfig) {
@@ -546,7 +559,7 @@ export function LoadTestConfigPage({
       const updated = await api.listPlans();
       setPlans(updated);
       setSelectedPlanId(saved.id);
-      setPlanNameInput('');
+      setPlanNameInput(saved.name);
       pushToast('success', `压测方案「${saved.name}」已保存`);
     } catch (err) {
       pushToast('error', err instanceof Error ? err.message : String(err));
@@ -716,24 +729,28 @@ export function LoadTestConfigPage({
               const checked = isEnabled && selectedChannels.includes(ch.id);
               const meta = PROTOCOL_META[ch.protocol];
               return (
-                <label
+                <div
                   key={ch.id}
-                  className={`flex items-center justify-between rounded-[6px] border px-3.5 py-2.5 transition-colors ${
+                  className={`flex items-center justify-between gap-2 rounded-[6px] border px-3.5 py-2.5 transition-colors ${
                     !isEnabled
-                      ? 'cursor-not-allowed border-line bg-bench/40 opacity-55'
+                      ? 'border-line bg-bench/40 opacity-55'
                       : checked
-                        ? 'cursor-pointer border-brand bg-brand/8'
-                        : 'cursor-pointer border-line bg-bench/70 hover:border-line-strong hover:bg-hover'
+                        ? 'border-brand bg-brand/8'
+                        : 'border-line bg-bench/70 hover:border-line-strong hover:bg-hover'
                   }`}
                   style={{ borderLeftWidth: '3px', borderLeftColor: meta.color }}
                 >
-                  <div className="flex min-w-0 items-center gap-3">
+                  <label
+                    className={`flex min-w-0 flex-1 items-center gap-3 ${
+                      isEnabled ? 'cursor-pointer' : 'cursor-not-allowed'
+                    }`}
+                  >
                     <input
                       type="checkbox"
                       checked={checked}
                       disabled={!isEnabled}
                       onChange={() => isEnabled && toggleChannel(ch.id)}
-                      className="h-4 w-4 accent-brand disabled:cursor-not-allowed"
+                      className="h-4 w-4 shrink-0 accent-brand disabled:cursor-not-allowed"
                     />
                     <div className="min-w-0">
                       <div className="flex items-center gap-1.5">
@@ -754,18 +771,16 @@ export function LoadTestConfigPage({
                         <span>默认 {ch.connections ?? 2} 连接</span>
                       </div>
                     </div>
-                  </div>
+                  </label>
                   <div className="flex shrink-0 items-center gap-2">
                     {checked && channelDispatchMode === 'weighted' && (
-                      <div
-                        className="flex items-center gap-1 text-xs text-ink-2"
-                        onClick={(e) => e.preventDefault()}
-                      >
+                      <div className="flex items-center gap-1 text-xs text-ink-2">
                         <span>权重</span>
                         <input
                           type="number"
                           min={1}
                           max={100}
+                          aria-label={`${ch.name} 流量权重`}
                           value={channelWeights[ch.id] ?? 1}
                           onChange={(e) =>
                             setChannelWeights((prev) => ({
@@ -779,7 +794,7 @@ export function LoadTestConfigPage({
                     )}
                     <ProtocolBadge protocol={ch.protocol} />
                   </div>
-                </label>
+                </div>
               );
             })}
           </div>

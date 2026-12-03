@@ -4,6 +4,32 @@
 
 ---
 
+## [1.3.1] - 2026-12-03 (补丁加固与 1 小时采样窗口 Release)
+
+### 新增与升级 (Added & Improved)
+- **监控图 1 小时（3,600 秒）采样窗口扩容与交互式多档切换**：
+  - 后端挡板遥测重构为 O(1) 环形缓冲区，默认保留 **3,600 秒（1 小时）**（支持 `SMS_LAB_TELEMETRY_WINDOW_SEC` 最高扩至 `86400`），`GET /api/stub/telemetry` 支持 `?windowSec=` 裁剪；`GET /api/load-tests/active` 从内存有界环零 DB 返回活跃任务最近 3,600 秒快照。
+  - 前端监控大盘、运营商挡板监控面板与历史报告回放统一接入 `TimeWindowSelector`（`1m / 5m / 15m / 30m / 1h` + `全部`），配备等比例无断崖保峰降采样（TPS 均值 / P95-P99 峰值保留）与 `mm:ss` 长窗口时间轴。
+
+### 深度代码审查修复与安全加固 (Fixed & Hardened)
+- **安全与鉴权闭环（P0）**：
+  - 为 `/metrics` 端点补齐 `SMS_LAB_AUTH_TOKEN` 校验（支持 `SMS_LAB_METRICS_PUBLIC=1` 显式放行），且 Prometheus 抓取传 `includeSnapshots: false` 彻底消除同步全表 SQLite 扫描与 `JSON.parse` 阻塞；
+  - 历史报告与抓包导出全面改用带 `Authorization: Bearer` 请求头的安全 `Blob` 下载，修复开启口令保护时导出 `401` 并杜绝 URL `?token=` 泄漏；
+  - 前端升级为 `'checking' | 'locked' | 'unlocked'` 三态门控消除启动 401 风暴，WebSocket 遇 `4401` 立即清 token、锁屏并终止无限重连循环，后端 `WsHub` 维护独立已认证集合。
+- **并发与协议稳定性（P1）**：
+  - 修复多核 Worker (`loadWorkers >= 2`) 下 `weighted` / `equal` 分流比例受连接数与 SGIP 单桶影响失真/倒挂的数学缺陷，按全局目标占比精确计算各 Worker QPS 权重与内部通道权重；
+  - CMPP / SGIP / SMGP 客户端与 SGIP 回调全部将 `socket.once('error')` 改为持久 `socket.on('error')` 防二次报错崩进程，`net.createConnection()` 后立即启动 8s 总超时覆盖 SYN 丢包与早关断；
+  - 修复 `disconnectChannel()` / `stopRun()` 启动期竞态与多核连接数反弹，全部 200 连接批量断连改为 `Promise.allSettled` 并发执行避免 80s 串行卡顿；Worker 内 200 连接改为 20 条/批并发建连；热路径消除 `dispatchRing` 与 `clients.filter` 高频分配。
+- **数据、前端与交互打磨（P2）**：
+  - SQLite 启用 `PRAGMA busy_timeout = 5000`，`pruneOldTestRuns()` 事务包裹、排除活跃任务并改为非阻塞 `PASSIVE` checkpoint，`appendAuditLog()` 改用 `id <= lastInsertRowid - 500`；审计日志仅在 `SMS_LAB_TRUST_PROXY=1` 时信任 `X-Forwarded-For` 并防 CRLF 注入，补全 `PUT /channels/:id` 审计与 `channelIds` 去重；修复 `report-exporter.ts` 大快照导出 `Math.max(...)` 潜在爆栈；
+  - 压测编排/一键体验/场景实验室全面自动剔除已停用/已删除幽灵通道；修复 `client.ts` `request()` 展开顺序、`App.tsx` O(1) 遥测尾部去重与 WS 在线免轮询、`MockGatewayPage` 免每秒二次重绘与三态 `混合监听` 展示、`DashboardPage` 速率输入框同步、`LoadTestConfigPage` `<label>` 嵌套与方案名保留。
+
+### 验证 (Verified)
+- 后端 **12 套 / 74 项测试全部通过**（新增 `/metrics` 鉴权校验与多核倒挂连接数 `4:1` 下 `1:4` 权重精确分流回归测试）。
+- Playwright Chromium **2 套 / 12 项全栈 E2E 全部通过**（新增大盘与挡板时间窗口点选切换及场景页禁用通道验证）。
+
+---
+
 ## [1.3.0] - 2026-12-03 (正式封版 Release)
 
 ### 新增 (Added)

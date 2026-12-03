@@ -206,6 +206,17 @@ export function MockGatewayPage({
 
   useEffect(() => {
     setDrafts((prev) => {
+      const prevKeys = Object.keys(prev);
+      let changed = prevKeys.length !== mocks.length;
+      if (!changed) {
+        for (const m of mocks) {
+          if (!prev[m.id ?? m.protocol]) {
+            changed = true;
+            break;
+          }
+        }
+      }
+      if (!changed) return prev;
       const next: Record<string, MockDraft> = {};
       for (const m of mocks) {
         const key = m.id ?? m.protocol;
@@ -523,6 +534,15 @@ export function MockGatewayPage({
   };
 
   const allPublic = mocks.length > 0 && mocks.every((m) => m.host === '0.0.0.0');
+  const allLocal = mocks.length > 0 && mocks.every((m) => m.host === '127.0.0.1');
+  const bindHostLabel =
+    mocks.length === 0
+      ? '读取中...'
+      : allPublic
+        ? '对外 0.0.0.0'
+        : allLocal
+          ? '本机 127.0.0.1'
+          : '混合监听';
   const allPerf = mocks.length > 0 && mocks.every((m) => Boolean(m.performanceMode));
 
   const handleTogglePerfAll = async () => {
@@ -562,15 +582,15 @@ export function MockGatewayPage({
             <div className="inline-flex h-8 items-center divide-x divide-line overflow-hidden rounded-[6px] border border-line-strong bg-bench">
               <span
                 className={`inline-flex h-full items-center gap-1.5 px-2.5 font-medium ${
-                  allPublic ? 'text-ok' : 'text-ink-2'
+                  allPublic ? 'text-ok' : allLocal ? 'text-ink-2' : 'text-warn'
                 }`}
               >
                 <span
                   className={`h-1.5 w-1.5 rounded-full ${
-                    allPublic ? 'bg-ok' : 'bg-ink-3'
+                    allPublic ? 'bg-ok' : allLocal ? 'bg-ink-3' : 'bg-warn'
                   }`}
                 />
-                <span>{allPublic ? '对外 0.0.0.0' : '本机 127.0.0.1'}</span>
+                <span>{bindHostLabel}</span>
               </span>
               <button
                 type="button"

@@ -107,12 +107,17 @@ export class SgipCallbackServer {
     }
     this.startPromise = new Promise<void>((resolve, reject) => {
       const srv = net.createServer((socket) => this.handleConnection(socket));
-      srv.once('error', (err) => {
+      const onStartError = (err: Error) => {
         this.startPromise = null;
         this.refCount = Math.max(0, this.refCount - 1);
         reject(err);
-      });
+      };
+      srv.once('error', onStartError);
       srv.listen(this.port, this.host, () => {
+        srv.off('error', onStartError);
+        srv.on('error', (err) => {
+          console.error(`[SGIP Callback Server ${this.host}:${this.port}]`, err.message);
+        });
         this.server = srv;
         this.startPromise = null;
         resolve();
@@ -433,34 +438,37 @@ export class SgipClient implements ISmsClient {
       const failEarly = (err: Error) => {
         if (!settled) {
           settled = true;
+          clearTimeout(connectTimer);
           reject(err);
         }
       };
 
-      socket.once('error', (err) => failEarly(err));
+      const connectTimer = setTimeout(() => {
+        if (!settled) {
+          this.bindWaiter = null;
+          failEarly(new Error('SGIP BIND timeout'));
+          socket.destroy();
+        }
+      }, 8000);
+      connectTimer.unref();
+
+      socket.on('error', (err) => failEarly(err));
 
       socket.once('connect', () => {
         const seq = this.nextSeq();
         const seqKey = sgipSeqToKey(seq);
-        const timer = setTimeout(() => {
-          if (this.bindWaiter?.seqKey === seqKey) {
-            this.bindWaiter = null;
-            failEarly(new Error('SGIP BIND timeout'));
-            socket.destroy();
-          }
-        }, 8000);
-
         this.bindWaiter = {
           seqKey,
           resolve: () => {
             settled = true;
+            clearTimeout(connectTimer);
             this.connected = true;
             this.reconnectAttempts = 0;
             this.startTimeoutSweep();
             resolve();
           },
           reject: (err) => failEarly(err),
-          timer,
+          timer: connectTimer,
         };
 
         const pkt = encodeSgipBind({
@@ -497,6 +505,8 @@ export class SgipClient implements ISmsClient {
           const bw = this.bindWaiter;
           this.bindWaiter = null;
           bw.reject(new Error('SGIP socket closed during BIND'));
+        } else {
+          failEarly(new Error('SGIP socket closed before BIND'));
         }
         for (const [k, req] of this.pendingSubmits) {
           req.reject(new Error('SGIP socket closed before SUBMIT_RESP'));

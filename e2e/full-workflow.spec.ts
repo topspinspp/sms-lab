@@ -58,6 +58,11 @@ test.describe.serial('P2: Advanced UI Interactions, Safety Guards & Regression S
     expect(toastBox).toBeTruthy();
     expect(toastBox!.y).toBeLessThan(200);
 
+    // Verify ScenarioLab disables the disabled channel option in its selector
+    await page.locator('nav[aria-label="主导航"] button', { hasText: '场景实验室' }).click();
+    const disabledOpt = page.locator('option', { hasText: 'E2E 50连接通道' });
+    await expect(disabledOpt).toBeDisabled();
+
     // Re-enable and clean up temporary channel
     await page.locator('nav[aria-label="主导航"] button', { hasText: '通道管理' }).click();
     const rowAgain = page.locator('tbody tr', { hasText: 'E2E 50连接通道' });
@@ -122,7 +127,7 @@ test.describe.serial('P2: Advanced UI Interactions, Safety Guards & Regression S
           windowSize: 16,
           enableReportTracking: true,
           drainTimeoutSec: 1,
-          scenarios: [{ templateId: 'tpl-verify-code', weight: 1 }],
+          scenarios: [{ templateId: 'tpl-normal-otp', weight: 1 }],
         },
       });
       expect(startRes.status()).toBe(201);
@@ -161,6 +166,22 @@ test.describe.serial('P2: Advanced UI Interactions, Safety Guards & Regression S
     await page.locator('tbody tr').first().click();
     await page.keyboard.press('ArrowDown');
     await expect(page.getByText('协议字段解码树')).toBeVisible();
+
+    // Verify interactive time-window selectors on both Dashboard & Stub Monitor
+    await page.goto('/#dashboard');
+    const dashWinGroup = page.getByRole('group', { name: '压测监控采样时间窗口' });
+    await expect(dashWinGroup).toBeVisible();
+    await dashWinGroup.getByRole('button', { name: '15m', exact: true }).click();
+    await dashWinGroup.getByRole('button', { name: '1h', exact: true }).click();
+    await dashWinGroup.getByRole('button', { name: '全部', exact: true }).click();
+
+    await page.goto('/#mock');
+    const stubWinGroup = page.getByRole('group', { name: '挡板监控采样时间窗口' });
+    await expect(stubWinGroup).toBeVisible();
+    await stubWinGroup.getByRole('button', { name: '1m', exact: true }).click();
+    await expect(page.getByText(/采样窗口 \d+s \/ 1m/)).toBeVisible();
+    await stubWinGroup.getByRole('button', { name: '1h', exact: true }).click();
+    await expect(page.getByText(/采样窗口 \d+s \/ 1h/)).toBeVisible();
 
     expect(pageErrors).toEqual([]);
   });

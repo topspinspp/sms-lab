@@ -24,6 +24,7 @@ export interface LoadWorkerInitData {
   workerId: number;
   config: LoadTestConfig;
   channelShards: LoadWorkerChannelShard[];
+  workerChannelWeights?: Record<string, number>;
   scenarios: Array<{ weight: number; content: string }>;
   seqStartOffset: number;
 }
@@ -82,6 +83,7 @@ interface ActivePool {
 }
 
 const PLACEHOLDER_RE = /\{(seq|rand6|time|phone)\}/;
+const WORKER_CONNECT_BATCH_SIZE = 20;
 
 function gcd(a: number, b: number): number {
   let x = Math.abs(Math.trunc(a));
@@ -96,18 +98,22 @@ function gcd(a: number, b: number): number {
 
 function buildWorkerDispatchRing(
   pools: ActivePool[],
-  config: LoadTestConfig
+  config: LoadTestConfig,
+  workerChannelWeights?: Record<string, number>
 ): ActivePool[] {
   const live = pools.filter((p) => p.clients.length > 0);
   if (live.length <= 1) return live;
   const mode = config.channelDispatchMode ?? 'equal';
-  if (mode === 'equal') return live;
+  if (!workerChannelWeights && mode === 'equal') return live;
 
-  const rawWeights = live.map((p) =>
-    mode === 'by_connections'
+  const rawWeights = live.map((p) => {
+    if (workerChannelWeights && workerChannelWeights[p.config.id] !== undefined) {
+      return Math.max(1, Math.round(workerChannelWeights[p.config.id]));
+    }
+    return mode === 'by_connections'
       ? Math.max(1, p.clients.length)
-      : Math.max(1, Math.min(100, Math.round(config.channelWeights?.[p.config.id] ?? 1)))
-  );
+      : Math.max(1, Math.min(100, Math.round(config.channelWeights?.[p.config.id] ?? 1)));
+  });
   let divisor = rawWeights[0];
   for (let i = 1; i < rawWeights.length; i++) {
     divisor = gcd(divisor, rawWeights[i]);
@@ -135,7 +141,7 @@ async function main() {
   if (!port) return;
 
   const init = workerData as LoadWorkerInitData;
-  const { workerId, config, channelShards, scenarios, seqStartOffset } = init;
+  const { workerId, config, channelShards, workerChannelWeights, scenarios, seqStartOffset } = init;
 
   const compiledScenarios: CompiledScenario[] = scenarios.map((s) => {
     const hasPlaceholders = PLACEHOLDER_RE.test(s.content);
@@ -279,7 +285,7 @@ async function main() {
   };
 
   const pools: ActivePool[] = [];
-  const connectTasks: Promise<void>[] = [];
+  const pendingConnects: ISmsClient[] = [];
 
   try {
     for (const shard of channelShards) {
@@ -344,17 +350,18 @@ async function main() {
           };
         }
         clients.push(client);
-        connectTasks.push(client.connect());
+        pendingConnects.push(client);
       }
     }
 
-    await Promise.all(connectTasks);
-  } catch (err) {
-    for (const p of pools) {
-      for (const c of p.clients) {
-        await c.disconnect().catch(() => {});
-      }
+    for (let offset = 0; offset < pendingConnects.length; offset += WORKER_CONNECT_BATCH_SIZE) {
+      const batch = pendingConnects.slice(offset, offset + WORKER_CONNECT_BATCH_SIZE);
+      await Promise.all(batch.map((c) => c.connect()));
     }
+  } catch (err) {
+    await Promise.allSettled(
+      pools.flatMap((p) => p.clients.map((c) => c.disconnect()))
+    );
     port.postMessage({
       type: 'error',
       workerId,
@@ -401,11 +408,24 @@ async function main() {
 
   const flushDelta = () => {
     const channelDeltas: WorkerChannelDelta[] = [];
+    const poolById = new Map<string, ActivePool>();
     for (const p of pools) {
-      const cd = channelDeltaMap.get(p.config.id)!;
-      const activeConns = p.clients.filter((c) => c.isConnected()).length;
-      const inFlight = p.clients.reduce((acc, c) => acc + c.getInFlight(), 0);
-      const windowCap = p.clients.reduce((acc, c) => acc + c.getWindowSize(), 0);
+      poolById.set(p.config.id, p);
+    }
+    for (const cd of channelDeltaMap.values()) {
+      const p = poolById.get(cd.channelId);
+      const activeConns = p ? p.clients.filter((c) => c.isConnected()).length : 0;
+      const inFlight = p ? p.clients.reduce((acc, c) => acc + c.getInFlight(), 0) : 0;
+      const windowCap = p ? p.clients.reduce((acc, c) => acc + c.getWindowSize(), 0) : 0;
+      const hasCounts =
+        cd.pduSent > 0 ||
+        cd.pduSuccess > 0 ||
+        cd.pduFailed > 0 ||
+        cd.logicalSent > 0 ||
+        cd.reportsReceived > 0 ||
+        cd.reportsDelivered > 0 ||
+        cd.reportsFailed > 0;
+      if (!p && !hasCounts) continue;
       channelDeltas.push({
         channelId: cd.channelId,
         pduSent: cd.pduSent,
@@ -524,6 +544,8 @@ async function main() {
 
   let seqCounter = 0;
   let poolRr = 0;
+  let dispatchRing = buildWorkerDispatchRing(pools, config, workerChannelWeights);
+  let lastPoolCount = pools.length;
   const inFlightDispatchPromises = new Set<Promise<void>>();
   const yieldTick = (qps: number) =>
     qps >= 500
@@ -556,14 +578,16 @@ async function main() {
         continue;
       }
 
-      let dispatchRing = buildWorkerDispatchRing(pools, config);
-      let lastPoolCount = pools.length;
+      if (pools.length !== lastPoolCount) {
+        dispatchRing = buildWorkerDispatchRing(pools, config, workerChannelWeights);
+        lastPoolCount = pools.length;
+      }
       for (const c of allClients) c.cork?.();
       try {
         let budget = granted;
         while (budget > 0 && !stopRequested && seqCounter < targetTotalMsgs) {
           if (pools.length !== lastPoolCount) {
-            dispatchRing = buildWorkerDispatchRing(pools, config);
+            dispatchRing = buildWorkerDispatchRing(pools, config, workerChannelWeights);
             lastPoolCount = pools.length;
           }
           if (dispatchRing.length === 0) {
@@ -726,11 +750,9 @@ async function main() {
   } finally {
     clearInterval(flushTimer);
     flushDelta();
-    for (const p of pools) {
-      for (const c of p.clients) {
-        await c.disconnect().catch(() => {});
-      }
-    }
+    await Promise.allSettled(
+      pools.flatMap((p) => p.clients.map((c) => c.disconnect()))
+    );
     port.postMessage({ type: 'done', workerId });
   }
 }

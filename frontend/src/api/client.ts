@@ -52,11 +52,16 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
     ? { Authorization: `Bearer ${token}` }
     : {};
   const res = await fetch(url, {
-    headers: { 'Content-Type': 'application/json', ...authHeaders, ...(init?.headers ?? {}) },
     ...init,
+    headers: {
+      'Content-Type': 'application/json',
+      ...authHeaders,
+      ...(init?.headers ?? {}),
+    },
   });
   if (!res.ok) {
     if (res.status === 401 && typeof window !== 'undefined') {
+      setStoredAuthToken('');
       window.dispatchEvent(new CustomEvent('sms-lab-auth-required'));
     }
     let msg = `HTTP ${res.status}`;
@@ -78,6 +83,35 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
     throw new Error(msg);
   }
   return res.json() as Promise<T>;
+}
+
+export async function downloadAuthenticated(
+  url: string,
+  fallbackFilename: string
+): Promise<void> {
+  const token = getStoredAuthToken();
+  const res = await fetch(url, {
+    headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+  });
+  if (!res.ok) {
+    if (res.status === 401 && typeof window !== 'undefined') {
+      setStoredAuthToken('');
+      window.dispatchEvent(new CustomEvent('sms-lab-auth-required'));
+    }
+    throw new Error(`导出失败 (HTTP ${res.status})`);
+  }
+  const blob = await res.blob();
+  const disp = res.headers.get('content-disposition') ?? '';
+  const match = disp.match(/filename\*?=(?:UTF-8''|")?([^";]+)/i);
+  const filename = match ? decodeURIComponent(match[1].replace(/"/g, '')) : fallbackFilename;
+  const objUrl = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = objUrl;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(objUrl), 1000);
 }
 
 export const api = {
@@ -200,6 +234,7 @@ export const api = {
       running: boolean;
       run: TestRunRecord | null;
       latestSnapshot: MetricsSnapshot | null;
+      snapshots?: MetricsSnapshot[];
     }>('/api/load-tests/active'),
   getActiveFailures: () => request<FailedSample[]>('/api/load-tests/active/failures'),
   startLoadTest: (config: LoadTestConfig) =>
@@ -320,7 +355,10 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ enabled }),
     }),
-  getStubTelemetry: () => request<StubTelemetrySnapshot>('/api/stub/telemetry'),
+  getStubTelemetry: (windowSec?: number) =>
+    request<StubTelemetrySnapshot>(
+      windowSec ? `/api/stub/telemetry?windowSec=${encodeURIComponent(windowSec)}` : '/api/stub/telemetry'
+    ),
   searchStubInbox: (params?: {
     protocol?: ProtocolType;
     phone?: string;
@@ -412,9 +450,9 @@ export const api = {
     }
     if (params?.command) qs.set('command', params.command);
     if (params?.q) qs.set('q', params.q);
-    const token = getStoredAuthToken();
-    if (token) qs.set('token', token);
     return `/api/packets/export?${qs.toString()}`;
   },
+  getRunExportUrl: (id: string, format: 'json' | 'csv' | 'html') =>
+    `/api/load-tests/${encodeURIComponent(id)}/export?format=${format}`,
   clearPackets: () => request<{ ok: boolean }>('/api/packets', { method: 'DELETE' }),
 };

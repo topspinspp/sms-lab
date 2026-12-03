@@ -65,10 +65,10 @@ export default function App() {
   const [activeTab, setActiveTabState] = useState<NavTab>(getInitialTab);
   const [themePref, setThemePref] = useState<ThemePreference>(getInitialThemePref);
   const [wsConnected, setWsConnected] = useState(false);
-  const [authLocked, setAuthLocked] = useState(false);
+  const [authState, setAuthState] = useState<'checking' | 'locked' | 'unlocked'>('checking');
   const [authInput, setAuthInput] = useState('');
   const [authError, setAuthError] = useState('');
-  const [authNonce, setAuthNonce] = useState(0);
+  const authLocked = authState === 'locked';
 
   const [channels, setChannels] = useState<ChannelConfig[]>([]);
   const [templates, setTemplates] = useState<SmsTemplate[]>([]);
@@ -151,7 +151,12 @@ export default function App() {
       api.listMockInbox().catch(() => []),
       api.listMoInbox().catch(() => []),
       api.listPackets({ limit: 150 }).catch(() => []),
-      api.getActiveLoadTest().catch(() => ({ running: false, run: null, latestSnapshot: null })),
+      api.getActiveLoadTest().catch(() => ({
+        running: false,
+        run: null,
+        latestSnapshot: null,
+        snapshots: undefined as MetricsSnapshot[] | undefined,
+      })),
       api.listRuns().catch(() => []),
       api.getStubTelemetry().catch(() => null),
     ]);
@@ -172,6 +177,23 @@ export default function App() {
     setActiveRun(act.run);
     setLatestHistoryRun(runs[0] ?? null);
 
+    if (act.snapshots && act.snapshots.length > 0) {
+      const incomingRunId = act.snapshots[0].runId;
+      setHistorySeries((prev) => {
+        const merged = new Map<number, MetricsSnapshot>();
+        for (const s of act.snapshots!) {
+          merged.set(s.elapsedMs, s);
+        }
+        if (prev.length > 0 && prev[0].runId === incomingRunId) {
+          for (const s of prev) {
+            merged.set(s.elapsedMs, s);
+          }
+        }
+        return Array.from(merged.values())
+          .sort((a, b) => a.elapsedMs - b.elapsedMs)
+          .slice(-3600);
+      });
+    }
     if (act.latestSnapshot) {
       setLatestSnapshot(act.latestSnapshot);
     } else if (runs[0]?.summary) {
@@ -181,10 +203,10 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (activeTab === 'mock') {
+    if (authState === 'unlocked' && activeTab === 'mock') {
       void refreshStubTelemetry();
     }
-  }, [activeTab, refreshStubTelemetry]);
+  }, [activeTab, authState, refreshStubTelemetry]);
 
   const handleLoadLastReport = useCallback(async (): Promise<boolean> => {
     if (!latestHistoryRun) return false;
@@ -202,19 +224,27 @@ export default function App() {
   }, [latestHistoryRun]);
 
   useEffect(() => {
+    let cancelled = false;
     const checkAuth = async () => {
       try {
         const st = await api.authStatus();
-        setAuthLocked(st.authRequired && !st.authenticated);
+        if (!cancelled) {
+          setAuthState(st.authRequired && !st.authenticated ? 'locked' : 'unlocked');
+        }
       } catch {
-        // ignore
+        if (!cancelled) {
+          setAuthState('unlocked');
+        }
       }
     };
     void checkAuth();
-    const onAuthRequired = () => setAuthLocked(true);
+    const onAuthRequired = () => setAuthState('locked');
     window.addEventListener('sms-lab-auth-required', onAuthRequired);
-    return () => window.removeEventListener('sms-lab-auth-required', onAuthRequired);
-  }, [authNonce]);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('sms-lab-auth-required', onAuthRequired);
+    };
+  }, []);
 
   const handleUnlockSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -223,10 +253,8 @@ export default function App() {
     try {
       const st = await api.authStatus();
       if (st.authenticated) {
-        setAuthLocked(false);
         setAuthInput('');
-        setAuthNonce((n) => n + 1);
-        void refreshStatic();
+        setAuthState('unlocked');
       } else {
         setStoredAuthToken('');
         setAuthError('口令无效，请核对服务端 SMS_LAB_AUTH_TOKEN 配置');
@@ -237,16 +265,21 @@ export default function App() {
   };
 
   useEffect(() => {
-    if (authLocked) return;
-    refreshStatic();
+    if (authState !== 'unlocked') return;
+    void refreshStatic();
+  }, [refreshStatic, authState]);
+
+  // Fallback HTTP polling only when WebSocket is disconnected
+  useEffect(() => {
+    if (authState !== 'unlocked' || wsConnected) return;
     const poll = setInterval(() => {
       api.listMocks().then(setMocks).catch(() => {});
     }, 3000);
     return () => clearInterval(poll);
-  }, [refreshStatic, authLocked]);
+  }, [authState, wsConnected]);
 
   useEffect(() => {
-    if (authLocked) return;
+    if (authState !== 'unlocked') return;
     let ws: WebSocket | null = null;
     let reconnectTimer: number | null = null;
     let disposed = false;
@@ -264,8 +297,13 @@ export default function App() {
         }
         hasConnectedOnce = true;
       };
-      ws.onclose = () => {
+      ws.onclose = (evt) => {
         setWsConnected(false);
+        if (evt.code === 4401) {
+          setStoredAuthToken('');
+          setAuthState('locked');
+          return;
+        }
         if (!disposed) {
           reconnectTimer = window.setTimeout(connectWs, 2000);
         }
@@ -280,12 +318,24 @@ export default function App() {
               if (prev.length > 0 && prev[0].runId !== snap.runId) {
                 return [snap];
               }
-              return [...prev.slice(-119), snap];
+              const last = prev[prev.length - 1];
+              if (last && last.elapsedMs === snap.elapsedMs) {
+                return [...prev.slice(0, -1), snap];
+              }
+              if (last && last.elapsedMs > snap.elapsedMs) {
+                return prev;
+              }
+              return [...prev.slice(-3599), snap];
             });
           } else if (msg.type === 'run_state') {
             const run = msg.payload as TestRunRecord;
             if (run.status === 'running' || run.status === 'draining') {
-              setActiveRun(run);
+              setActiveRun((prevRun) => {
+                if (prevRun?.id !== run.id && run.status === 'running') {
+                  setHistorySeries([]);
+                }
+                return run;
+              });
             } else {
               setActiveRun(null);
               setLatestHistoryRun(run);
@@ -322,11 +372,21 @@ export default function App() {
               if (wasReset) {
                 return { ...incoming, history: incoming.history };
               }
-              const seen = new Set(prevHist.map((pt) => pt.timestamp));
-              const appended = incoming.history.filter((pt) => !seen.has(pt.timestamp));
+              // O(1) tail timestamp comparison (timestamps are strictly monotonic)
+              const lastTs = prevHist.length > 0 ? prevHist[prevHist.length - 1].timestamp : '';
+              const appended = lastTs
+                ? incoming.history.filter((pt) => pt.timestamp > lastTs)
+                : incoming.history;
+              if (appended.length === 0) {
+                return { ...incoming, history: prevHist };
+              }
+              const nextHist =
+                prevHist.length + appended.length > 3600
+                  ? [...prevHist.slice(prevHist.length + appended.length - 3600), ...appended]
+                  : [...prevHist, ...appended];
               return {
                 ...incoming,
-                history: [...prevHist, ...appended].slice(-120),
+                history: nextHist,
               };
             });
           }
@@ -337,12 +397,12 @@ export default function App() {
     };
 
     connectWs();
-      return () => {
-        disposed = true;
-        if (reconnectTimer) clearTimeout(reconnectTimer);
-        ws?.close();
-      };
-    }, [refreshStatic, authLocked, authNonce]);
+    return () => {
+      disposed = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      ws?.close();
+    };
+  }, [refreshStatic, authState]);
 
   return (
     <ToastProvider>

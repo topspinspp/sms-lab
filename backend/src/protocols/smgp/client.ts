@@ -142,26 +142,29 @@ export class SmgpClient implements ISmsClient {
       const failEarly = (err: Error) => {
         if (!settled) {
           settled = true;
+          clearTimeout(connectTimer);
           reject(err);
         }
       };
 
-      socket.once('error', (err) => failEarly(err));
+      const connectTimer = setTimeout(() => {
+        if (!settled) {
+          this.loginWaiter = null;
+          failEarly(new Error('SMGP LOGIN timeout'));
+          socket.destroy();
+        }
+      }, 8000);
+      connectTimer.unref();
+
+      socket.on('error', (err) => failEarly(err));
 
       socket.once('connect', () => {
         const seq = this.seqGen.next();
-        const timer = setTimeout(() => {
-          if (this.loginWaiter?.seq === seq) {
-            this.loginWaiter = null;
-            failEarly(new Error('SMGP LOGIN timeout'));
-            socket.destroy();
-          }
-        }, 8000);
-
         this.loginWaiter = {
           seq,
           resolve: () => {
             settled = true;
+            clearTimeout(connectTimer);
             this.connected = true;
             this.reconnectAttempts = 0;
             this.startHeartbeat();
@@ -169,7 +172,7 @@ export class SmgpClient implements ISmsClient {
             resolve();
           },
           reject: (err) => failEarly(err),
-          timer,
+          timer: connectTimer,
         };
 
         const pkt = encodeSmgpLogin({
@@ -207,6 +210,8 @@ export class SmgpClient implements ISmsClient {
           const lw = this.loginWaiter;
           this.loginWaiter = null;
           lw.reject(new Error('SMGP socket closed during LOGIN'));
+        } else {
+          failEarly(new Error('SMGP socket closed before LOGIN'));
         }
         for (const [seq, req] of this.pendingSubmits) {
           req.reject(new Error('SMGP socket closed before SUBMIT_RESP'));

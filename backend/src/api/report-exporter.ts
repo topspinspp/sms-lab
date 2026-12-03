@@ -120,10 +120,13 @@ function buildSvgLineChart(snapshots: MetricsSnapshot[]): string {
   const innerW = width - padL - padR;
   const innerH = height - padT - padB;
 
-  const maxY = Math.max(
-    10,
-    ...snapshots.map((s) => Math.max(s.pduTps, s.respTps, s.targetQps))
-  );
+  let maxY = 10;
+  for (let i = 0; i < snapshots.length; i++) {
+    const s = snapshots[i];
+    if (s.pduTps > maxY) maxY = s.pduTps;
+    if (s.respTps > maxY) maxY = s.respTps;
+    if (s.targetQps > maxY) maxY = s.targetQps;
+  }
 
   const toPoints = (getter: (s: MetricsSnapshot) => number) =>
     snapshots

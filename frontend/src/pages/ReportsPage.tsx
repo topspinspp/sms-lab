@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { LoadTestConfig, MetricsSnapshot, TestRunRecord } from '@sms-lab/shared';
 import {
   Download,
@@ -20,8 +20,14 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { api } from '../api/client.ts';
+import { api, downloadAuthenticated } from '../api/client.ts';
 import { ProtocolBadge, RunStatusBadge } from '../components/StatusBadge.tsx';
+import {
+  downsampleSeries,
+  formatElapsedAxis,
+  TimeWindowSelector,
+  type TimeWindowSec,
+} from '../components/TimeWindowSelector.tsx';
 import { useToast } from '../components/Toast.tsx';
 
 interface CompareRow {
@@ -115,6 +121,7 @@ export function ReportsPage({
   const [runs, setRuns] = useState<TestRunRecord[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [compareIds, setCompareIds] = useState<string[]>([]);
+  const [replayWindowSec, setReplayWindowSec] = useState<TimeWindowSec>(0);
   const [detail, setDetail] = useState<{
     run: TestRunRecord;
     snapshots: MetricsSnapshot[];
@@ -123,7 +130,10 @@ export function ReportsPage({
   const loadRuns = async () => {
     const list = await api.listRuns().catch(() => []);
     setRuns(list);
-    if (list.length > 0 && (!selectedId || !list.some((r) => r.id === selectedId))) {
+    if (list.length === 0) {
+      setSelectedId(null);
+      setDetail(null);
+    } else if (!selectedId || !list.some((r) => r.id === selectedId)) {
       setSelectedId(list[0].id);
     }
     setCompareIds((prev) => prev.filter((id) => list.some((r) => r.id === id)));
@@ -134,6 +144,7 @@ export function ReportsPage({
   }, []);
 
   useEffect(() => {
+    setReplayWindowSec(0);
     if (!selectedId) {
       setDetail(null);
       return;
@@ -188,13 +199,31 @@ export function ReportsPage({
         ].filter((r): r is TestRunRecord => Boolean(r))
       : [];
 
-  const chartData =
-    detail?.snapshots.map((pt) => ({
+  const rawSnapshots = detail?.snapshots ?? [];
+  const windowedSnapshots = useMemo(
+    () => (replayWindowSec > 0 ? rawSnapshots.slice(-replayWindowSec) : rawSnapshots),
+    [rawSnapshots, replayWindowSec]
+  );
+
+  const chartData = useMemo(() => {
+    const mapped = windowedSnapshots.map((pt) => ({
       elapsedSec: Number((pt.elapsedMs / 1000).toFixed(1)),
       pduTps: pt.pduTps,
       respTps: pt.respTps,
       reportTps: pt.reportTps,
-    })) ?? [];
+    }));
+    const avg1 = (arr: number[]) =>
+      Math.round((arr.reduce((a, b) => a + b, 0) / arr.length) * 10) / 10;
+    return downsampleSeries(mapped, 200, (bucket) => ({
+      elapsedSec: bucket[bucket.length - 1].elapsedSec,
+      pduTps: avg1(bucket.map((b) => b.pduTps)),
+      respTps: avg1(bucket.map((b) => b.respTps)),
+      reportTps: avg1(bucket.map((b) => b.reportTps)),
+    }));
+  }, [windowedSnapshots]);
+
+  const useClockAxis =
+    chartData.length > 0 && chartData[chartData.length - 1].elapsedSec >= 120;
 
   const summary = detail?.run.summary;
   const errorEntries = Object.entries(summary?.errorCodes ?? {}).sort(
@@ -489,17 +518,29 @@ export function ReportsPage({
                     <span>以此配置复压</span>
                   </button>
                 )}
-                {(['json', 'csv', 'html'] as const).map((fmt) => (
-                  <a
-                    key={fmt}
-                    href={`/api/load-tests/${encodeURIComponent(detail.run.id)}/export?format=${fmt}`}
-                    download
-                    className="inline-flex h-8 items-center gap-1.5 rounded-[5px] border border-line-strong bg-bench px-3 text-xs font-medium uppercase text-ink hover:border-brand hover:bg-panel hover:text-brand"
-                  >
-                    <Download className="h-3.5 w-3.5" />
-                    <span>导出 {fmt}</span>
-                  </a>
-                ))}
+                {(['json', 'csv', 'html'] as const).map((fmt) => {
+                  const exportUrl = api.getRunExportUrl(detail.run.id, fmt);
+                  return (
+                    <a
+                      key={fmt}
+                      href={exportUrl}
+                      download
+                      onClick={(e) => {
+                        e.preventDefault();
+                        downloadAuthenticated(
+                          exportUrl,
+                          `sms-lab-report-${detail.run.id}.${fmt}`
+                        ).catch((err) =>
+                          pushToast('error', err instanceof Error ? err.message : String(err))
+                        );
+                      }}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-[5px] border border-line-strong bg-bench px-3 text-xs font-medium uppercase text-ink hover:border-brand hover:bg-panel hover:text-brand"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      <span>导出 {fmt}</span>
+                    </a>
+                  );
+                })}
               </div>
             </div>
 
@@ -540,10 +581,26 @@ export function ReportsPage({
 
             {/* Theme-aware Scope Chart Replay */}
             <div className="scope-surface rounded-[10px] border border-scope-line bg-scope p-4 text-scope-ink">
-              <div className="mb-3 text-xs font-medium text-scope-ink-3">
-                历史吞吐波形回放
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5 text-xs font-medium text-scope-ink-3">
+                  <span>历史吞吐波形回放</span>
+                  <span className="font-mono text-[11px] tabular-nums">
+                    ({windowedSnapshots.length} / {rawSnapshots.length}s)
+                  </span>
+                </div>
+                <TimeWindowSelector
+                  value={replayWindowSec}
+                  onChange={setReplayWindowSec}
+                  includeAll
+                  ariaLabel="历史波形采样时间窗口"
+                />
               </div>
               <div className="h-64 rounded-[6px] border border-scope-line bg-scope-canvas p-2">
+                {chartData.length === 0 ? (
+                  <div className="flex h-full items-center justify-center text-xs text-scope-ink-3">
+                    该历史任务暂无每秒时序采样数据
+                  </div>
+                ) : (
                 <ResponsiveContainer width="100%" height="100%">
                   <AreaChart data={chartData}>
                     <CartesianGrid strokeDasharray="2 4" stroke="var(--scope-grid)" />
@@ -551,13 +608,17 @@ export function ReportsPage({
                       dataKey="elapsedSec"
                       type="number"
                       domain={['dataMin', 'dataMax']}
-                      tickFormatter={(v) => `${v}s`}
+                      tickFormatter={(v) => formatElapsedAxis(Number(v), useClockAxis)}
                       stroke="var(--scope-axis)"
                       fontSize={11}
                     />
                     <YAxis stroke="var(--scope-axis)" fontSize={11} />
                     <Tooltip
-                      labelFormatter={(v) => `第 ${v} 秒`}
+                      labelFormatter={(v) =>
+                        useClockAxis
+                          ? `时间 ${formatElapsedAxis(Number(v), true)}`
+                          : `第 ${v} 秒`
+                      }
                       contentStyle={{
                         backgroundColor: 'var(--scope-tooltip-bg)',
                         borderColor: 'var(--scope-tooltip-border)',
@@ -594,6 +655,7 @@ export function ReportsPage({
                     />
                   </AreaChart>
                 </ResponsiveContainer>
+                )}
               </div>
             </div>
 

@@ -30,6 +30,12 @@ import {
   YAxis,
 } from 'recharts';
 import { ProtocolBadge } from './StatusBadge.tsx';
+import {
+  downsampleSeries,
+  formatWindowDuration,
+  TimeWindowSelector,
+  type TimeWindowSec,
+} from './TimeWindowSelector.tsx';
 
 type MonitorScope = 'all' | CarrierKey;
 type AllChartMode = 'total' | 'carriers' | 'split';
@@ -271,6 +277,7 @@ export function StubMonitorPanel({
 }) {
   const [scope, setScope] = useState<MonitorScope>('all');
   const [chartMode, setChartMode] = useState<AllChartMode>('total');
+  const [windowSec, setWindowSec] = useState<TimeWindowSec>(300);
   const [collapsed, setCollapsed] = useState(false);
 
   const data = useMemo(
@@ -278,9 +285,21 @@ export function StubMonitorPanel({
     [telemetry, mocks, rulesCount, accountsCount]
   );
 
+  const rawHistory = useMemo(
+    () =>
+      data.history.length > 0
+        ? data.history
+        : buildFallbackTelemetry(mocks, rulesCount, accountsCount).history,
+    [data.history, mocks, rulesCount, accountsCount]
+  );
+
+  const windowedHistory = useMemo(
+    () => (windowSec > 0 ? rawHistory.slice(-windowSec) : rawHistory),
+    [rawHistory, windowSec]
+  );
+
   const chartSeries = useMemo(() => {
-    const pts = data.history.length > 0 ? data.history : buildFallbackTelemetry(mocks, rulesCount, accountsCount).history;
-    return pts.map((p) => ({
+    const mapped = windowedHistory.map((p) => ({
       t: p.timeLabel,
       totalIn: p.totalInboundTps,
       totalRpt: p.totalOutboundReportTps,
@@ -293,7 +312,68 @@ export function StubMonitorPanel({
       cmpp2In: p.perProtocol?.cmpp2?.inboundTps ?? 0,
       cmpp3In: p.perProtocol?.cmpp3?.inboundTps ?? 0,
     }));
-  }, [data.history, mocks, rulesCount, accountsCount]);
+    const round1 = (sum: number, n: number) => Math.round((sum / n) * 10) / 10;
+    return downsampleSeries(mapped, 180, (bucket) => {
+      let totalIn = 0,
+        totalRpt = 0,
+        cmccIn = 0,
+        cuccIn = 0,
+        ctccIn = 0,
+        cmccRpt = 0,
+        cuccRpt = 0,
+        ctccRpt = 0,
+        cmpp2In = 0,
+        cmpp3In = 0;
+      const n = bucket.length;
+      for (let i = 0; i < n; i++) {
+        const b = bucket[i];
+        totalIn += b.totalIn;
+        totalRpt += b.totalRpt;
+        cmccIn += b.cmccIn;
+        cuccIn += b.cuccIn;
+        ctccIn += b.ctccIn;
+        cmccRpt += b.cmccRpt;
+        cuccRpt += b.cuccRpt;
+        ctccRpt += b.ctccRpt;
+        cmpp2In += b.cmpp2In;
+        cmpp3In += b.cmpp3In;
+      }
+      return {
+        t: bucket[n - 1].t,
+        totalIn: round1(totalIn, n),
+        totalRpt: round1(totalRpt, n),
+        cmccIn: round1(cmccIn, n),
+        cuccIn: round1(cuccIn, n),
+        ctccIn: round1(ctccIn, n),
+        cmccRpt: round1(cmccRpt, n),
+        cuccRpt: round1(cuccRpt, n),
+        ctccRpt: round1(ctccRpt, n),
+        cmpp2In: round1(cmpp2In, n),
+        cmpp3In: round1(cmpp3In, n),
+      };
+    });
+  }, [windowedHistory]);
+
+  const sparkSeries = useMemo(() => {
+    const round1 = (sum: number, n: number) => Math.round((sum / n) * 10) / 10;
+    return downsampleSeries(chartSeries, 50, (bucket) => {
+      let cmccIn = 0,
+        cuccIn = 0,
+        ctccIn = 0;
+      const n = bucket.length;
+      for (let i = 0; i < n; i++) {
+        cmccIn += bucket[i].cmccIn;
+        cuccIn += bucket[i].cuccIn;
+        ctccIn += bucket[i].ctccIn;
+      }
+      return {
+        ...bucket[n - 1],
+        cmccIn: round1(cmccIn, n),
+        cuccIn: round1(cuccIn, n),
+        ctccIn: round1(ctccIn, n),
+      };
+    });
+  }, [chartSeries]);
 
   const activeCarrier: StubCarrierSummary | null =
     scope === 'all' ? null : data.carriers.find((c) => c.carrier === scope) ?? null;
@@ -436,34 +516,41 @@ export function StubMonitorPanel({
                     : `在线实例 ${activeCarrier?.runningInstances ?? 0}/${activeCarrier?.totalInstances ?? 0} · ${CARRIER_UI[scope].protocolText}`}
                 </span>
                 <span className="font-mono text-[11px] text-scope-ink-3 tabular-nums">
-                  采样窗口 {chartSeries.length}s
+                  采样窗口 {windowedHistory.length}s / {formatWindowDuration(windowSec)}
                 </span>
               </div>
 
-              {scope === 'all' && (
-                <div className="flex items-center rounded-[5px] border border-scope-line bg-scope p-0.5 text-xs">
-                  {(
-                    [
-                      { id: 'total', label: '总吞吐波形' },
-                      { id: 'carriers', label: '三网对比' },
-                      { id: 'split', label: '双图并排' },
-                    ] as const
-                  ).map((opt) => (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      onClick={() => setChartMode(opt.id)}
-                      className={`rounded-[4px] px-2.5 py-1 font-medium transition-colors ${
-                        chartMode === opt.id
-                          ? 'bg-scope-pill text-scope-ink'
-                          : 'text-scope-ink-3 hover:text-scope-ink'
-                      }`}
-                    >
-                      {opt.label}
-                    </button>
-                  ))}
-                </div>
-              )}
+              <div className="flex flex-wrap items-center gap-2">
+                <TimeWindowSelector
+                  value={windowSec}
+                  onChange={setWindowSec}
+                  ariaLabel="挡板监控采样时间窗口"
+                />
+                {scope === 'all' && (
+                  <div className="flex items-center rounded-[5px] border border-scope-line bg-scope p-0.5 text-xs">
+                    {(
+                      [
+                        { id: 'total', label: '总吞吐波形' },
+                        { id: 'carriers', label: '三网对比' },
+                        { id: 'split', label: '双图并排' },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setChartMode(opt.id)}
+                        className={`rounded-[4px] px-2.5 py-1 font-medium transition-colors ${
+                          chartMode === opt.id
+                            ? 'bg-scope-pill text-scope-ink'
+                            : 'text-scope-ink-3 hover:text-scope-ink'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
             </div>
 
             <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_310px]">
@@ -785,7 +872,7 @@ export function StubMonitorPanel({
                     {/* Mini Sparkline */}
                     <div className="h-[60px] rounded-[6px] bg-panel/75 px-1.5 py-1">
                       <ResponsiveContainer width="100%" height="100%">
-                        <AreaChart data={chartSeries}>
+                        <AreaChart data={sparkSeries}>
                           <Area
                             type="monotone"
                             dataKey={sparkKey}

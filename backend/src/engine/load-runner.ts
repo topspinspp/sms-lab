@@ -124,9 +124,14 @@ export class LoadRunner {
   private activeMetrics: MetricsCollector | null = null;
   private activeRateLimiter: DynamicRateLimiter | null = null;
   private activeWorkers: ActiveLoadWorkerHandle[] = [];
+  private spawningWorkers: Worker[] = [];
   private activePools: ActiveChannelPool[] = [];
   private activeChannelIds = new Set<string>();
+  private activeChannelConnCounts = new Map<string, number>();
+  private pendingDisabledChannels = new Set<string>();
+  private activeSnapshots: MetricsSnapshot[] = [];
   private starting = false;
+  private startPromise: Promise<unknown> | null = null;
   private stopRequested = false;
   private activeLoopPromise: Promise<void> | null = null;
 
@@ -134,15 +139,24 @@ export class LoadRunner {
     this.deps = deps;
   }
 
+  private pushActiveSnapshot(snap: MetricsSnapshot): void {
+    this.activeSnapshots.push(snap);
+    if (this.activeSnapshots.length > 3600) {
+      this.activeSnapshots.shift();
+    }
+  }
+
   isRunning(): boolean {
     return this.activeRun !== null || this.starting;
   }
 
-  getActiveState(): {
+  getActiveState(options?: { includeSnapshots?: boolean }): {
     running: boolean;
     run: TestRunRecord | null;
     latestSnapshot: MetricsSnapshot | null;
+    snapshots?: MetricsSnapshot[];
   } {
+    const includeSnapshots = options?.includeSnapshots ?? true;
     return {
       running: this.activeRun !== null,
       run: this.activeRun,
@@ -157,6 +171,8 @@ export class LoadRunner {
               false
             )
           : null,
+      snapshots:
+        includeSnapshots && this.activeRun ? [...this.activeSnapshots] : undefined,
     };
   }
 
@@ -184,6 +200,16 @@ export class LoadRunner {
     for (const h of this.activeWorkers) {
       h.worker.postMessage({ type: 'stop' });
     }
+    for (const w of this.spawningWorkers) {
+      try {
+        w.postMessage({ type: 'stop' });
+      } catch {
+        // ignore
+      }
+    }
+    if (this.startPromise) {
+      await this.startPromise.catch(() => {});
+    }
     if (this.activeLoopPromise) {
       await this.activeLoopPromise;
     }
@@ -199,32 +225,46 @@ export class LoadRunner {
     let disconnectedCount = 0;
     let stoppedRun = false;
 
-    // 1. Single-thread active pools
+    if (this.starting) {
+      this.pendingDisabledChannels.add(channelId);
+    }
+
+    // Mark channel removed before disconnecting so run loop won't busy-spin on empty pools
+    const wasActiveChannel = this.activeChannelIds.delete(channelId);
+    const recordedConns = this.activeChannelConnCounts.get(channelId) ?? 0;
+    this.activeChannelConnCounts.delete(channelId);
+
+    const shouldStopRun = this.activeRun !== null && this.activeChannelIds.size === 0;
+    if (shouldStopRun) {
+      this.stopRequested = true;
+    }
+
+    // 1. Single-thread active pools (concurrent disconnect to avoid serial 400ms * 200 stall)
+    const clientsToDisconnect: ISmsClient[] = [];
     for (let i = this.activePools.length - 1; i >= 0; i--) {
       const pool = this.activePools[i];
       if (pool.config.id !== channelId) continue;
       const clients = pool.clients.splice(0, pool.clients.length);
       this.activePools.splice(i, 1);
-      for (const c of clients) {
-        disconnectedCount++;
-        await c.disconnect().catch(() => {});
-      }
+      clientsToDisconnect.push(...clients);
       this.activeMetrics?.updateChannelPoolState(channelId, 0, 0, 0);
+    }
+    if (clientsToDisconnect.length > 0) {
+      disconnectedCount += clientsToDisconnect.length;
+      await Promise.allSettled(clientsToDisconnect.map((c) => c.disconnect()));
     }
 
     // 2. Multi-worker active pools
-    if (this.activeWorkers.length > 0 && this.activeChannelIds.has(channelId)) {
+    if (this.activeWorkers.length > 0 && wasActiveChannel) {
       for (const h of this.activeWorkers) {
         h.worker.postMessage({ type: 'disconnectChannel', channelId });
       }
-      disconnectedCount += Math.max(1, this.activeRun?.config.connectionsPerChannel ?? 1);
+      disconnectedCount += Math.max(1, recordedConns);
       this.activeMetrics?.updateChannelPoolState(channelId, 0, 0, 0);
     }
 
-    this.activeChannelIds.delete(channelId);
-
-    // If all channels in the currently running test have been disabled, stop the run cleanly
-    if (this.activeRun && this.activeChannelIds.size === 0) {
+    // If all channels in the currently running test have been disabled, wait for run to stop cleanly
+    if (shouldStopRun) {
       stoppedRun = true;
       await this.stopRun();
     }
@@ -238,10 +278,23 @@ export class LoadRunner {
     }
     this.starting = true;
     this.stopRequested = false;
+    this.pendingDisabledChannels.clear();
+    const runPromise = this.startRunInternal(config);
+    this.startPromise = runPromise;
     try {
+      return await runPromise;
+    } finally {
+      this.starting = false;
+      this.startPromise = null;
+      this.spawningWorkers = [];
+      this.pendingDisabledChannels.clear();
+    }
+  }
 
+  private async startRunInternal(config: LoadTestConfig): Promise<TestRunRecord> {
     const allChannels = this.deps.db.listChannels();
-    const matchedChannels = config.channelIds
+    const uniqueChannelIds = Array.from(new Set(config.channelIds));
+    const matchedChannels = uniqueChannelIds
       .map((id) => allChannels.find((c) => c.id === id))
       .filter((c): c is ChannelConfig => Boolean(c));
 
@@ -289,18 +342,29 @@ export class LoadRunner {
     );
     const rateLimiter = new DynamicRateLimiter(config);
     this.activeChannelIds = new Set(selectedChannels.map((c) => c.id));
+    this.activeChannelConnCounts = new Map(
+      selectedChannels.map((c) => [c.id, this.resolveChannelConnections(c, config)])
+    );
+    this.activeSnapshots = [];
 
     // Decide whether to fan out across multi-core worker_threads (Scheme B)
     const workerPlan = this.planWorkerShards(config, selectedChannels);
     if (workerPlan.length >= 2) {
-      return await this.startMultiWorkerRun({
-        runRecord,
-        config,
-        metrics,
-        rateLimiter,
-        scenarios,
-        workerPlan,
-      });
+      try {
+        return await this.startMultiWorkerRun({
+          runRecord,
+          config,
+          metrics,
+          rateLimiter,
+          scenarios,
+          workerPlan,
+        });
+      } catch (err) {
+        this.activeChannelIds.clear();
+        this.activeChannelConnCounts.clear();
+        this.activeSnapshots = [];
+        throw err;
+      }
     }
 
     // Single-thread fast path (with client capture mode / sampling & Scheme A optimizations)
@@ -361,20 +425,44 @@ export class LoadRunner {
         await Promise.all(batch.map((c) => c.connect()));
       }
     } catch (err) {
-      for (const p of pools) {
-        for (const c of p.clients) {
-          await c.disconnect().catch(() => {});
-        }
-      }
+      await Promise.allSettled(
+        pools.flatMap((p) => p.clients.map((c) => c.disconnect()))
+      );
+      this.activeChannelIds.clear();
+      this.activeChannelConnCounts.clear();
+      this.activeSnapshots = [];
       throw err;
     }
 
-    if (this.stopRequested) {
-      for (const p of pools) {
-        for (const c of p.clients) {
-          await c.disconnect().catch(() => {});
+    // Reconcile channels disabled while connect batches were in flight
+    if (this.pendingDisabledChannels.size > 0) {
+      const dropClients: ISmsClient[] = [];
+      for (let i = pools.length - 1; i >= 0; i--) {
+        const chId = pools[i].config.id;
+        if (this.pendingDisabledChannels.has(chId)) {
+          dropClients.push(...pools[i].clients.splice(0, pools[i].clients.length));
+          pools.splice(i, 1);
+          this.activeChannelIds.delete(chId);
+          this.activeChannelConnCounts.delete(chId);
         }
       }
+      if (dropClients.length > 0) {
+        await Promise.allSettled(dropClients.map((c) => c.disconnect()));
+      }
+      if (pools.length === 0) {
+        this.activeChannelIds.clear();
+        this.activeChannelConnCounts.clear();
+        throw new Error('压测任务启动期间所有目标通道已被停用');
+      }
+    }
+
+    if (this.stopRequested) {
+      await Promise.allSettled(
+        pools.flatMap((p) => p.clients.map((c) => c.disconnect()))
+      );
+      this.activeChannelIds.clear();
+      this.activeChannelConnCounts.clear();
+      this.activeSnapshots = [];
       throw new Error('压测任务在启动期间被中止');
     }
 
@@ -396,9 +484,6 @@ export class LoadRunner {
     });
 
     return runRecord;
-    } finally {
-      this.starting = false;
-    }
   }
 
   private resolveChannelConnections(ch: ChannelConfig, config: LoadTestConfig): number {
@@ -411,7 +496,12 @@ export class LoadRunner {
   private planWorkerShards(
     config: LoadTestConfig,
     channels: ChannelConfig[]
-  ): Array<{ shards: LoadWorkerChannelShard[]; weight: number; totalConnections: number }> {
+  ): Array<{
+    shards: LoadWorkerChannelShard[];
+    weight: number;
+    totalConnections: number;
+    workerChannelWeights?: Record<string, number>;
+  }> {
     const requested = config.loadWorkers ?? 0;
     if (requested === 1) return [];
 
@@ -487,12 +577,54 @@ export class LoadRunner {
       .filter((b) => b.totalConnections > 0);
 
     if (nonEmpty.length < 2) return [];
-    const grandTotal = nonEmpty.reduce((s, b) => s + b.totalConnections, 0);
-    return nonEmpty.map((b) => ({
-      shards: b.shards,
-      totalConnections: b.totalConnections,
-      weight: b.totalConnections / grandTotal,
-    }));
+
+    // Compute desired global traffic share per channel according to channelDispatchMode
+    const mode = config.channelDispatchMode ?? 'equal';
+    const channelTotalConns = new Map<string, number>();
+    const channelRawShare = new Map<string, number>();
+    let totalRawShare = 0;
+
+    for (const ch of channels) {
+      const chConns = this.resolveChannelConnections(ch, config);
+      channelTotalConns.set(ch.id, chConns);
+      const raw =
+        mode === 'by_connections'
+          ? chConns
+          : mode === 'weighted'
+            ? Math.max(1, Math.min(100, Math.round(config.channelWeights?.[ch.id] ?? 1)))
+            : 1;
+      channelRawShare.set(ch.id, raw);
+      totalRawShare += raw;
+    }
+
+    // Divide each channel's global share across the workers holding its connections,
+    // then set each worker's QPS weight to the sum of its channel shares and pass
+    // normalized per-worker integer weights so global traffic ratios match exactly.
+    return nonEmpty.map((b) => {
+      let workerShare = 0;
+      const perChanShare: Array<[string, number]> = [];
+      for (const shard of b.shards) {
+        const globalShare = (channelRawShare.get(shard.channel.id) ?? 1) / totalRawShare;
+        const totConns = Math.max(1, channelTotalConns.get(shard.channel.id) ?? shard.connections);
+        const s = globalShare * (shard.connections / totConns);
+        workerShare += s;
+        perChanShare.push([shard.channel.id, s]);
+      }
+
+      const workerChannelWeights: Record<string, number> = {};
+      if (workerShare > 0) {
+        for (const [chId, s] of perChanShare) {
+          workerChannelWeights[chId] = Math.max(1, Math.round((s / workerShare) * 100));
+        }
+      }
+
+      return {
+        shards: b.shards,
+        totalConnections: b.totalConnections,
+        weight: workerShare,
+        workerChannelWeights,
+      };
+    });
   }
 
   private spawnLoadWorker(initData: LoadWorkerInitData): Worker {
@@ -530,7 +662,12 @@ export class LoadRunner {
     metrics: MetricsCollector;
     rateLimiter: DynamicRateLimiter;
     scenarios: Array<{ weight: number; content: string }>;
-    workerPlan: Array<{ shards: LoadWorkerChannelShard[]; weight: number; totalConnections: number }>;
+    workerPlan: Array<{
+      shards: LoadWorkerChannelShard[];
+      weight: number;
+      totalConnections: number;
+      workerChannelWeights?: Record<string, number>;
+    }>;
   }): Promise<TestRunRecord> {
     const { runRecord, config, metrics, rateLimiter, scenarios, workerPlan } = ctx;
     const handles: ActiveLoadWorkerHandle[] = [];
@@ -565,9 +702,11 @@ export class LoadRunner {
           workerId: i,
           config: workerCfg,
           channelShards: plan.shards,
+          workerChannelWeights: plan.workerChannelWeights,
           scenarios,
           seqStartOffset: i * 10_000_000,
         });
+        this.spawningWorkers.push(worker);
 
         handles.push({ workerId: i, worker, weight: plan.weight });
 
@@ -669,8 +808,26 @@ export class LoadRunner {
     this.activeMetrics = metrics;
     this.activeRateLimiter = rateLimiter;
     this.activeWorkers = handles;
+    this.spawningWorkers = [];
     this.stopRequested = false;
     this.deps.onRunStateChange?.(runRecord);
+
+    // Apply any channel disable requests that arrived while workers were initializing
+    if (this.pendingDisabledChannels.size > 0) {
+      for (const chId of this.pendingDisabledChannels) {
+        this.activeChannelIds.delete(chId);
+        this.activeChannelConnCounts.delete(chId);
+        for (const h of handles) {
+          h.worker.postMessage({ type: 'disconnectChannel', channelId: chId });
+        }
+      }
+      if (this.activeChannelIds.size === 0) {
+        this.stopRequested = true;
+        for (const h of handles) {
+          h.worker.postMessage({ type: 'stop' });
+        }
+      }
+    }
 
     const startMs = performance.now();
     for (const h of handles) {
@@ -689,6 +846,7 @@ export class LoadRunner {
             h.worker.postMessage({ type: 'stop' });
           }
         }
+        this.pushActiveSnapshot(snap);
         this.deps.db.appendRunSnapshot(runRecord.id, snap);
         this.deps.onMetricsTick?.(snap);
       }, 1000);
@@ -749,6 +907,9 @@ export class LoadRunner {
         this.activeRun = null;
         this.activeMetrics = null;
         this.activeRateLimiter = null;
+        this.activeChannelIds.clear();
+        this.activeChannelConnCounts.clear();
+        this.activeSnapshots = [];
         this.activeLoopPromise = null;
         this.deps.onRunStateChange?.(runRecord);
       }
@@ -867,6 +1028,7 @@ export class LoadRunner {
         snap.sla.circuitBroken = true;
         this.stopRequested = true;
       }
+      this.pushActiveSnapshot(snap);
       this.deps.db.appendRunSnapshot(runRecord.id, snap);
       this.deps.onMetricsTick?.(snap);
     }, 1000);
@@ -876,8 +1038,14 @@ export class LoadRunner {
         ? new Promise<void>((r) => setImmediate(r))
         : new Promise<void>((r) => setTimeout(r, 4));
 
+    let dispatchRing = buildChannelDispatchRing(pools, config);
+    let lastPoolCount = pools.length;
+
     try {
       while (!this.stopRequested) {
+        if (pools.length === 0) {
+          break;
+        }
         const elapsed = performance.now() - startMs;
         if (elapsed >= maxDurationMs || seqCounter >= targetTotalMsgs) {
           break;
@@ -889,6 +1057,9 @@ export class LoadRunner {
           (acc, p) => acc + p.clients.reduce((s, c) => s + c.getWindowSize(), 0),
           0
         );
+        if (totalCap === 0) {
+          break;
+        }
         if (inFlightDispatchPromises.size >= totalCap * 3) {
           await yieldTick(currentQps);
           continue;
@@ -907,8 +1078,10 @@ export class LoadRunner {
           continue;
         }
 
-        let dispatchRing = buildChannelDispatchRing(pools, config);
-        let lastPoolCount = pools.length;
+        if (pools.length !== lastPoolCount) {
+          dispatchRing = buildChannelDispatchRing(pools, config);
+          lastPoolCount = pools.length;
+        }
         for (const c of allClients) c.cork?.();
         try {
           let budget = granted;
@@ -925,14 +1098,24 @@ export class LoadRunner {
 
             const pool = dispatchRing[poolRr % dispatchRing.length];
             poolRr++;
-            if (!pool || pool.clients.length === 0) {
+            const clientCount = pool?.clients.length ?? 0;
+            if (!pool || clientCount === 0) {
               continue;
             }
-            const connectedClients = pool.clients.filter((c) => c.isConnected());
-            const client =
-              connectedClients.length > 0
-                ? connectedClients[pool.rrIndex++ % connectedClients.length]
-                : pool.clients[0];
+            // Allocation-free circular scan for next connected client
+            let client = pool.clients[pool.rrIndex % clientCount];
+            for (let scan = 0; scan < clientCount; scan++) {
+              const idx = (pool.rrIndex + scan) % clientCount;
+              const cand = pool.clients[idx];
+              if (cand.isConnected()) {
+                client = cand;
+                pool.rrIndex = idx + 1;
+                break;
+              }
+            }
+            if (!client.isConnected()) {
+              pool.rrIndex = (pool.rrIndex + 1) % clientCount;
+            }
 
             const batchSize = Math.max(1, Math.min(100, config.batchPhonesPerSubmit ?? 1));
             const phones: string[] = [];
@@ -1075,7 +1258,8 @@ export class LoadRunner {
       metrics.setStatus(finalStatus);
       for (const p of pools) {
         const activeConns = p.clients.filter((c) => c.isConnected()).length;
-        metrics.updateChannelPoolState(p.config.id, activeConns, 0, p.config.windowSize);
+        const totalWinCap = p.clients.reduce((s, c) => s + c.getWindowSize(), 0);
+        metrics.updateChannelPoolState(p.config.id, activeConns, 0, totalWinCap);
       }
       const finalSnap = metrics.snapshot(
         rateLimiter.getTargetQps(performance.now() - startMs),
@@ -1122,16 +1306,16 @@ export class LoadRunner {
       }
       console.error('[LoadRunner] Run error:', err);
     } finally {
-      for (const p of pools) {
-        for (const c of p.clients) {
-          await c.disconnect().catch(() => {});
-        }
-      }
+      await Promise.allSettled(
+        pools.flatMap((p) => p.clients.map((c) => c.disconnect()))
+      );
       this.activeRun = null;
       this.activeMetrics = null;
       this.activeRateLimiter = null;
       this.activePools = [];
       this.activeChannelIds.clear();
+      this.activeChannelConnCounts.clear();
+      this.activeSnapshots = [];
       this.activeLoopPromise = null;
       this.deps.onRunStateChange?.(runRecord);
     }

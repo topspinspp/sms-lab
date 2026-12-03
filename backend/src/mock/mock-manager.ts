@@ -75,8 +75,13 @@ export class MockManager {
   private readonly moInbox: MoMessageItem[] = [];
   private readonly moReassembler = new LongSmsReassembler();
   private readonly maxInbox = 200;
-  private readonly telemetryHistory: StubTelemetryPoint[] = [];
-  private readonly maxTelemetryPoints = 120;
+  private readonly maxTelemetryPoints = Math.max(
+    120,
+    Math.min(86400, Number(process.env.SMS_LAB_TELEMETRY_WINDOW_SEC) || 3600)
+  );
+  private telemetryRing: Array<StubTelemetryPoint | undefined>;
+  private telemetryWriteIdx = 0;
+  private telemetryCount = 0;
   private readonly prevInstanceCounters = new Map<
     string,
     { received: number; reports: number }
@@ -98,6 +103,7 @@ export class MockManager {
   private readonly onStubTelemetry?: (snapshot: StubTelemetrySnapshot) => void;
 
   constructor(options: MockManagerOptions = {}) {
+    this.telemetryRing = new Array<StubTelemetryPoint | undefined>(this.maxTelemetryPoints);
     this.db = options.db;
     this.hasPortOffset = Boolean(options.basePortOffset && options.basePortOffset !== 0);
     this.stubWorkers = Boolean(options.stubWorkers);
@@ -535,7 +541,9 @@ export class MockManager {
     this.latestInstanceRates.clear();
     this.peakInboundTps = 0;
     this.carrierPeakInboundTps = { cmcc: 0, cucc: 0, ctcc: 0 };
-    this.telemetryHistory.length = 0;
+    this.telemetryRing.fill(undefined);
+    this.telemetryWriteIdx = 0;
+    this.telemetryCount = 0;
     this.sampleTelemetryTick(true);
   }
 
@@ -692,17 +700,30 @@ export class MockManager {
       perInstance,
     };
 
-    this.telemetryHistory.push(pt);
-    if (this.telemetryHistory.length > this.maxTelemetryPoints) {
-      this.telemetryHistory.shift();
+    this.telemetryRing[this.telemetryWriteIdx] = pt;
+    this.telemetryWriteIdx = (this.telemetryWriteIdx + 1) % this.maxTelemetryPoints;
+    if (this.telemetryCount < this.maxTelemetryPoints) {
+      this.telemetryCount++;
     }
 
     if (broadcast && this.onStubTelemetry) {
-      this.onStubTelemetry(this.buildTelemetrySnapshot(false));
+      this.onStubTelemetry(this.buildTelemetrySnapshot(1));
     }
   }
 
-  private buildTelemetrySnapshot(includeFullHistory: boolean): StubTelemetrySnapshot {
+  private readTelemetryTail(limit: number): StubTelemetryPoint[] {
+    const count = Math.min(this.telemetryCount, Math.max(0, limit));
+    if (count === 0) return [];
+    const out = new Array<StubTelemetryPoint>(count);
+    const startIdx =
+      (this.telemetryWriteIdx - count + this.maxTelemetryPoints) % this.maxTelemetryPoints;
+    for (let i = 0; i < count; i++) {
+      out[i] = this.telemetryRing[(startIdx + i) % this.maxTelemetryPoints]!;
+    }
+    return out;
+  }
+
+  private buildTelemetrySnapshot(historyLimit: number): StubTelemetrySnapshot {
     const rawInstances = this.getStatuses();
     const instances = rawInstances.map((inst) => {
       const rate = this.latestInstanceRates.get(inst.id ?? inst.protocol);
@@ -826,14 +847,17 @@ export class MockManager {
       errorCodeCounts,
       carriers,
       instances,
-      history: includeFullHistory
-        ? [...this.telemetryHistory]
-        : this.telemetryHistory.slice(-1),
+      history: this.readTelemetryTail(historyLimit),
     };
   }
 
-  getTelemetry(): StubTelemetrySnapshot {
-    return this.buildTelemetrySnapshot(true);
+  getTelemetry(windowSec?: number): StubTelemetrySnapshot {
+    const defaultCap = Math.min(this.maxTelemetryPoints, 3600);
+    const lim =
+      windowSec && Number.isFinite(windowSec) && windowSec > 0
+        ? Math.max(10, Math.min(this.maxTelemetryPoints, Math.floor(windowSec)))
+        : defaultCap;
+    return this.buildTelemetrySnapshot(lim);
   }
 
   searchInbox(params?: {

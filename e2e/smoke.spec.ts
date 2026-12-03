@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test';
 
 const NAV_TABS = [
-  { label: '监控大盘', assertText: /实时协议示波器|最近一次压测波形快照/ },
+  { label: '监控大盘', assertText: /实时协议示波器|最近一次压测(波形快照|摘要)/ },
   { label: '压测编排', assertText: '选择压测目标通道' },
   { label: '场景实验室', assertText: '140 字节 PDU 分片刻度尺' },
   { label: '运营商挡板', assertText: '上行短信 (MO) 反向推送模拟' },

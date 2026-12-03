@@ -99,8 +99,10 @@ export function ScenarioLabPage({
   const [conformanceResult, setConformanceResult] = useState<ConformanceSuiteResult | null>(null);
 
   useEffect(() => {
-    if (!channelId && channels.length > 0) {
-      setChannelId(channels[0].id);
+    const validCurrent = channels.some((c) => c.id === channelId && c.enabled !== false);
+    if (!validCurrent) {
+      const firstEnabled = channels.find((c) => c.enabled !== false);
+      setChannelId(firstEnabled?.id ?? '');
     }
   }, [channels, channelId]);
 
@@ -230,6 +232,9 @@ export function ScenarioLabPage({
   const handleDeleteTemplate = async (id: string, tplName: string) => {
     try {
       await api.deleteTemplate(id);
+      if (editingTplId === id) {
+        setEditingTplId(null);
+      }
       pushToast('info', `已删除模板「${tplName}」`);
       onTemplatesChange?.();
     } catch (err) {

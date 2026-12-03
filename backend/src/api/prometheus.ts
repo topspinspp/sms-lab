@@ -70,7 +70,7 @@ export function formatPrometheusMetrics(deps: {
     );
   }
 
-  const active = deps.loadRunner.getActiveState();
+  const active = deps.loadRunner.getActiveState({ includeSnapshots: false });
   lines.push('# HELP sms_lab_loadtest_running Whether a load test is currently running');
   lines.push('# TYPE sms_lab_loadtest_running gauge');
   lines.push(`sms_lab_loadtest_running ${active.running ? 1 : 0}`);

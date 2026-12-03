@@ -31,7 +31,7 @@ export class SmsLabDatabase {
     }
 
     this.db = new DatabaseSync(targetPath);
-    this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
+    this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;');
     this.initSchema();
     this.seedDefaults();
   }
@@ -142,7 +142,6 @@ export class SmsLabDatabase {
       );
 
       CREATE INDEX IF NOT EXISTS idx_run_snapshots_run_id ON run_snapshots(run_id, elapsed_ms);
-      CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs(created_at DESC);
     `);
 
     this.ensureColumn('channels', 'auto_prefix_86', 'INTEGER NOT NULL DEFAULT 0');
@@ -530,6 +529,7 @@ export class SmsLabDatabase {
     const staleRows = this.db
       .prepare(
         `SELECT id FROM test_runs
+         WHERE status NOT IN ('running', 'draining')
          ORDER BY started_at DESC, rowid DESC
          LIMIT -1 OFFSET ?`
       )
@@ -539,12 +539,23 @@ export class SmsLabDatabase {
 
     const delSnaps = this.db.prepare('DELETE FROM run_snapshots WHERE run_id = ?');
     const delRun = this.db.prepare('DELETE FROM test_runs WHERE id = ?');
-    for (const row of staleRows) {
-      delSnaps.run(row.id);
-      delRun.run(row.id);
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      for (const row of staleRows) {
+        delSnaps.run(row.id);
+        delRun.run(row.id);
+      }
+      this.db.exec('COMMIT;');
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK;');
+      } catch {
+        // ignore rollback error
+      }
+      throw err;
     }
     try {
-      this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+      this.db.exec('PRAGMA wal_checkpoint(PASSIVE);');
     } catch {
       // Ignore checkpoint error on :memory: databases
     }
@@ -566,12 +577,12 @@ export class SmsLabDatabase {
          VALUES (?, ?, ?, ?, ?)`
       )
       .run(entry.action, entry.target, actorIp, JSON.stringify(detail), now);
-    // Keep at most 500 recent audit logs
-    this.db.exec(
-      `DELETE FROM audit_logs WHERE id NOT IN (SELECT id FROM audit_logs ORDER BY id DESC LIMIT 500);`
-    );
+    const insertedId = Number(res.lastInsertRowid);
+    if (insertedId > 500) {
+      this.db.prepare('DELETE FROM audit_logs WHERE id <= ?').run(insertedId - 500);
+    }
     return {
-      id: Number(res.lastInsertRowid),
+      id: insertedId,
       action: entry.action,
       target: entry.target,
       actorIp,
@@ -670,16 +681,26 @@ export class SmsLabDatabase {
   }
 
   getTestRunDetail(
-    id: string
+    id: string,
+    snapshotLimit?: number
   ): { run: TestRunRecord; snapshots: MetricsSnapshot[] } | undefined {
     const row = this.db
       .prepare('SELECT * FROM test_runs WHERE id = ?')
       .get(id) as Record<string, unknown> | undefined;
     if (!row) return undefined;
 
-    const snapRows = this.db
-      .prepare('SELECT snapshot_json FROM run_snapshots WHERE run_id = ? ORDER BY elapsed_ms ASC')
-      .all(id) as Array<{ snapshot_json: string }>;
+    const snapRows =
+      snapshotLimit && snapshotLimit > 0
+        ? (
+            this.db
+              .prepare(
+                'SELECT snapshot_json FROM run_snapshots WHERE run_id = ? ORDER BY elapsed_ms DESC LIMIT ?'
+              )
+              .all(id, Math.floor(snapshotLimit)) as Array<{ snapshot_json: string }>
+          ).reverse()
+        : (this.db
+            .prepare('SELECT snapshot_json FROM run_snapshots WHERE run_id = ? ORDER BY elapsed_ms ASC')
+            .all(id) as Array<{ snapshot_json: string }>);
 
     return {
       run: {

@@ -10,7 +10,7 @@ import {
   Play,
   Trash2,
 } from 'lucide-react';
-import { api } from '../api/client.ts';
+import { api, downloadAuthenticated } from '../api/client.ts';
 import { PacketInspectorPanel } from '../components/PacketInspectorPanel.tsx';
 import { PROTOCOL_META, ProtocolBadge } from '../components/StatusBadge.tsx';
 import { useToast } from '../components/Toast.tsx';
@@ -213,22 +213,31 @@ export function PacketInspectorPage({
               {filtered.length} 帧
             </span>
             <div className="inline-flex h-8 divide-x divide-line overflow-hidden rounded-[5px] border border-line-strong bg-bench">
-              {(['json', 'txt'] as const).map((fmt) => (
-                <a
-                  key={fmt}
-                  href={api.getPacketsExportUrl(fmt, {
-                    protocol: protoFilter !== 'all' ? protoFilter : undefined,
-                    direction: dirFilter !== 'all' ? dirFilter : undefined,
-                    channelIds: selectedChannelIds.length > 0 ? selectedChannelIds : undefined,
-                    q: cmdSearch || undefined,
-                  })}
-                  download
-                  className="inline-flex items-center gap-1 px-2.5 text-xs font-medium uppercase text-ink transition-colors hover:bg-panel hover:text-brand"
-                >
-                  <Download className="h-3 w-3" />
-                  <span>{fmt}</span>
-                </a>
-              ))}
+              {(['json', 'txt'] as const).map((fmt) => {
+                const exportUrl = api.getPacketsExportUrl(fmt, {
+                  protocol: protoFilter !== 'all' ? protoFilter : undefined,
+                  direction: dirFilter !== 'all' ? dirFilter : undefined,
+                  channelIds: selectedChannelIds.length > 0 ? selectedChannelIds : undefined,
+                  q: cmdSearch || undefined,
+                });
+                return (
+                  <a
+                    key={fmt}
+                    href={exportUrl}
+                    download
+                    onClick={(e) => {
+                      e.preventDefault();
+                      downloadAuthenticated(exportUrl, `sms-lab-packets.${fmt}`).catch((err) =>
+                        pushToast('error', err instanceof Error ? err.message : String(err))
+                      );
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 text-xs font-medium uppercase text-ink transition-colors hover:bg-panel hover:text-brand"
+                  >
+                    <Download className="h-3 w-3" />
+                    <span>{fmt}</span>
+                  </a>
+                );
+              })}
             </div>
             <button
               onClick={onTogglePause}

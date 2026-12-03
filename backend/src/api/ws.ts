@@ -19,6 +19,7 @@ function safeTokenEqual(provided: string, expected: string): boolean {
 
 export class WsHub {
   private readonly wss: WebSocketServer;
+  private readonly authenticatedClients = new Set<WebSocket>();
   private packetBuffer: CapturedPacket[] = [];
   private packetFlushTimer: NodeJS.Timeout | null = null;
 
@@ -33,7 +34,7 @@ export class WsHub {
         let provided = '';
         try {
           const parsedUrl = new URL(req.url ?? '/ws', 'http://localhost');
-          provided = parsedUrl.searchParams.get('token') ?? '';
+          provided = (parsedUrl.searchParams.get('token') ?? '').trim();
         } catch {
           provided = '';
         }
@@ -47,9 +48,17 @@ export class WsHub {
         }
         if (!provided || !safeTokenEqual(provided, expectedToken)) {
           ws.close(4401, 'Unauthorized');
+          const killTimer = setTimeout(() => {
+            if (ws.readyState !== WebSocket.CLOSED) ws.terminate();
+          }, 1000);
+          killTimer.unref();
           return;
         }
       }
+      this.authenticatedClients.add(ws);
+      ws.on('close', () => {
+        this.authenticatedClients.delete(ws);
+      });
       try {
         ws.send(JSON.stringify({ type: 'hello', timestamp: new Date().toISOString() }));
       } catch {
@@ -59,9 +68,9 @@ export class WsHub {
   }
 
   private broadcast(type: string, payload: unknown): void {
-    if (this.wss.clients.size === 0) return;
+    if (this.authenticatedClients.size === 0) return;
     const msg = JSON.stringify({ type, payload });
-    for (const client of this.wss.clients) {
+    for (const client of this.authenticatedClients) {
       if (
         client.readyState === WebSocket.OPEN &&
         client.bufferedAmount < 4 * 1024 * 1024
@@ -100,7 +109,7 @@ export class WsHub {
    * never flood the browser UI.
    */
   emitPacket(pkt: CapturedPacket): void {
-    if (this.wss.clients.size === 0) return;
+    if (this.authenticatedClients.size === 0) return;
     if (this.packetBuffer.length < 40) {
       this.packetBuffer.push(pkt);
     }
@@ -123,6 +132,7 @@ export class WsHub {
     for (const client of this.wss.clients) {
       client.terminate();
     }
+    this.authenticatedClients.clear();
     this.wss.close();
   }
 }

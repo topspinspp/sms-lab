@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -150,7 +151,25 @@ export async function createSmsLabApp(options: SmsLabAppOptions = {}) {
     })
   );
 
-  app.get('/metrics', (_req, res) => {
+  const metricsPublic =
+    process.env.SMS_LAB_METRICS_PUBLIC === '1' ||
+    process.env.SMS_LAB_METRICS_PUBLIC === 'true';
+
+  app.get('/metrics', (req, res) => {
+    if (authToken && !metricsPublic) {
+      const authHeader = String(req.headers.authorization ?? '');
+      const provided = authHeader.toLowerCase().startsWith('bearer ')
+        ? authHeader.slice(7).trim()
+        : typeof req.headers['x-sms-lab-token'] === 'string'
+          ? req.headers['x-sms-lab-token'].trim()
+          : '';
+      const a = Buffer.from(provided);
+      const b = Buffer.from(authToken);
+      if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+        res.status(401).json({ error: '未授权访问 /metrics，请提供有效访问口令' });
+        return;
+      }
+    }
     res.setHeader('Content-Type', 'text/plain; version=0.0.4; charset=utf-8');
     res.send(formatPrometheusMetrics({ mockManager, loadRunner }));
   });

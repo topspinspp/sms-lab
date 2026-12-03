@@ -66,7 +66,10 @@ const TemplateSchema = z.object({
 
 const LoadTestSchema = z.object({
   name: z.string().default('短信协议压测任务'),
-  channelIds: z.array(z.string().min(1)).min(1),
+  channelIds: z
+    .array(z.string().min(1))
+    .min(1)
+    .transform((arr) => Array.from(new Set(arr))),
   loadMode: z.enum(['constant', 'step', 'burst', 'fixed_count']).default('constant'),
   targetQps: z.number().min(1).max(100000).default(50),
   stepStartQps: z.number().min(1).default(10),
@@ -175,13 +178,16 @@ export function createApiRouter(deps: {
     return crypto.timingSafeEqual(a, b);
   };
 
+  const trustProxy =
+    process.env.SMS_LAB_TRUST_PROXY === '1' || process.env.SMS_LAB_TRUST_PROXY === 'true';
+
   const getActorIp = (req: express.Request): string => {
-    const xff = req.headers['x-forwarded-for'];
+    const xff = trustProxy ? req.headers['x-forwarded-for'] : undefined;
     const raw =
       typeof xff === 'string' && xff.trim()
         ? xff.split(',')[0].trim()
         : req.socket.remoteAddress ?? '';
-    return raw.replace(/^::ffff:/, '');
+    return raw.replace(/^::ffff:/, '').replace(/[\r\n\t\x00-\x1f]/g, '');
   };
 
   const recordAudit = (
@@ -191,9 +197,10 @@ export function createApiRouter(deps: {
     detail?: Record<string, unknown>
   ) => {
     const actorIp = getActorIp(req);
-    deps.db.appendAuditLog({ action, target, actorIp, detail });
+    const safeTarget = target.replace(/[\r\n\t\x00-\x1f]/g, '');
+    deps.db.appendAuditLog({ action, target: safeTarget, actorIp, detail });
     console.log(
-      `[Audit] ${action} target=${target} ip=${actorIp} detail=${JSON.stringify(detail ?? {})}`
+      `[Audit] ${action} target=${safeTarget} ip=${actorIp} detail=${JSON.stringify(detail ?? {})}`
     );
   };
 
@@ -288,7 +295,17 @@ export function createApiRouter(deps: {
       createdAt: existing.createdAt,
     });
     if (saved.enabled === false) {
-      await deps.loadRunner.disconnectChannel(saved.id);
+      const releaseRes = await deps.loadRunner.disconnectChannel(saved.id);
+      if (existing.enabled !== false) {
+        recordAudit(req, 'channel.disable', saved.id, {
+          name: saved.name,
+          via: 'put',
+          disconnectedCount: releaseRes.disconnectedCount,
+          stoppedRun: releaseRes.stoppedRun,
+        });
+      }
+    } else if (existing.enabled === false) {
+      recordAudit(req, 'channel.enable', saved.id, { name: saved.name, via: 'put' });
     }
     res.json(saved);
   });
@@ -825,8 +842,10 @@ export function createApiRouter(deps: {
     res.json(deps.mockManager.setAllPerformanceMode(parsed.data.enabled));
   });
 
-  router.get('/stub/telemetry', (_req, res) => {
-    res.json(deps.mockManager.getTelemetry());
+  router.get('/stub/telemetry', (req, res) => {
+    const rawWindow = Number(req.query.windowSec);
+    const windowSec = Number.isFinite(rawWindow) && rawWindow > 0 ? rawWindow : undefined;
+    res.json(deps.mockManager.getTelemetry(windowSec));
   });
 
   const StubAccountSchema = z.object({

@@ -128,28 +128,31 @@ export class CmppClient implements ISmsClient {
       const failEarly = (err: Error) => {
         if (!settled) {
           settled = true;
+          clearTimeout(connectTimer);
           reject(err);
         }
       };
 
-      socket.once('error', (err) => {
+      const connectTimer = setTimeout(() => {
+        if (!settled) {
+          this.connectWaiter = null;
+          failEarly(new Error(`${this.protocol.toUpperCase()} CONNECT timeout`));
+          socket.destroy();
+        }
+      }, 8000);
+      connectTimer.unref();
+
+      socket.on('error', (err) => {
         failEarly(err);
       });
 
       socket.once('connect', () => {
         const seq = this.seqGen.next();
-        const timer = setTimeout(() => {
-          if (this.connectWaiter?.seq === seq) {
-            this.connectWaiter = null;
-            failEarly(new Error(`${this.protocol.toUpperCase()} CONNECT timeout`));
-            socket.destroy();
-          }
-        }, 8000);
-
         this.connectWaiter = {
           seq,
           resolve: () => {
             settled = true;
+            clearTimeout(connectTimer);
             this.connected = true;
             this.reconnectAttempts = 0;
             this.startHeartbeat();
@@ -159,7 +162,7 @@ export class CmppClient implements ISmsClient {
           reject: (err) => {
             failEarly(err);
           },
-          timer,
+          timer: connectTimer,
         };
 
         const pkt = encodeCmppConnect({
@@ -196,6 +199,8 @@ export class CmppClient implements ISmsClient {
           const cw = this.connectWaiter;
           this.connectWaiter = null;
           cw.reject(new Error('Connection closed during handshake'));
+        } else {
+          failEarly(new Error('Connection closed before handshake'));
         }
         for (const [seq, req] of this.pendingSubmits) {
           req.reject(new Error('Socket closed before CMPP_SUBMIT_RESP'));

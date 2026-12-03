@@ -632,7 +632,7 @@ export class SgipMockServer {
       }, 5000);
       timer.unref();
 
-      sock.once('error', (err) => {
+      sock.on('error', (err) => {
         clearTimeout(timer);
         this.allCallbackSockets.delete(sock);
         if (entry.socket === sock) {

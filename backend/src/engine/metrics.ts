@@ -165,6 +165,9 @@ export class MetricsCollector {
   ): void {
     const c = this.channelMap.get(channelId);
     if (!c) return;
+    if (activeConnections === 0 && inFlight === 0 && windowCapacity === 0) {
+      this.workerChannelState.delete(channelId);
+    }
     c.activeConnections = activeConnections;
     c.inFlight = inFlight;
     c.windowCapacity = windowCapacity;

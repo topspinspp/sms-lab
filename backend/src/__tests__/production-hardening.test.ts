@@ -159,20 +159,29 @@ describe('Production Hardening: Per-Channel Connections, Weighted Dispatch, Auth
       assert.equal(statusAnon.authRequired, true);
       assert.equal(statusAnon.authenticated, false);
 
-      // Protected REST routes reject missing or wrong token with 401
+      // Protected REST routes & /metrics reject missing or wrong token with 401
       const unauthChannels = await fetch(`${authUrl}/api/channels`);
       assert.equal(unauthChannels.status, 401);
+
+      const unauthMetrics = await fetch(`${authUrl}/metrics`);
+      assert.equal(unauthMetrics.status, 401);
 
       const badTokenChannels = await fetch(`${authUrl}/api/channels`, {
         headers: { Authorization: 'Bearer wrong-token' },
       });
       assert.equal(badTokenChannels.status, 401);
 
-      // Valid Bearer token succeeds
+      // Valid Bearer token succeeds on both REST API and /metrics
       const okChannels = await fetch(`${authUrl}/api/channels`, {
         headers: { Authorization: `Bearer ${SECRET}` },
       });
       assert.equal(okChannels.status, 200);
+
+      const okMetrics = await fetch(`${authUrl}/metrics`, {
+        headers: { Authorization: `Bearer ${SECRET}` },
+      });
+      assert.equal(okMetrics.status, 200);
+      assert.ok((await okMetrics.text()).includes('sms_lab_loadtest_running'));
 
       const statusAuthed = (await (
         await fetch(`${authUrl}/api/auth/status`, {
@@ -343,5 +352,56 @@ describe('Production Hardening: Per-Channel Connections, Weighted Dispatch, Auth
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it('6. preserves weighted traffic ratio under multi-worker (loadWorkers=2) even when connection counts are inverted (4 conns weight=1 vs 1 conn weight=4)', async () => {
+    const cmpp2 = appCtx.db.getChannel('ch-mock-cmpp2')!;
+    const smgp3 = appCtx.db.getChannel('ch-mock-smgp3')!;
+    appCtx.db.upsertChannel({ ...cmpp2, connections: 4, enabled: true });
+    appCtx.db.upsertChannel({ ...smgp3, connections: 1, enabled: true });
+
+    const startRes = await fetch(`${baseUrl}/api/load-tests/start`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Multi-Worker Inverted Conns Weighted Dispatch (1:4)',
+        channelIds: ['ch-mock-cmpp2', 'ch-mock-smgp3'],
+        loadMode: 'fixed_count',
+        totalMessages: 100,
+        targetQps: 200,
+        durationSec: 15,
+        connectionsPerChannel: 1,
+        useChannelConnections: true,
+        channelDispatchMode: 'weighted',
+        channelWeights: {
+          'ch-mock-cmpp2': 1,
+          'ch-mock-smgp3': 4,
+        },
+        windowSize: 32,
+        loadWorkers: 2,
+        packetCaptureMode: 'off',
+        enableReportTracking: false,
+        drainTimeoutSec: 0,
+        scenarios: [{ templateId: 'tpl-normal-otp', weight: 1 }],
+      }),
+    });
+    assert.equal(startRes.status, 201);
+    const run = (await startRes.json()) as TestRunRecord;
+
+    const done = await waitUntil(() => !appCtx.loadRunner.isRunning(), 12_000);
+    assert.equal(done, true);
+
+    const detailRes = await fetch(`${baseUrl}/api/load-tests/${run.id}`);
+    const detail = (await detailRes.json()) as { run: TestRunRecord };
+    const chMetrics = detail.run.summary?.channelMetrics ?? [];
+    const mCmpp2 = chMetrics.find((m) => m.channelId === 'ch-mock-cmpp2');
+    const mSmgp3 = chMetrics.find((m) => m.channelId === 'ch-mock-smgp3');
+    const sentA = mCmpp2?.pduSent ?? 0;
+    const sentB = mSmgp3?.pduSent ?? 0;
+
+    assert.ok(
+      sentB >= 65 && sentB <= 90 && sentA >= 10 && sentA <= 35,
+      `Expected SMGP3 (weight=4, 1 conn) to receive ~80% traffic over CMPP2 (weight=1, 4 conns), got CMPP2=${sentA}, SMGP3=${sentB}`
+    );
   });
 });

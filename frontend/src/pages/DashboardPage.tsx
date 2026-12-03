@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type {
   ChannelConfig,
   FailedSample,
@@ -20,6 +20,13 @@ import {
 } from 'recharts';
 import { api } from '../api/client.ts';
 import { ProtocolBadge, RunStatusBadge } from '../components/StatusBadge.tsx';
+import {
+  downsampleSeries,
+  formatElapsedAxis,
+  formatWindowDuration,
+  TimeWindowSelector,
+  type TimeWindowSec,
+} from '../components/TimeWindowSelector.tsx';
 import { useToast } from '../components/Toast.tsx';
 
 type ScopeMode = 'throughput' | 'latency' | 'split';
@@ -44,11 +51,19 @@ export function DashboardPage({
   const { pushToast } = useToast();
   const [qpsInput, setQpsInput] = useState('200');
   const [scopeMode, setScopeMode] = useState<ScopeMode>('throughput');
+  const [windowSec, setWindowSec] = useState<TimeWindowSec>(300);
   const [diagTab, setDiagTab] = useState<'errors' | 'failures'>('errors');
   const [activeFailures, setActiveFailures] = useState<FailedSample[]>([]);
   const [busy, setBusy] = useState(false);
 
   const activeRunId = activeRun?.id ?? null;
+  const activeTargetQps = activeRun?.config.targetQps;
+  useEffect(() => {
+    if (activeRunId && typeof activeTargetQps === 'number' && activeTargetQps >= 1) {
+      setQpsInput(String(activeTargetQps));
+    }
+  }, [activeRunId, activeTargetQps]);
+
   useEffect(() => {
     if (diagTab !== 'failures') return;
     let cancelled = false;
@@ -81,17 +96,61 @@ export function DashboardPage({
     latestHistoryRun?.config.rateLimitUnit ??
     'logical';
   const rateUnitLabel = rateUnit === 'pdu' ? 'PDU/s' : '条/s';
-  const chartData = historySeries.map((pt) => ({
-    sec: `${Math.round(pt.elapsedMs / 1000)}s`,
-    pduTps: pt.pduTps,
-    logicalTps: pt.logicalTps,
-    respTps: pt.respTps,
-    reportTps: pt.reportTps,
-    targetQps: pt.targetQps,
-    p50: pt.submitLatency.p50,
-    p95: pt.submitLatency.p95,
-    p99: pt.submitLatency.p99,
-  }));
+  const windowedSeries = useMemo(
+    () => (windowSec > 0 ? historySeries.slice(-windowSec) : historySeries),
+    [historySeries, windowSec]
+  );
+
+  const chartData = useMemo(() => {
+    const maxSec =
+      windowedSeries.length > 0
+        ? Math.round(windowedSeries[windowedSeries.length - 1].elapsedMs / 1000)
+        : 0;
+    const useClock = maxSec >= 120;
+    const mapped = windowedSeries.map((pt) => ({
+      sec: formatElapsedAxis(pt.elapsedMs / 1000, useClock),
+      pduTps: pt.pduTps,
+      logicalTps: pt.logicalTps,
+      respTps: pt.respTps,
+      reportTps: pt.reportTps,
+      targetQps: pt.targetQps,
+      p50: pt.submitLatency.p50,
+      p95: pt.submitLatency.p95,
+      p99: pt.submitLatency.p99,
+    }));
+    const round1 = (sum: number, n: number) => Math.round((sum / n) * 10) / 10;
+    return downsampleSeries(mapped, 180, (bucket) => {
+      let pduTps = 0,
+        logicalTps = 0,
+        respTps = 0,
+        reportTps = 0,
+        p50 = 0,
+        p95 = 0,
+        p99 = 0;
+      const n = bucket.length;
+      for (let i = 0; i < n; i++) {
+        const b = bucket[i];
+        pduTps += b.pduTps;
+        logicalTps += b.logicalTps;
+        respTps += b.respTps;
+        reportTps += b.reportTps;
+        p50 += b.p50;
+        if (b.p95 > p95) p95 = b.p95;
+        if (b.p99 > p99) p99 = b.p99;
+      }
+      return {
+        sec: bucket[n - 1].sec,
+        pduTps: round1(pduTps, n),
+        logicalTps: round1(logicalTps, n),
+        respTps: round1(respTps, n),
+        reportTps: round1(reportTps, n),
+        targetQps: bucket[n - 1].targetQps,
+        p50: round1(p50, n),
+        p95: Math.round(p95 * 100) / 100,
+        p99: Math.round(p99 * 100) / 100,
+      };
+    });
+  }, [windowedSeries]);
 
   const handleStop = async () => {
     setBusy(true);
@@ -120,10 +179,11 @@ export function DashboardPage({
   };
 
   const handleQuickDemoRun = async () => {
-    const mockIds = channels.filter((c) => c.isBuiltinMock).map((c) => c.id);
-    const targetIds = mockIds.length > 0 ? mockIds : channels.slice(0, 4).map((c) => c.id);
+    const enabledChannels = channels.filter((c) => c.enabled !== false);
+    const mockIds = enabledChannels.filter((c) => c.isBuiltinMock).map((c) => c.id);
+    const targetIds = mockIds.length > 0 ? mockIds : enabledChannels.slice(0, 4).map((c) => c.id);
     if (targetIds.length === 0) {
-      pushToast('error', '未找到可用的通道，请先配置通道');
+      pushToast('error', '未找到已启用的通道，请先在通道管理中启用通道');
       return;
     }
     setBusy(true);
@@ -182,7 +242,9 @@ export function DashboardPage({
               {activeRun
                 ? activeRun.name
                 : s
-                  ? '最近一次压测波形快照'
+                  ? chartData.length > 0
+                    ? '最近一次压测波形快照'
+                    : '最近一次压测摘要（点击右侧载入波形）'
                   : '实时协议示波器待机中'}
             </h1>
             {s && <RunStatusBadge status={s.status} />}
@@ -216,30 +278,44 @@ export function DashboardPage({
                   目标 {s.targetQps} {rateUnitLabel}
                 </span>
                 <span>待回执 {s.pendingReports}</span>
+                {historySeries.length > 0 && (
+                  <span>
+                    采样 {windowedSeries.length}s
+                    {windowSec > 0 ? ` / ${formatWindowDuration(windowSec)}` : ' (全部)'}
+                  </span>
+                )}
               </div>
             )}
           </div>
 
-          <div className="flex items-center rounded-[5px] border border-scope-line bg-scope p-0.5 text-xs">
-            {(
-              [
-                { id: 'throughput', label: '吞吐波形' },
-                { id: 'latency', label: '延迟分位' },
-                { id: 'split', label: '双图并排' },
-              ] as const
-            ).map((opt) => (
-              <button
-                key={opt.id}
-                onClick={() => setScopeMode(opt.id)}
-                className={`rounded-[4px] px-2.5 py-1 font-medium transition-colors ${
-                  scopeMode === opt.id
-                    ? 'bg-scope-pill text-scope-ink'
-                    : 'text-scope-ink-3 hover:text-scope-ink'
-                }`}
-              >
-                {opt.label}
-              </button>
-            ))}
+          <div className="flex flex-wrap items-center gap-2">
+            <TimeWindowSelector
+              value={windowSec}
+              onChange={setWindowSec}
+              includeAll
+              ariaLabel="压测监控采样时间窗口"
+            />
+            <div className="flex items-center rounded-[5px] border border-scope-line bg-scope p-0.5 text-xs">
+              {(
+                [
+                  { id: 'throughput', label: '吞吐波形' },
+                  { id: 'latency', label: '延迟分位' },
+                  { id: 'split', label: '双图并排' },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  onClick={() => setScopeMode(opt.id)}
+                  className={`rounded-[4px] px-2.5 py-1 font-medium transition-colors ${
+                    scopeMode === opt.id
+                      ? 'bg-scope-pill text-scope-ink'
+                      : 'text-scope-ink-3 hover:text-scope-ink'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
           </div>
         </div>
 
