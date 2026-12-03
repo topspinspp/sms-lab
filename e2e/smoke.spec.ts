@@ -6,7 +6,7 @@ const NAV_TABS = [
   { label: '场景实验室', assertText: '140 字节 PDU 分片刻度尺' },
   { label: '运营商挡板', assertText: '上行短信 (MO) 反向推送模拟' },
   { label: '通道管理', assertText: '运营商通道管理' },
-  { label: '抓包审计', assertText: '压测通道过滤' },
+  { label: '抓包审计', assertText: '通道筛选' },
   { label: '历史报告', assertText: /历史压测记录/ },
 ];
 
@@ -18,8 +18,8 @@ test.describe.serial('SMS-Lab Full-Stack UI E2E Smoke Suite', () => {
     await page.goto('/');
 
     await expect(page.getByText('SMS-Lab')).toBeVisible();
-    await expect(page.getByText('实时流在线')).toBeVisible();
-    await expect(page.getByText(/运营商挡板 4\/4/)).toBeVisible();
+    await expect(page.locator('header').getByText('在线', { exact: true })).toBeVisible();
+    await expect(page.locator('header').getByText(/挡板 4\/4/)).toBeVisible();
 
     // Helper to compute relative RGB brightness (0-255) of a locator's backgroundColor
     const getBgLuminance = async (selector: string) =>
@@ -115,7 +115,7 @@ test.describe.serial('SMS-Lab Full-Stack UI E2E Smoke Suite', () => {
     await expect(page.getByText(/100% 无损匹配/)).toBeVisible();
 
     await page.getByRole('button', { name: '发送并核验' }).click();
-    await expect(page.getByText('发送完成', { exact: true })).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByText('实发与回执核验完成', { exact: true })).toBeVisible({ timeout: 15_000 });
     await expect(page.getByText('网关重组 100% 无损一致', { exact: true })).toBeVisible();
 
     // Run 12-case automated conformance suite
@@ -165,7 +165,7 @@ test.describe.serial('SMS-Lab Full-Stack UI E2E Smoke Suite', () => {
     });
 
     // Wait until the short run completes (status pill in top bar disappears)
-    await expect(page.getByRole('button', { name: '压测进行中' })).toHaveCount(0, {
+    await expect(page.getByRole('button', { name: '压测运行中' })).toHaveCount(0, {
       timeout: 25_000,
     });
 
@@ -177,12 +177,14 @@ test.describe.serial('SMS-Lab Full-Stack UI E2E Smoke Suite', () => {
     page.on('pageerror', (err) => pageErrors.push(err.message));
 
     await page.goto('/#packets');
-    await expect(page.getByText('压测通道过滤')).toBeVisible();
+    const channelFilterBtn = page.getByRole('button', { name: /通道筛选/ });
+    await expect(channelFilterBtn).toBeVisible();
 
     // Should already have captured packets from previous steps
     await expect(page.getByText(/^[1-9]\d* 帧$/)).toBeVisible();
 
-    // Filter by built-in CMPP 2.0 channel chip
+    // Expand collapsible channel filter bar & filter by built-in CMPP 2.0 channel chip
+    await channelFilterBtn.click();
     const cmppChip = page.locator('button', { hasText: '内置移动 CMPP 2.0 通道' }).first();
     await cmppChip.click();
     await expect(page.locator('tbody tr').first()).toBeVisible();
@@ -287,7 +289,8 @@ test.describe.serial('SMS-Lab Full-Stack UI E2E Smoke Suite', () => {
 
     await page.goto('/#mock');
     await expect(page.getByRole('heading', { name: '运营商挡板服务工作台' })).toBeVisible();
-    await expect(page.getByRole('button', { name: '已对外监听 0.0.0.0' })).toBeVisible();
+    await expect(page.getByText('对外 0.0.0.0', { exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: '切回本机' })).toBeVisible();
 
     // Rule Engine tab: quick preset inject & cleanup
     await page.getByRole('button', { name: /响应规则引擎/ }).click();
@@ -365,7 +368,7 @@ test.describe.serial('SMS-Lab Full-Stack UI E2E Smoke Suite', () => {
     await page.getByRole('button', { name: '关闭抓包 (高速)' }).click();
     await expect(page.getByText('关闭(高速)')).toBeVisible();
     await page.getByLabel('发压多核并行引擎').selectOption('4');
-    await expect(page.getByText('4核')).toBeVisible();
+    await expect(page.locator('aside').getByText(/4\s*核/)).toBeVisible();
 
     expect(pageErrors).toEqual([]);
   });

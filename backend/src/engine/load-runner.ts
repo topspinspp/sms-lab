@@ -46,6 +46,57 @@ import { DynamicRateLimiter } from './rate-limiter.js';
 import { sendRunWebhookNotification } from './webhook.js';
 
 const PLACEHOLDER_RE = /\{(seq|rand6|time|phone)\}/;
+const CONNECT_BATCH_SIZE = 20;
+
+function gcd(a: number, b: number): number {
+  let x = Math.abs(Math.trunc(a));
+  let y = Math.abs(Math.trunc(b));
+  while (y !== 0) {
+    const t = y;
+    y = x % y;
+    x = t;
+  }
+  return x || 1;
+}
+
+function buildChannelDispatchRing<T extends { config: ChannelConfig; clients: ISmsClient[] }>(
+  pools: T[],
+  config: LoadTestConfig
+): T[] {
+  const live = pools.filter((p) => p.clients.length > 0);
+  if (live.length <= 1) return live;
+  const mode = config.channelDispatchMode ?? 'equal';
+  if (mode === 'equal') return live;
+
+  const rawWeights = live.map((p) => {
+    if (mode === 'by_connections') {
+      return Math.max(1, p.clients.length);
+    }
+    return Math.max(1, Math.min(100, Math.round(config.channelWeights?.[p.config.id] ?? 1)));
+  });
+
+  let divisor = rawWeights[0];
+  for (let i = 1; i < rawWeights.length; i++) {
+    divisor = gcd(divisor, rawWeights[i]);
+  }
+  const scaled = rawWeights.map((w) => Math.max(1, Math.round(w / divisor)));
+  const total = scaled.reduce((a, b) => a + b, 0);
+  // Interleave smoothly (weighted round-robin) so bursts don't cluster on one channel
+  const ring: T[] = [];
+  const current = new Array<number>(live.length).fill(0);
+  for (let step = 0; step < total; step++) {
+    let bestIdx = 0;
+    for (let i = 0; i < live.length; i++) {
+      current[i] += scaled[i];
+      if (current[i] > current[bestIdx]) {
+        bestIdx = i;
+      }
+    }
+    current[bestIdx] -= total;
+    ring.push(live[bestIdx]);
+  }
+  return ring;
+}
 
 interface ActiveLoadWorkerHandle {
   workerId: number;
@@ -73,6 +124,8 @@ export class LoadRunner {
   private activeMetrics: MetricsCollector | null = null;
   private activeRateLimiter: DynamicRateLimiter | null = null;
   private activeWorkers: ActiveLoadWorkerHandle[] = [];
+  private activePools: ActiveChannelPool[] = [];
+  private activeChannelIds = new Set<string>();
   private starting = false;
   private stopRequested = false;
   private activeLoopPromise: Promise<void> | null = null;
@@ -136,6 +189,49 @@ export class LoadRunner {
     }
   }
 
+  /**
+   * Immediately release and disconnect all active TCP connections held for a specific channel.
+   * Called when a channel is disabled or deleted.
+   */
+  async disconnectChannel(
+    channelId: string
+  ): Promise<{ disconnectedCount: number; stoppedRun: boolean }> {
+    let disconnectedCount = 0;
+    let stoppedRun = false;
+
+    // 1. Single-thread active pools
+    for (let i = this.activePools.length - 1; i >= 0; i--) {
+      const pool = this.activePools[i];
+      if (pool.config.id !== channelId) continue;
+      const clients = pool.clients.splice(0, pool.clients.length);
+      this.activePools.splice(i, 1);
+      for (const c of clients) {
+        disconnectedCount++;
+        await c.disconnect().catch(() => {});
+      }
+      this.activeMetrics?.updateChannelPoolState(channelId, 0, 0, 0);
+    }
+
+    // 2. Multi-worker active pools
+    if (this.activeWorkers.length > 0 && this.activeChannelIds.has(channelId)) {
+      for (const h of this.activeWorkers) {
+        h.worker.postMessage({ type: 'disconnectChannel', channelId });
+      }
+      disconnectedCount += Math.max(1, this.activeRun?.config.connectionsPerChannel ?? 1);
+      this.activeMetrics?.updateChannelPoolState(channelId, 0, 0, 0);
+    }
+
+    this.activeChannelIds.delete(channelId);
+
+    // If all channels in the currently running test have been disabled, stop the run cleanly
+    if (this.activeRun && this.activeChannelIds.size === 0) {
+      stoppedRun = true;
+      await this.stopRun();
+    }
+
+    return { disconnectedCount, stoppedRun };
+  }
+
   async startRun(config: LoadTestConfig): Promise<TestRunRecord> {
     if (this.activeRun || this.starting) {
       throw new Error('已有压测任务正在运行，请先停止后再启动新任务');
@@ -145,12 +241,17 @@ export class LoadRunner {
     try {
 
     const allChannels = this.deps.db.listChannels();
-    const selectedChannels = config.channelIds
+    const matchedChannels = config.channelIds
       .map((id) => allChannels.find((c) => c.id === id))
       .filter((c): c is ChannelConfig => Boolean(c));
 
-    if (selectedChannels.length === 0) {
+    if (matchedChannels.length === 0) {
       throw new Error('请至少选择一个有效的协议通道');
+    }
+
+    const selectedChannels = matchedChannels.filter((c) => c.enabled !== false);
+    if (selectedChannels.length === 0) {
+      throw new Error('所选通道均已停用，请先在通道管理中启用后再启动压测');
     }
 
     const allTemplates = this.deps.db.listTemplates();
@@ -187,10 +288,10 @@ export class LoadRunner {
       config.rateLimitUnit ?? 'logical'
     );
     const rateLimiter = new DynamicRateLimiter(config);
-    const connsPerChannel = Math.max(1, Math.min(32, config.connectionsPerChannel || 1));
+    this.activeChannelIds = new Set(selectedChannels.map((c) => c.id));
 
     // Decide whether to fan out across multi-core worker_threads (Scheme B)
-    const workerPlan = this.planWorkerShards(config, selectedChannels, connsPerChannel);
+    const workerPlan = this.planWorkerShards(config, selectedChannels);
     if (workerPlan.length >= 2) {
       return await this.startMultiWorkerRun({
         runRecord,
@@ -218,18 +319,20 @@ export class LoadRunner {
             }
           : (pkt: RawPacketEvent) => this.deps.packetCapture.record(pkt);
 
-    // Connect all channel client pools
+    // Connect all channel client pools in controlled concurrent batches (fast 200-conn ramp-up)
     const pools: ActiveChannelPool[] = [];
 
     try {
+      const pendingConnects: ISmsClient[] = [];
       for (const ch of selectedChannels) {
+        const chConns = this.resolveChannelConnections(ch, config);
         const effectiveCfg: ChannelConfig = {
           ...ch,
           windowSize: config.windowSize || ch.windowSize || 32,
         };
         const clients: ISmsClient[] = [];
         pools.push({ config: effectiveCfg, clients, rrIndex: 0 });
-        for (let i = 0; i < connsPerChannel; i++) {
+        for (let i = 0; i < chConns; i++) {
           const client = createSmsClient(effectiveCfg);
           if (clientOnPacket) {
             client.onPacket = clientOnPacket;
@@ -248,8 +351,14 @@ export class LoadRunner {
             };
           }
           clients.push(client);
-          await client.connect();
+          pendingConnects.push(client);
         }
+      }
+
+      for (let offset = 0; offset < pendingConnects.length; offset += CONNECT_BATCH_SIZE) {
+        if (this.stopRequested) break;
+        const batch = pendingConnects.slice(offset, offset + CONNECT_BATCH_SIZE);
+        await Promise.all(batch.map((c) => c.connect()));
       }
     } catch (err) {
       for (const p of pools) {
@@ -273,6 +382,7 @@ export class LoadRunner {
     this.activeRun = runRecord;
     this.activeMetrics = metrics;
     this.activeRateLimiter = rateLimiter;
+    this.activePools = pools;
     this.stopRequested = false;
     this.deps.onRunStateChange?.(runRecord);
 
@@ -291,10 +401,16 @@ export class LoadRunner {
     }
   }
 
+  private resolveChannelConnections(ch: ChannelConfig, config: LoadTestConfig): number {
+    if (config.useChannelConnections) {
+      return Math.max(1, Math.min(200, Number(ch.connections ?? 2) || 2));
+    }
+    return Math.max(1, Math.min(200, config.connectionsPerChannel || 1));
+  }
+
   private planWorkerShards(
     config: LoadTestConfig,
-    channels: ChannelConfig[],
-    connsPerChannel: number
+    channels: ChannelConfig[]
   ): Array<{ shards: LoadWorkerChannelShard[]; weight: number; totalConnections: number }> {
     const requested = config.loadWorkers ?? 0;
     if (requested === 1) return [];
@@ -332,6 +448,7 @@ export class LoadRunner {
     let nextRr = 0;
 
     for (const ch of channels) {
+      const chConns = this.resolveChannelConnections(ch, config);
       if (ch.protocol === 'sgip12') {
         const cbKey = `${ch.sgipCallbackHost || '0.0.0.0'}:${ch.sgipCallbackPort || 8802}`;
         let targetBucket = sgipPortToBucket.get(cbKey);
@@ -345,10 +462,10 @@ export class LoadRunner {
           }
           sgipPortToBucket.set(cbKey, targetBucket);
         }
-        buckets[targetBucket].set(ch.id, { channel: ch, connections: connsPerChannel });
-        bucketConnCounts[targetBucket] += connsPerChannel;
+        buckets[targetBucket].set(ch.id, { channel: ch, connections: chConns });
+        bucketConnCounts[targetBucket] += chConns;
       } else {
-        for (let c = 0; c < connsPerChannel; c++) {
+        for (let c = 0; c < chConns; c++) {
           const b = nextRr % desiredWorkers;
           nextRr++;
           const existing = buckets[b].get(ch.id);
@@ -790,14 +907,27 @@ export class LoadRunner {
           continue;
         }
 
+        let dispatchRing = buildChannelDispatchRing(pools, config);
+        let lastPoolCount = pools.length;
         for (const c of allClients) c.cork?.();
         try {
           let budget = granted;
           while (budget > 0 && !this.stopRequested && seqCounter < targetTotalMsgs) {
+            if (pools.length !== lastPoolCount) {
+              dispatchRing = buildChannelDispatchRing(pools, config);
+              lastPoolCount = pools.length;
+            }
+            if (dispatchRing.length === 0) {
+              this.stopRequested = true;
+              break;
+            }
             seqCounter++;
 
-            const pool = pools[poolRr % pools.length];
+            const pool = dispatchRing[poolRr % dispatchRing.length];
             poolRr++;
+            if (!pool || pool.clients.length === 0) {
+              continue;
+            }
             const connectedClients = pool.clients.filter((c) => c.isConnected());
             const client =
               connectedClients.length > 0
@@ -1000,6 +1130,8 @@ export class LoadRunner {
       this.activeRun = null;
       this.activeMetrics = null;
       this.activeRateLimiter = null;
+      this.activePools = [];
+      this.activeChannelIds.clear();
       this.activeLoopPromise = null;
       this.deps.onRunStateChange?.(runRecord);
     }

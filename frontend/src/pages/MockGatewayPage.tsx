@@ -333,6 +333,14 @@ export function MockGatewayPage({
   };
 
   const handleBindHostAll = async (host: string) => {
+    if (
+      host === '127.0.0.1' &&
+      !window.confirm(
+        '确认将全部挡板切回 127.0.0.1 仅本机监听？\n\n此操作会重启监听端口并立即断开所有外部压测客户端连接。'
+      )
+    ) {
+      return;
+    }
     try {
       await api.setStubBindHost(host);
       pushToast(
@@ -551,18 +559,37 @@ export function MockGatewayPage({
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2 text-xs">
-            <button
-              type="button"
-              onClick={() => handleBindHostAll(allPublic ? '127.0.0.1' : '0.0.0.0')}
-              className={`inline-flex h-8 items-center gap-1.5 rounded-[5px] border px-3 font-medium transition-colors ${
-                allPublic
-                  ? 'border-ok/40 bg-ok/10 text-ok hover:bg-ok/15'
-                  : 'border-line-strong bg-bench text-ink-2 hover:border-brand hover:text-brand'
-              }`}
-            >
-              <Globe className="h-3.5 w-3.5" />
-              <span>{allPublic ? '已对外监听 0.0.0.0' : '开放外部监听 (0.0.0.0)'}</span>
-            </button>
+            <div className="inline-flex h-8 items-center divide-x divide-line overflow-hidden rounded-[6px] border border-line-strong bg-bench">
+              <span
+                className={`inline-flex h-full items-center gap-1.5 px-2.5 font-medium ${
+                  allPublic ? 'text-ok' : 'text-ink-2'
+                }`}
+              >
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    allPublic ? 'bg-ok' : 'bg-ink-3'
+                  }`}
+                />
+                <span>{allPublic ? '对外 0.0.0.0' : '本机 127.0.0.1'}</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => handleBindHostAll(allPublic ? '127.0.0.1' : '0.0.0.0')}
+                title={
+                  allPublic
+                    ? '点击切回仅本机监听（将断开外部连接）'
+                    : '点击开放 0.0.0.0 允许外部客户端连接'
+                }
+                className={`inline-flex h-full items-center gap-1 px-2.5 font-medium transition-colors ${
+                  allPublic
+                    ? 'text-ink-2 hover:bg-danger/10 hover:text-danger'
+                    : 'text-brand hover:bg-brand/10'
+                }`}
+              >
+                <Globe className="h-3.5 w-3.5" />
+                <span>{allPublic ? '切回本机' : '开放外部'}</span>
+              </button>
+            </div>
             <button
               type="button"
               onClick={handleTogglePerfAll}
@@ -1310,24 +1337,24 @@ export function MockGatewayPage({
                   )}
 
                   {/* Counters Ledger */}
-                  <div className="grid grid-cols-3 divide-x divide-line rounded-[6px] border border-line bg-bench text-center">
+                  <div className="grid grid-cols-3 divide-x divide-line/70 border-y border-line/70 bg-bench/50 text-center">
                     <div className="py-2">
-                      <div className="text-[11px] text-ink-3">活动会话</div>
-                      <div className="mt-0.5 font-mono text-sm font-semibold text-brand tabular-nums">
+                      <div className="text-xs text-ink-3">活动会话</div>
+                      <div className="mt-0.5 text-sm font-semibold text-brand tabular-nums">
                         {m.activeSessions}
                       </div>
                     </div>
                     <div className="py-2">
-                      <div className="text-[11px] text-ink-3">接收 / 拒收</div>
-                      <div className="mt-0.5 font-mono text-sm font-semibold tabular-nums">
+                      <div className="text-xs text-ink-3">接收 / 拒收</div>
+                      <div className="mt-0.5 text-sm font-semibold tabular-nums">
                         <span className="text-ok">{m.totalReceived}</span>
                         <span className="mx-1 text-line-strong">/</span>
                         <span className="text-danger">{m.totalFailed}</span>
                       </div>
                     </div>
                     <div className="py-2">
-                      <div className="text-[11px] text-ink-3">已推回执</div>
-                      <div className="mt-0.5 font-mono text-sm font-semibold text-ink tabular-nums">
+                      <div className="text-xs text-ink-3">已推回执</div>
+                      <div className="mt-0.5 text-sm font-semibold text-ink tabular-nums">
                         {m.totalReportsSent}
                       </div>
                     </div>
@@ -1444,25 +1471,27 @@ export function MockGatewayPage({
                   </div>
 
                   {/* Combined Footer */}
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="text-[11px] text-ink-3">快捷注入：</span>
-                      {FAULT_PRESETS.map((preset) => (
-                        <button
-                          key={preset.label}
-                          onClick={() => saveConfig(m, preset.patch)}
-                          disabled={savingId === id}
-                          className="rounded-[4px] border border-line bg-bench px-2 py-0.5 text-[11px] text-ink-2 hover:border-brand hover:text-brand"
-                        >
-                          {preset.label}
-                        </button>
-                      ))}
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line/70 pt-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-xs text-ink-3">快捷注入</span>
+                      <div className="inline-flex divide-x divide-line overflow-hidden rounded-[5px] border border-line bg-bench">
+                        {FAULT_PRESETS.map((preset) => (
+                          <button
+                            key={preset.label}
+                            onClick={() => saveConfig(m, preset.patch)}
+                            disabled={savingId === id}
+                            className="px-2.5 py-1 text-xs text-ink-2 transition-colors hover:bg-panel hover:text-brand disabled:opacity-50"
+                          >
+                            {preset.label}
+                          </button>
+                        ))}
+                      </div>
                     </div>
 
                     <button
                       onClick={() => saveConfig(m)}
                       disabled={savingId === id}
-                      className="inline-flex items-center gap-1.5 rounded-[5px] border border-line-strong bg-bench px-3 py-1.5 text-xs font-medium text-ink hover:border-brand hover:bg-panel hover:text-brand"
+                      className="inline-flex items-center gap-1.5 rounded-[6px] border border-line-strong bg-bench px-3 py-1.5 text-xs font-medium text-ink transition-colors hover:border-brand hover:bg-panel hover:text-brand"
                     >
                       <Save className="h-3.5 w-3.5 text-brand" />
                       <span>应用模拟参数</span>

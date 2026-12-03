@@ -3,6 +3,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
   BUILTIN_TEMPLATES,
+  type AuditLogEntry,
   type ChannelConfig,
   type FailedSample,
   type LoadTestConfig,
@@ -131,11 +132,23 @@ export class SmsLabDatabase {
         updated_at TEXT NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS audit_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        action TEXT NOT NULL,
+        target TEXT NOT NULL,
+        actor_ip TEXT NOT NULL DEFAULT '',
+        detail_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL
+      );
+
       CREATE INDEX IF NOT EXISTS idx_run_snapshots_run_id ON run_snapshots(run_id, elapsed_ms);
+      CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs(created_at DESC);
     `);
 
     this.ensureColumn('channels', 'auto_prefix_86', 'INTEGER NOT NULL DEFAULT 0');
     this.ensureColumn('channels', 'ext_code', "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn('channels', 'connections', 'INTEGER NOT NULL DEFAULT 2');
+    this.ensureColumn('channels', 'enabled', 'INTEGER NOT NULL DEFAULT 1');
     this.ensureColumn('test_runs', 'failed_samples_json', 'TEXT');
   }
 
@@ -316,6 +329,8 @@ export class SmsLabDatabase {
       sgipCallbackHost: String(row.sgip_callback_host),
       sgipCallbackPort: Number(row.sgip_callback_port),
       windowSize: Number(row.window_size),
+      connections: Math.max(1, Math.min(200, Number(row.connections ?? 2) || 2)),
+      enabled: row.enabled === undefined || row.enabled === null ? true : Number(row.enabled) !== 0,
       heartbeatIntervalMs: Number(row.heartbeat_interval_ms),
       reconnectEnabled: Number(row.reconnect_enabled) === 1,
       isBuiltinMock: Number(row.is_builtin_mock) === 1,
@@ -348,9 +363,9 @@ export class SmsLabDatabase {
       .prepare(
         `INSERT INTO channels (
           id, name, protocol, host, port, account, password, sp_id, service_id,
-          node_id, sgip_callback_host, sgip_callback_port, window_size,
+          node_id, sgip_callback_host, sgip_callback_port, window_size, connections, enabled,
           heartbeat_interval_ms, reconnect_enabled, is_builtin_mock, auto_prefix_86, ext_code, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           name=excluded.name,
           protocol=excluded.protocol,
@@ -364,6 +379,8 @@ export class SmsLabDatabase {
           sgip_callback_host=excluded.sgip_callback_host,
           sgip_callback_port=excluded.sgip_callback_port,
           window_size=excluded.window_size,
+          connections=excluded.connections,
+          enabled=excluded.enabled,
           heartbeat_interval_ms=excluded.heartbeat_interval_ms,
           reconnect_enabled=excluded.reconnect_enabled,
           is_builtin_mock=excluded.is_builtin_mock,
@@ -385,6 +402,8 @@ export class SmsLabDatabase {
         ch.sgipCallbackHost,
         ch.sgipCallbackPort,
         ch.windowSize,
+        Math.max(1, Math.min(200, Number(ch.connections ?? 2) || 2)),
+        ch.enabled === false ? 0 : 1,
         ch.heartbeatIntervalMs,
         ch.reconnectEnabled ? 1 : 0,
         ch.isBuiltinMock ? 1 : 0,
@@ -494,6 +513,92 @@ export class SmsLabDatabase {
         failedSamples ? JSON.stringify(failedSamples) : null,
         id
       );
+
+    if (status === 'completed' || status === 'stopped' || status === 'failed') {
+      const envMax = Number(process.env.SMS_LAB_MAX_RUNS);
+      const maxRuns = Number.isFinite(envMax) && envMax >= 1 ? Math.floor(envMax) : 200;
+      this.pruneOldTestRuns(maxRuns);
+    }
+  }
+
+  /**
+   * Keeps only the latest `maxRuns` historical test runs and removes older runs +
+   * their per-second snapshots to prevent unbounded SQLite growth in long-lived deployments.
+   */
+  pruneOldTestRuns(maxRuns = 200): number {
+    const keep = Math.max(1, Math.floor(maxRuns));
+    const staleRows = this.db
+      .prepare(
+        `SELECT id FROM test_runs
+         ORDER BY started_at DESC, rowid DESC
+         LIMIT -1 OFFSET ?`
+      )
+      .all(keep) as Array<{ id: string }>;
+
+    if (staleRows.length === 0) return 0;
+
+    const delSnaps = this.db.prepare('DELETE FROM run_snapshots WHERE run_id = ?');
+    const delRun = this.db.prepare('DELETE FROM test_runs WHERE id = ?');
+    for (const row of staleRows) {
+      delSnaps.run(row.id);
+      delRun.run(row.id);
+    }
+    try {
+      this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+    } catch {
+      // Ignore checkpoint error on :memory: databases
+    }
+    return staleRows.length;
+  }
+
+  appendAuditLog(entry: {
+    action: string;
+    target: string;
+    actorIp?: string;
+    detail?: Record<string, unknown>;
+  }): AuditLogEntry {
+    const now = new Date().toISOString();
+    const detail = entry.detail ?? {};
+    const actorIp = entry.actorIp ?? '';
+    const res = this.db
+      .prepare(
+        `INSERT INTO audit_logs (action, target, actor_ip, detail_json, created_at)
+         VALUES (?, ?, ?, ?, ?)`
+      )
+      .run(entry.action, entry.target, actorIp, JSON.stringify(detail), now);
+    // Keep at most 500 recent audit logs
+    this.db.exec(
+      `DELETE FROM audit_logs WHERE id NOT IN (SELECT id FROM audit_logs ORDER BY id DESC LIMIT 500);`
+    );
+    return {
+      id: Number(res.lastInsertRowid),
+      action: entry.action,
+      target: entry.target,
+      actorIp,
+      detail,
+      createdAt: now,
+    };
+  }
+
+  listAuditLogs(limit = 100): AuditLogEntry[] {
+    const cap = Math.max(1, Math.min(500, Math.floor(limit)));
+    const rows = this.db
+      .prepare('SELECT * FROM audit_logs ORDER BY id DESC LIMIT ?')
+      .all(cap) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: Number(r.id),
+      action: String(r.action),
+      target: String(r.target),
+      actorIp: String(r.actor_ip ?? ''),
+      detail: (() => {
+        try {
+          return JSON.parse(String(r.detail_json || '{}')) as Record<string, unknown>;
+        } catch {
+          return {};
+        }
+      })(),
+      createdAt: String(r.created_at),
+    }));
   }
 
   appendRunSnapshot(runId: string, snapshot: MetricsSnapshot): void {

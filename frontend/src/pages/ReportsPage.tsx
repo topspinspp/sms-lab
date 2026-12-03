@@ -271,13 +271,13 @@ export function ReportsPage({
                     </div>
                   </div>
 
-                  <div className="mt-1.5 pl-5.5 font-mono text-[11px] text-ink-3 tabular-nums">
+                  <div className="mt-1.5 pl-5.5 text-xs text-ink-3 tabular-nums">
                     {new Date(r.startedAt).toLocaleString('zh-CN')}
                   </div>
 
-                  <div className="mt-2 flex items-center justify-between pl-5.5 font-mono text-xs text-ink-2 tabular-nums">
+                  <div className="mt-2 flex items-center justify-between pl-5.5 text-xs text-ink-2 tabular-nums">
                     <span>{r.summary?.totalPduSent ?? 0} PDU</span>
-                    <span className="text-ok">
+                    <span className="font-medium text-ok">
                       成功率 {r.summary?.submitSuccessRate ?? 100}%
                     </span>
                     <span>P95 {r.summary?.submitLatency.p95 ?? 0}ms</span>
@@ -312,6 +312,70 @@ export function ReportsPage({
               </button>
             </div>
 
+            {/* Executive Delta Summary Strip */}
+            {(() => {
+              const rows = buildCompareRows(comparePair[0], comparePair[1]);
+              const tpsRow = rows[2];
+              const p95Row = rows[5];
+              const dlvRow = rows[7];
+              const tpsDiff = Number((tpsRow.valB - tpsRow.valA).toFixed(1));
+              const tpsPct =
+                tpsRow.valA > 0
+                  ? `${tpsDiff >= 0 ? '+' : ''}${((tpsDiff / tpsRow.valA) * 100).toFixed(1)}%`
+                  : '--';
+              const p95Diff = Number((p95Row.valB - p95Row.valA).toFixed(2));
+              const p95Pct =
+                p95Row.valA > 0
+                  ? `${p95Diff >= 0 ? '+' : ''}${((p95Diff / p95Row.valA) * 100).toFixed(1)}%`
+                  : '--';
+              const dlvDiff = Number((dlvRow.valB - dlvRow.valA).toFixed(2));
+              return (
+                <div className="grid grid-cols-1 gap-px border-b border-line bg-line sm:grid-cols-3">
+                  <div className="bg-bench/60 px-5 py-3">
+                    <div className="text-xs text-ink-3">平均 PDU 吞吐变化</div>
+                    <div className="mt-1 flex items-baseline gap-2 tabular-nums">
+                      <span
+                        className={`text-lg font-semibold ${
+                          tpsDiff >= 0 ? 'text-ok' : 'text-danger'
+                        }`}
+                      >
+                        {tpsDiff >= 0 ? `+${tpsDiff}` : tpsDiff} PDU/s
+                      </span>
+                      <span className="text-xs text-ink-2">({tpsPct})</span>
+                    </div>
+                  </div>
+                  <div className="bg-bench/60 px-5 py-3">
+                    <div className="text-xs text-ink-3">Submit P95 延迟变化</div>
+                    <div className="mt-1 flex items-baseline gap-2 tabular-nums">
+                      <span
+                        className={`text-lg font-semibold ${
+                          p95Diff <= 0 ? 'text-ok' : 'text-danger'
+                        }`}
+                      >
+                        {p95Diff > 0 ? `+${p95Diff}` : p95Diff} ms
+                      </span>
+                      <span className="text-xs text-ink-2">({p95Pct})</span>
+                    </div>
+                  </div>
+                  <div className="bg-bench/60 px-5 py-3">
+                    <div className="text-xs text-ink-3">状态回执送达率变化</div>
+                    <div className="mt-1 flex items-baseline gap-2 tabular-nums">
+                      <span
+                        className={`text-lg font-semibold ${
+                          dlvDiff >= 0 ? 'text-ok' : 'text-danger'
+                        }`}
+                      >
+                        {dlvDiff === 0 ? '持平' : `${dlvDiff > 0 ? '+' : ''}${dlvDiff}%`}
+                      </span>
+                      <span className="text-xs text-ink-2">
+                        ({dlvRow.valA}% → {dlvRow.valB}%)
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
+
             <div className="overflow-x-auto">
               <table className="w-full text-left text-[13px]">
                 <thead>
@@ -331,6 +395,10 @@ export function ReportsPage({
                 <tbody className="divide-y divide-line">
                   {buildCompareRows(comparePair[0], comparePair[1]).map((row) => {
                     const diff = Number((row.valB - row.valA).toFixed(2));
+                    const pct =
+                      row.valA !== 0
+                        ? `${diff > 0 ? '+' : ''}${((diff / row.valA) * 100).toFixed(1)}%`
+                        : null;
                     const improved =
                       diff === 0 ? null : row.higherIsBetter ? diff > 0 : diff < 0;
                     return (
@@ -338,24 +406,27 @@ export function ReportsPage({
                         <td className="py-3 pl-5 pr-3 font-medium text-ink">
                           {row.label}
                         </td>
-                        <td className="px-3 py-3 font-mono text-ink-2 tabular-nums">
+                        <td className="px-3 py-3 text-ink-2 tabular-nums">
                           {row.valA} {row.unit}
                         </td>
-                        <td className="px-3 py-3 font-mono font-semibold text-ink tabular-nums">
+                        <td className="px-3 py-3 font-semibold text-ink tabular-nums">
                           {row.valB} {row.unit}
                         </td>
-                        <td className="py-3 pl-3 pr-5 text-right font-mono tabular-nums">
+                        <td className="py-3 pl-3 pr-5 text-right tabular-nums">
                           {diff === 0 ? (
-                            <span className="text-ink-3">持平</span>
+                            <span className="text-xs text-ink-3">持平</span>
                           ) : (
                             <span
-                              className={`rounded-[4px] px-2 py-0.5 text-xs font-medium ${
+                              className={`inline-flex items-center gap-1 rounded-[4px] px-2 py-0.5 text-xs font-medium ${
                                 improved
                                   ? 'bg-ok/12 text-ok'
                                   : 'bg-danger/12 text-danger'
                               }`}
                             >
-                              {diff > 0 ? `+${diff}` : diff} {row.unit}
+                              <span>
+                                {diff > 0 ? `+${diff}` : diff} {row.unit}
+                              </span>
+                              {pct && <span className="opacity-80">({pct})</span>}
                             </span>
                           )}
                         </td>

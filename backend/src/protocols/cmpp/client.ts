@@ -121,6 +121,7 @@ export class CmppClient implements ISmsClient {
         port: this.config.port,
       });
       socket.setNoDelay(true);
+      socket.setKeepAlive(true, 30_000);
       this.socket = socket;
 
       let settled = false;

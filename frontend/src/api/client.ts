@@ -1,4 +1,5 @@
 import type {
+  AuditLogEntry,
   CapturedPacket,
   ChannelConfig,
   ConformanceSuiteResult,
@@ -22,12 +23,42 @@ import type {
   UdhMode,
 } from '@sms-lab/shared';
 
+const AUTH_STORAGE_KEY = 'sms-lab-auth-token';
+
+export function getStoredAuthToken(): string {
+  try {
+    return sessionStorage.getItem(AUTH_STORAGE_KEY) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+export function setStoredAuthToken(token: string): void {
+  try {
+    const trimmed = token.trim();
+    if (trimmed) {
+      sessionStorage.setItem(AUTH_STORAGE_KEY, trimmed);
+    } else {
+      sessionStorage.removeItem(AUTH_STORAGE_KEY);
+    }
+  } catch {
+    // ignore
+  }
+}
+
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
+  const token = getStoredAuthToken();
+  const authHeaders: Record<string, string> = token
+    ? { Authorization: `Bearer ${token}` }
+    : {};
   const res = await fetch(url, {
-    headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
+    headers: { 'Content-Type': 'application/json', ...authHeaders, ...(init?.headers ?? {}) },
     ...init,
   });
   if (!res.ok) {
+    if (res.status === 401 && typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('sms-lab-auth-required'));
+    }
     let msg = `HTTP ${res.status}`;
     try {
       const data = await res.json();
@@ -50,6 +81,10 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  authStatus: () =>
+    request<{ authRequired: boolean; authenticated: boolean }>('/api/auth/status'),
+  listAuditLogs: (limit = 100) =>
+    request<AuditLogEntry[]>(`/api/audit-logs?limit=${limit}`),
   health: () =>
     request<{
       ok: boolean;
@@ -82,6 +117,14 @@ export const api = {
     request<{ ok: boolean }>(`/api/channels/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     }),
+  setChannelEnabled: (id: string, enabled: boolean) =>
+    request<{ channel: ChannelConfig; disconnectedCount: number; stoppedRun: boolean }>(
+      `/api/channels/${encodeURIComponent(id)}/enabled`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ enabled }),
+      }
+    ),
   testChannel: (id: string) =>
     request<{ ok: boolean; latencyMs: number; message: string }>(
       `/api/channels/${encodeURIComponent(id)}/test`,
@@ -369,6 +412,8 @@ export const api = {
     }
     if (params?.command) qs.set('command', params.command);
     if (params?.q) qs.set('q', params.q);
+    const token = getStoredAuthToken();
+    if (token) qs.set('token', token);
     return `/api/packets/export?${qs.toString()}`;
   },
   clearPackets: () => request<{ ok: boolean }>('/api/packets', { method: 'DELETE' }),

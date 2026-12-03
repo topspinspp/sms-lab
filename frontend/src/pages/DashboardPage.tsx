@@ -419,7 +419,7 @@ export function DashboardPage({
                   </span>
                   <span className="text-xs text-scope-ink-3">PDU/s</span>
                 </div>
-                <div className="mt-1 font-mono text-xs text-scope-ink-2 tabular-nums">
+                <div className="mt-1 text-xs text-scope-ink-2 tabular-nums">
                   逻辑短信速率 {s?.logicalTps ?? 0} 条/s
                 </div>
               </div>
@@ -429,13 +429,13 @@ export function DashboardPage({
                   <div className="text-xs font-medium text-scope-ink-2">
                     运行中调速 ({rateUnitLabel})
                   </div>
-                  <div className="grid grid-cols-4 gap-1.5">
+                  <div className="grid grid-cols-4 divide-x divide-scope-line overflow-hidden rounded-[5px] border border-scope-line bg-scope">
                     {[50, 200, 500, 1000].map((preset) => (
                       <button
                         key={preset}
                         onClick={() => applyQps(preset)}
                         disabled={busy}
-                        className="rounded-[4px] border border-scope-line bg-scope py-1 font-mono text-xs text-scope-ink-2 transition-colors hover:border-scope-sky hover:text-scope-ink disabled:opacity-50"
+                        className="py-1.5 text-xs font-medium text-scope-ink-2 tabular-nums transition-colors hover:bg-scope-bar hover:text-scope-sky disabled:opacity-50"
                       >
                         {preset}
                       </button>
@@ -561,17 +561,17 @@ export function DashboardPage({
         <div className="flex flex-col justify-between bg-panel p-4">
           <div className="flex items-center justify-between text-xs">
             <span className="text-ink-3">累计发送总量</span>
-            <span className="font-mono text-ink-2 tabular-nums">
+            <span className="text-ink-2 tabular-nums">
               在途 {s?.pendingReports ?? 0}
             </span>
           </div>
-          <div className="mt-1.5 flex items-baseline gap-1.5 font-mono tabular-nums">
-            <span className="text-2xl font-semibold text-ink">
+          <div className="mt-1.5 flex items-baseline gap-1.5 tabular-nums">
+            <span className="text-2xl font-semibold tracking-tight text-ink">
               {s?.totalPduSent ?? 0}
             </span>
             <span className="text-xs text-ink-3">PDU</span>
           </div>
-          <div className="mt-2 flex items-center justify-between font-mono text-xs text-ink-2 tabular-nums">
+          <div className="mt-2 flex items-center justify-between text-xs text-ink-2 tabular-nums">
             <span>逻辑 {s?.totalLogicalSent ?? 0} 条</span>
             <span>
               目标 {s?.targetQps ?? 0} {rateUnitLabel}
@@ -628,7 +628,7 @@ export function DashboardPage({
                         <td className="px-3 py-2.5">
                           <ProtocolBadge protocol={c.protocol} />
                         </td>
-                        <td className="px-3 py-2.5 font-mono text-ink-2 tabular-nums">
+                        <td className="px-3 py-2.5 text-ink-2 tabular-nums">
                           {c.activeConnections} 条
                         </td>
                         <td className="px-3 py-2.5">
@@ -639,20 +639,20 @@ export function DashboardPage({
                                 style={{ width: `${winPct}%` }}
                               />
                             </div>
-                            <span className="font-mono text-[11px] text-ink-2 tabular-nums">
+                            <span className="text-xs text-ink-2 tabular-nums">
                               {c.inFlight}/{c.windowCapacity}
                             </span>
                           </div>
                         </td>
-                        <td className="px-3 py-2.5 font-mono font-medium text-brand tabular-nums">
+                        <td className="px-3 py-2.5 font-semibold text-brand tabular-nums">
                           {c.currentPduTps}
                         </td>
-                        <td className="px-3 py-2.5 font-mono tabular-nums">
-                          <span className="text-ok">{c.pduSuccess}</span>
+                        <td className="px-3 py-2.5 tabular-nums">
+                          <span className="font-medium text-ok">{c.pduSuccess}</span>
                           <span className="mx-1 text-line-strong">/</span>
-                          <span className="text-danger">{c.pduFailed}</span>
+                          <span className="font-medium text-danger">{c.pduFailed}</span>
                         </td>
-                        <td className="px-3 py-2.5 pr-4 font-mono text-ink-2 tabular-nums">
+                        <td className="px-3 py-2.5 pr-4 text-ink-2 tabular-nums">
                           {c.reportsDelivered}/{c.reportsReceived}
                         </td>
                       </tr>
@@ -688,15 +688,16 @@ export function DashboardPage({
                 失败样本 ({s?.failedSamplesCount ?? latestHistoryRun?.failedSamples?.length ?? 0})
               </button>
             </div>
-            <span className="font-mono text-[11px] text-ink-3 tabular-nums">
+            <span className="text-xs text-ink-3 tabular-nums">
               最近 100 条留样
             </span>
           </div>
           <div className="flex flex-1 flex-col justify-center p-4">
             {diagTab === 'errors' ? (
               errorEntries.length === 0 ? (
-                <div className="rounded-[6px] border border-ok/30 bg-ok/10 px-4 py-7 text-center text-xs font-medium text-ok">
-                  当前全程 0 错误码，协议响应与回执状态正常
+                <div className="flex items-center justify-center gap-2 rounded-[6px] bg-ok/8 px-4 py-7 text-xs font-medium text-ok">
+                  <span className="h-2 w-2 rounded-full bg-ok" />
+                  <span>当前全程 0 错误码，协议响应与回执状态正常</span>
                 </div>
               ) : (
                 <div className="space-y-2.5">
@@ -722,8 +723,9 @@ export function DashboardPage({
                 </div>
               )
             ) : activeFailures.length === 0 ? (
-              <div className="rounded-[6px] border border-ok/30 bg-ok/10 px-4 py-7 text-center text-xs font-medium text-ok">
-                暂无失败或异常回执样本
+              <div className="flex items-center justify-center gap-2 rounded-[6px] bg-ok/8 px-4 py-7 text-xs font-medium text-ok">
+                <span className="h-2 w-2 rounded-full bg-ok" />
+                <span>暂无失败或异常回执样本</span>
               </div>
             ) : (
               <div className="max-h-[220px] space-y-1.5 overflow-y-auto pr-1 text-xs">

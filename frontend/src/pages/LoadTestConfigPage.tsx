@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type {
   ChannelConfig,
+  ChannelDispatchMode,
   EncodingMode,
   LoadMode,
   LoadTestConfig,
@@ -126,6 +127,9 @@ export interface LoadTestDraftState {
   totalMessages: number;
   durationSec: number;
   connectionsPerChannel: number;
+  useChannelConnections?: boolean;
+  channelDispatchMode?: ChannelDispatchMode;
+  channelWeights?: Record<string, number>;
   windowSize: number;
   encodingMode: EncodingMode;
   udhMode: UdhMode;
@@ -197,6 +201,15 @@ export function LoadTestConfigPage({
   const [connectionsPerChannel, setConnectionsPerChannel] = useState(
     draft?.connectionsPerChannel ?? 2
   );
+  const [useChannelConnections, setUseChannelConnections] = useState(
+    draft?.useChannelConnections ?? false
+  );
+  const [channelDispatchMode, setChannelDispatchMode] = useState<ChannelDispatchMode>(
+    draft?.channelDispatchMode ?? 'equal'
+  );
+  const [channelWeights, setChannelWeights] = useState<Record<string, number>>(
+    draft?.channelWeights ?? {}
+  );
   const [windowSize, setWindowSize] = useState(draft?.windowSize ?? 64);
   const [encodingMode, setEncodingMode] = useState<EncodingMode>(
     draft?.encodingMode ?? 'auto'
@@ -263,6 +276,9 @@ export function LoadTestConfigPage({
       totalMessages,
       durationSec,
       connectionsPerChannel,
+      useChannelConnections,
+      channelDispatchMode,
+      channelWeights,
       windowSize,
       encodingMode,
       udhMode,
@@ -305,6 +321,9 @@ export function LoadTestConfigPage({
     totalMessages,
     durationSec,
     connectionsPerChannel,
+    useChannelConnections,
+    channelDispatchMode,
+    channelWeights,
     windowSize,
     encodingMode,
     udhMode,
@@ -350,6 +369,9 @@ export function LoadTestConfigPage({
     setTotalMessages(cfg.totalMessages);
     setDurationSec(cfg.durationSec);
     setConnectionsPerChannel(cfg.connectionsPerChannel);
+    setUseChannelConnections(Boolean(cfg.useChannelConnections));
+    setChannelDispatchMode(cfg.channelDispatchMode ?? 'equal');
+    setChannelWeights(cfg.channelWeights ?? {});
     setWindowSize(cfg.windowSize);
     setEncodingMode(cfg.encodingMode);
     setUdhMode(cfg.udhMode);
@@ -423,12 +445,17 @@ export function LoadTestConfigPage({
       next[t.id] = 1;
     }
     setWeights(next);
-    setSelectedChannels(channels.map((c) => c.id));
-    pushToast('info', '已勾选全部协议通道与全场景混合模板');
+    setSelectedChannels(channels.filter((c) => c.enabled !== false).map((c) => c.id));
+    pushToast('info', '已勾选全部已启用协议通道与全场景混合模板');
   };
 
   const activeScenariosCount = Object.values(weights).filter((w) => w > 0).length;
-  const totalConnections = selectedChannels.length * Math.max(1, connectionsPerChannel);
+  const totalConnections = useChannelConnections
+    ? selectedChannels.reduce((sum, id) => {
+        const ch = channels.find((c) => c.id === id);
+        return sum + Math.max(1, Math.min(200, ch?.connections ?? 2));
+      }, 0)
+    : selectedChannels.length * Math.max(1, connectionsPerChannel);
   const totalWindowSlots = totalConnections * Math.max(1, windowSize);
   const parsedPool = parsePhonePool();
 
@@ -468,6 +495,17 @@ export function LoadTestConfigPage({
       totalMessages,
       durationSec,
       connectionsPerChannel,
+      useChannelConnections,
+      channelDispatchMode,
+      channelWeights:
+        channelDispatchMode === 'weighted'
+          ? Object.fromEntries(
+              selectedChannels.map((id) => [
+                id,
+                Math.max(1, Math.min(100, channelWeights[id] ?? 1)),
+              ])
+            )
+          : undefined,
       windowSize,
       encodingMode,
       udhMode,
@@ -639,11 +677,13 @@ export function LoadTestConfigPage({
               </span>
               <h2 className="text-sm font-semibold text-ink">选择压测目标通道</h2>
             </div>
-            <div className="flex items-center gap-1.5 text-xs">
+            <div className="inline-flex items-center divide-x divide-line overflow-hidden rounded-[5px] border border-line bg-bench text-xs">
               <button
                 type="button"
-                onClick={() => setSelectedChannels(channels.map((c) => c.id))}
-                className="h-7 rounded-[4px] border border-line bg-bench px-2.5 text-ink-2 hover:border-brand hover:text-brand"
+                onClick={() =>
+                  setSelectedChannels(channels.filter((c) => c.enabled !== false).map((c) => c.id))
+                }
+                className="h-7 px-2.5 text-ink-2 transition-colors hover:bg-panel hover:text-brand"
               >
                 全选
               </button>
@@ -651,17 +691,19 @@ export function LoadTestConfigPage({
                 type="button"
                 onClick={() =>
                   setSelectedChannels(
-                    channels.filter((c) => c.isBuiltinMock).map((c) => c.id)
+                    channels
+                      .filter((c) => c.isBuiltinMock && c.enabled !== false)
+                      .map((c) => c.id)
                   )
                 }
-                className="h-7 rounded-[4px] border border-line bg-bench px-2.5 text-ink-2 hover:border-brand hover:text-brand"
+                className="h-7 px-2.5 text-ink-2 transition-colors hover:bg-panel hover:text-brand"
               >
                 仅内置 Mock
               </button>
               <button
                 type="button"
                 onClick={() => setSelectedChannels([])}
-                className="h-7 rounded-[4px] border border-line bg-bench px-2.5 text-ink-2 hover:border-danger hover:text-danger"
+                className="h-7 px-2.5 text-ink-2 transition-colors hover:bg-panel hover:text-danger"
               >
                 清空
               </button>
@@ -670,15 +712,18 @@ export function LoadTestConfigPage({
 
           <div className="grid grid-cols-1 gap-2.5 p-4 sm:grid-cols-2">
             {channels.map((ch) => {
-              const checked = selectedChannels.includes(ch.id);
+              const isEnabled = ch.enabled !== false;
+              const checked = isEnabled && selectedChannels.includes(ch.id);
               const meta = PROTOCOL_META[ch.protocol];
               return (
                 <label
                   key={ch.id}
-                  className={`flex cursor-pointer items-center justify-between rounded-[6px] border px-3.5 py-2.5 transition-colors ${
-                    checked
-                      ? 'border-brand bg-brand/8'
-                      : 'border-line bg-bench/70 hover:border-line-strong hover:bg-hover'
+                  className={`flex items-center justify-between rounded-[6px] border px-3.5 py-2.5 transition-colors ${
+                    !isEnabled
+                      ? 'cursor-not-allowed border-line bg-bench/40 opacity-55'
+                      : checked
+                        ? 'cursor-pointer border-brand bg-brand/8'
+                        : 'cursor-pointer border-line bg-bench/70 hover:border-line-strong hover:bg-hover'
                   }`}
                   style={{ borderLeftWidth: '3px', borderLeftColor: meta.color }}
                 >
@@ -686,22 +731,54 @@ export function LoadTestConfigPage({
                     <input
                       type="checkbox"
                       checked={checked}
-                      onChange={() => toggleChannel(ch.id)}
-                      className="h-4 w-4 accent-brand"
+                      disabled={!isEnabled}
+                      onChange={() => isEnabled && toggleChannel(ch.id)}
+                      className="h-4 w-4 accent-brand disabled:cursor-not-allowed"
                     />
                     <div className="min-w-0">
-                      <div className="truncate text-sm font-medium text-ink">
-                        {ch.name}
+                      <div className="flex items-center gap-1.5">
+                        <span className="truncate text-sm font-medium text-ink">
+                          {ch.name}
+                        </span>
+                        {!isEnabled && (
+                          <span className="shrink-0 rounded bg-well px-1.5 py-0.5 text-[11px] font-medium text-ink-3">
+                            已停用
+                          </span>
+                        )}
                       </div>
-                      <div className="mt-0.5 flex gap-3 font-mono text-[11px] text-ink-3 tabular-nums">
-                        <span>
+                      <div className="mt-0.5 flex flex-wrap gap-3 text-xs text-ink-3 tabular-nums">
+                        <span className="font-mono">
                           {ch.host}:{ch.port}
                         </span>
                         <span>账号 {ch.account}</span>
+                        <span>默认 {ch.connections ?? 2} 连接</span>
                       </div>
                     </div>
                   </div>
-                  <ProtocolBadge protocol={ch.protocol} />
+                  <div className="flex shrink-0 items-center gap-2">
+                    {checked && channelDispatchMode === 'weighted' && (
+                      <div
+                        className="flex items-center gap-1 text-xs text-ink-2"
+                        onClick={(e) => e.preventDefault()}
+                      >
+                        <span>权重</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={100}
+                          value={channelWeights[ch.id] ?? 1}
+                          onChange={(e) =>
+                            setChannelWeights((prev) => ({
+                              ...prev,
+                              [ch.id]: Math.max(1, Math.min(100, Number(e.target.value) || 1)),
+                            }))
+                          }
+                          className="h-7 w-14 rounded-[4px] border border-line-strong bg-panel px-1.5 text-right font-mono text-xs text-ink tabular-nums"
+                        />
+                      </div>
+                    )}
+                    <ProtocolBadge protocol={ch.protocol} />
+                  </div>
                 </label>
               );
             })}
@@ -761,7 +838,7 @@ export function LoadTestConfigPage({
               </div>
             </div>
 
-            <div className="grid grid-cols-2 gap-3 rounded-[6px] border border-line bg-bench p-3.5 sm:grid-cols-4">
+            <div className="grid grid-cols-2 gap-3 rounded-[8px] bg-bench/80 p-3.5 sm:grid-cols-4">
               {loadMode === 'fixed_count' ? (
                 <div>
                   <label className="mb-1 block text-xs text-ink-2">总条数 (逻辑短信)</label>
@@ -884,14 +961,35 @@ export function LoadTestConfigPage({
               )}
 
               <div>
-                <label className="mb-1 block text-xs text-ink-2">每通道连接数</label>
+                <div className="mb-1 flex items-center justify-between">
+                  <label className="text-xs text-ink-2">每通道连接数 (1-200)</label>
+                  <label className="inline-flex cursor-pointer items-center gap-1 text-[11px] text-brand">
+                    <input
+                      type="checkbox"
+                      checked={useChannelConnections}
+                      onChange={(e) => setUseChannelConnections(e.target.checked)}
+                      className="accent-brand"
+                    />
+                    <span>按通道配置</span>
+                  </label>
+                </div>
                 <input
                   type="number"
                   min={1}
-                  max={32}
+                  max={200}
+                  disabled={useChannelConnections}
                   value={connectionsPerChannel}
-                  onChange={(e) => setConnectionsPerChannel(Number(e.target.value))}
-                  className="w-full rounded-[5px] border border-line-strong bg-panel px-2.5 py-1.5 font-mono text-sm tabular-nums"
+                  onChange={(e) =>
+                    setConnectionsPerChannel(
+                      Math.max(1, Math.min(200, Number(e.target.value) || 1))
+                    )
+                  }
+                  title={
+                    useChannelConnections
+                      ? '已启用按各通道自身配置的连接数建连'
+                      : '统一覆盖所有选中通道的连接数'
+                  }
+                  className="w-full rounded-[5px] border border-line-strong bg-panel px-2.5 py-1.5 font-mono text-sm tabular-nums disabled:bg-well disabled:text-ink-3"
                 />
               </div>
               <div>
@@ -1033,8 +1131,37 @@ export function LoadTestConfigPage({
               />
             )}
 
+            {/* Multi-Channel Traffic Dispatch Strategy */}
+            {selectedChannels.length >= 2 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-[8px] bg-bench/80 px-3.5 py-2.5 text-xs">
+                <span className="font-medium text-ink">多通道流量分流策略</span>
+                <div className="inline-flex divide-x divide-line overflow-hidden rounded-[5px] border border-line bg-panel">
+                  {(
+                    [
+                      { id: 'equal', label: '均匀轮询 (1:1)' },
+                      { id: 'by_connections', label: '按连接数比例' },
+                      { id: 'weighted', label: '自定义权重' },
+                    ] as const
+                  ).map((mode) => (
+                    <button
+                      key={mode.id}
+                      type="button"
+                      onClick={() => setChannelDispatchMode(mode.id)}
+                      className={`px-2.5 py-1 text-xs transition-colors ${
+                        channelDispatchMode === mode.id
+                          ? 'bg-brand/12 font-semibold text-brand'
+                          : 'text-ink-2 hover:bg-bench hover:text-ink'
+                      }`}
+                    >
+                      {mode.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
             {/* High-Speed Client Packet Capture & Multi-Core Worker Engine */}
-            <div className="rounded-[6px] border border-line bg-bench p-3.5 space-y-3 text-xs">
+            <div className="rounded-[8px] bg-bench/80 p-3.5 space-y-3 text-xs">
               <div className="grid grid-cols-1 gap-3 lg:grid-cols-[1.35fr_1fr]">
                 <div>
                   <div className="mb-1.5 flex items-center justify-between">
@@ -1110,26 +1237,28 @@ export function LoadTestConfigPage({
 
               {packetCaptureMode === 'sample' && (
                 <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line pt-2.5">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="text-ink-2">抽样比例预设：</span>
-                    {[
-                      { label: '10% (1/10)', val: 10 },
-                      { label: '1% (1/100)', val: 100 },
-                      { label: '0.1% (1/1000)', val: 1000 },
-                    ].map((preset) => (
-                      <button
-                        key={preset.val}
-                        type="button"
-                        onClick={() => setPacketSampleRate(preset.val)}
-                        className={`rounded-[4px] border px-2 py-0.5 font-mono text-[11px] transition-colors ${
-                          packetSampleRate === preset.val
-                            ? 'border-brand bg-brand/10 font-semibold text-brand'
-                            : 'border-line bg-panel text-ink-2 hover:border-brand/50 hover:text-ink'
-                        }`}
-                      >
-                        {preset.label}
-                      </button>
-                    ))}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-ink-2">抽样比例预设</span>
+                    <div className="inline-flex divide-x divide-line overflow-hidden rounded-[5px] border border-line bg-panel">
+                      {[
+                        { label: '10% (1/10)', val: 10 },
+                        { label: '1% (1/100)', val: 100 },
+                        { label: '0.1% (1/1000)', val: 1000 },
+                      ].map((preset) => (
+                        <button
+                          key={preset.val}
+                          type="button"
+                          onClick={() => setPacketSampleRate(preset.val)}
+                          className={`px-2.5 py-1 text-xs tabular-nums transition-colors ${
+                            packetSampleRate === preset.val
+                              ? 'bg-brand/12 font-semibold text-brand'
+                              : 'text-ink-2 hover:bg-bench hover:text-ink'
+                          }`}
+                        >
+                          {preset.label}
+                        </button>
+                      ))}
+                    </div>
                   </div>
                   <div className="flex items-center gap-1.5">
                     <span className="text-ink-2">自定义：每</span>
@@ -1382,8 +1511,14 @@ export function LoadTestConfigPage({
       <aside className="sticky top-20 rounded-[10px] border border-line bg-panel p-4 shadow-panel space-y-4">
         <div className="flex items-center justify-between border-b border-line pb-3">
           <h2 className="text-sm font-semibold text-ink">发压预估与启动舱</h2>
-          <span className="font-mono text-xs font-medium text-brand tabular-nums">
-            {loadMode.toUpperCase()}
+          <span className="rounded-[4px] bg-brand/10 px-2 py-0.5 text-xs font-medium text-brand">
+            {loadMode === 'constant'
+              ? '恒定施压'
+              : loadMode === 'step'
+                ? '阶梯增压'
+                : loadMode === 'burst'
+                  ? '脉冲突发'
+                  : '固定总量'}
           </span>
         </div>
 
@@ -1404,45 +1539,45 @@ export function LoadTestConfigPage({
           />
         </div>
 
-        <dl className="divide-y divide-line rounded-[6px] border border-line bg-bench text-xs">
-          <div className="flex items-center justify-between px-3 py-2">
+        <dl className="divide-y divide-line/70 border-y border-line/70 text-xs">
+          <div className="flex items-center justify-between py-2">
             <dt className="text-ink-2">选中协议通道</dt>
-            <dd className="font-mono font-semibold text-ink tabular-nums">
+            <dd className="font-semibold text-ink tabular-nums">
               {selectedChannels.length} 个
             </dd>
           </div>
-          <div className="flex items-center justify-between px-3 py-2">
+          <div className="flex items-center justify-between py-2">
             <dt className="text-ink-2">TCP 长连接总计</dt>
-            <dd className="font-mono font-semibold text-ink tabular-nums">
+            <dd className="font-semibold text-ink tabular-nums">
               {totalConnections} 条
             </dd>
           </div>
-          <div className="flex items-center justify-between px-3 py-2">
+          <div className="flex items-center justify-between py-2">
             <dt className="text-ink-2">总并发滑动窗口槽位</dt>
-            <dd className="font-mono font-semibold text-brand tabular-nums">
+            <dd className="font-semibold text-brand tabular-nums">
               {totalWindowSlots}
             </dd>
           </div>
-          <div className="flex items-center justify-between px-3 py-2">
+          <div className="flex items-center justify-between py-2">
             <dt className="text-ink-2">限速控制口径</dt>
-            <dd className="font-mono font-semibold text-ink tabular-nums">
+            <dd className="font-semibold text-ink tabular-nums">
               {rateLimitUnit === 'pdu' ? '底层 PDU/s' : '逻辑短信/s'}
             </dd>
           </div>
-          <div className="flex items-center justify-between px-3 py-2">
+          <div className="flex items-center justify-between py-2">
             <dt className="text-ink-2">客户端抓包 / 引擎</dt>
-            <dd className="font-mono font-semibold text-ink tabular-nums">
+            <dd className="font-semibold text-ink tabular-nums">
               {packetCaptureMode === 'off'
                 ? '关闭(高速)'
                 : packetCaptureMode === 'sample'
-                  ? `1/${packetSampleRate}抽样`
+                  ? `1/${packetSampleRate} 抽样`
                   : '全量'}{' '}
-              · {loadWorkers === 0 ? '自动核' : `${loadWorkers}核`}
+              · {loadWorkers === 0 ? '自动核' : `${loadWorkers} 核`}
             </dd>
           </div>
-          <div className="flex items-center justify-between px-3 py-2">
+          <div className="flex items-center justify-between py-2">
             <dt className="text-ink-2">参与混压场景</dt>
-            <dd className="font-mono font-semibold text-ink tabular-nums">
+            <dd className="font-semibold text-ink tabular-nums">
               {activeScenariosCount} 套
             </dd>
           </div>

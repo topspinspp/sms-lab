@@ -62,7 +62,7 @@ export function ProtocolBadge({
           {info.carrier}
         </span>
       )}
-      <span className="font-mono">{info.label}</span>
+      <span className="font-semibold tracking-tight tabular-nums">{info.label}</span>
     </span>
   );
 }

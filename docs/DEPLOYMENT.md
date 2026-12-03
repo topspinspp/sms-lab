@@ -1,8 +1,8 @@
-# SMS-Lab 部署文档 (`v1.2.0`)
+# SMS-Lab 部署文档 (`v1.3.0`)
 
 本文档说明如何在 **离线发布包**、**Windows 服务器**、**Linux (systemd / RHEL 7/8/9)**、**Nginx 反向代理** 以及 **Docker 容器** 环境中构建与部署 SMS-Lab（包含 **全功能多核并行压测模式** 与 **纯运营商挡板 / 多核 Worker 隔离模式**），并给出对接真实三大运营商网关时的网络与防火墙配置规范。
 
-> 若您正在从 `v1.0.0` / `v1.1.0` 升级至 `v1.2.0`，请先阅读 [升级指南 (UPGRADE.md)](UPGRADE.md)。
+> 若您正在从 `v1.0.0` / `v1.1.0` / `v1.2.0` 升级至 `v1.3.0`，请先阅读 [升级指南 (UPGRADE.md)](UPGRADE.md)。
 
 ---
 
@@ -56,6 +56,8 @@
 | `SMS_LAB_MOCK_HOST` | `0.0.0.0` | 覆盖全部运营商挡板默认监听网卡地址（如设为 `127.0.0.1` 仅限本机） |
 | `SMS_LAB_MODE` / `--stub-only` | `full` | 设为 `stub` 或传入 `--stub-only` 以纯运营商挡板模式运行（`/api/health` 返回 `"mode":"stub"`） |
 | `SMS_LAB_STUB_WORKERS` / `--no-stub-workers` | `1`（默认开启） | 自 `v1.2.0` 起默认开启每实例独立 `worker_threads` 线程隔离以充分发挥多核 CPU；如需回退单进程模式，设置 `SMS_LAB_STUB_WORKERS=0` 或传入 `--no-stub-workers` |
+| `SMS_LAB_AUTH_TOKEN` | 空（默认关闭） | 可选管理台访问口令。配置后所有受控 REST API（除 `/api/health`、`/api/auth/status`）与 WebSocket `/ws` 均要求 Bearer Token / `?token=` 校验，前端自动弹出解锁浮窗 |
+| `SMS_LAB_MAX_RUNS` | `200` | SQLite 历史压测任务保留上限。任务终态落库时自动淘汰超出上限的最旧记录及秒级快照，并执行 `wal_checkpoint(TRUNCATE)` |
 
 ---
 
@@ -66,7 +68,7 @@
 ### 3.1 打包生成发布包（在构建机执行）
 
 ```bash
-# 全量构建 + 运行全量 8 套后端测试 + 生成 release/sms-lab-v1.2.0.tar.gz、.zip 及 SHA256SUMS.txt
+# 全量构建 + 运行全量 12 套后端测试 + 生成 release/sms-lab-v1.3.0.tar.gz、.zip 及 SHA256SUMS.txt
 npm run release
 ```
 
@@ -77,8 +79,8 @@ npm run release
 sha256sum -c SHA256SUMS.txt
 
 # 2. 解压至部署目录并启动（start.sh 默认开启 Worker 隔离并自动校验 Node 版本）
-tar -xzf sms-lab-v1.2.0.tar.gz -C /opt
-cd /opt/sms-lab-v1.2.0
+tar -xzf sms-lab-v1.3.0.tar.gz -C /opt
+cd /opt/sms-lab-v1.3.0
 
 # 3. 常规启动（已默认开启 SMS_LAB_STUB_WORKERS=1）
 PORT=3100 ./start.sh
@@ -89,8 +91,8 @@ PORT=3100 ./start-high-perf.sh
 
 ### 3.3 Windows 离线解压启动
 
-1. 验证哈希：`Get-FileHash sms-lab-v1.2.0.zip -Algorithm SHA256` 并对照 `SHA256SUMS.txt`。
-2. 解压 `sms-lab-v1.2.0.zip` 至如 `C:\opt\sms-lab-v1.2.0\`。
+1. 验证哈希：`Get-FileHash sms-lab-v1.3.0.zip -Algorithm SHA256` 并对照 `SHA256SUMS.txt`。
+2. 解压 `sms-lab-v1.3.0.zip` 至如 `C:\opt\sms-lab-v1.3.0\`。
 3. 双击 **`start.bat`**，或在 PowerShell 中运行 **`.\start.ps1`**（支持透传参数如 `.\start.ps1 --stub-only` 或 `--no-stub-workers`）即可在 `http://127.0.0.1:3100` 启动服务。
 
 ---
@@ -278,7 +280,7 @@ node backend/dist/index.js --stub-only --stub-workers
 ```bash
 # 1. 健康探针与版本核验
 curl -s http://127.0.0.1:3100/api/health
-# 预期返回: {"ok":true,"version":"1.2.0","mode":"full",...,"mockGateways":[{"id":"mock-cmpp2","protocol":"cmpp2","running":true,"host":"0.0.0.0","port":7890},...]}
+# 预期返回: {"ok":true,"version":"1.3.0","mode":"full",...,"mockGateways":[{"id":"mock-cmpp2","protocol":"cmpp2","running":true,"host":"0.0.0.0","port":7890},...]}
 
 # 2. 验证挡板监控遥测与 Prometheus 指标端点
 curl -sf http://127.0.0.1:3100/api/stub/telemetry | head -c 240

@@ -83,6 +83,53 @@ interface ActivePool {
 
 const PLACEHOLDER_RE = /\{(seq|rand6|time|phone)\}/;
 
+function gcd(a: number, b: number): number {
+  let x = Math.abs(Math.trunc(a));
+  let y = Math.abs(Math.trunc(b));
+  while (y !== 0) {
+    const t = y;
+    y = x % y;
+    x = t;
+  }
+  return x || 1;
+}
+
+function buildWorkerDispatchRing(
+  pools: ActivePool[],
+  config: LoadTestConfig
+): ActivePool[] {
+  const live = pools.filter((p) => p.clients.length > 0);
+  if (live.length <= 1) return live;
+  const mode = config.channelDispatchMode ?? 'equal';
+  if (mode === 'equal') return live;
+
+  const rawWeights = live.map((p) =>
+    mode === 'by_connections'
+      ? Math.max(1, p.clients.length)
+      : Math.max(1, Math.min(100, Math.round(config.channelWeights?.[p.config.id] ?? 1)))
+  );
+  let divisor = rawWeights[0];
+  for (let i = 1; i < rawWeights.length; i++) {
+    divisor = gcd(divisor, rawWeights[i]);
+  }
+  const scaled = rawWeights.map((w) => Math.max(1, Math.round(w / divisor)));
+  const total = scaled.reduce((a, b) => a + b, 0);
+  const ring: ActivePool[] = [];
+  const current = new Array<number>(live.length).fill(0);
+  for (let step = 0; step < total; step++) {
+    let bestIdx = 0;
+    for (let i = 0; i < live.length; i++) {
+      current[i] += scaled[i];
+      if (current[i] > current[bestIdx]) {
+        bestIdx = i;
+      }
+    }
+    current[bestIdx] -= total;
+    ring.push(live[bestIdx]);
+  }
+  return ring;
+}
+
 async function main() {
   const port = parentPort;
   if (!port) return;
@@ -324,7 +371,7 @@ async function main() {
     startResolve = resolve;
   });
 
-  port.on('message', (msg: { type: string; qps?: number }) => {
+  port.on('message', (msg: { type: string; qps?: number; channelId?: string }) => {
     if (msg.type === 'start') {
       startResolve?.();
     } else if (msg.type === 'stop') {
@@ -332,6 +379,20 @@ async function main() {
       startResolve?.();
     } else if (msg.type === 'setQps' && typeof msg.qps === 'number') {
       rateLimiter.setTargetQps(msg.qps);
+    } else if (msg.type === 'disconnectChannel' && typeof msg.channelId === 'string') {
+      const targetId = msg.channelId;
+      for (let i = pools.length - 1; i >= 0; i--) {
+        if (pools[i].config.id !== targetId) continue;
+        const removed = pools.splice(i, 1)[0];
+        const clients = removed.clients.splice(0, removed.clients.length);
+        for (const c of clients) {
+          void c.disconnect().catch(() => {});
+        }
+      }
+      if (pools.length === 0) {
+        stopRequested = true;
+        startResolve?.();
+      }
     }
   });
 
@@ -495,15 +556,28 @@ async function main() {
         continue;
       }
 
+      let dispatchRing = buildWorkerDispatchRing(pools, config);
+      let lastPoolCount = pools.length;
       for (const c of allClients) c.cork?.();
       try {
         let budget = granted;
         while (budget > 0 && !stopRequested && seqCounter < targetTotalMsgs) {
+          if (pools.length !== lastPoolCount) {
+            dispatchRing = buildWorkerDispatchRing(pools, config);
+            lastPoolCount = pools.length;
+          }
+          if (dispatchRing.length === 0) {
+            stopRequested = true;
+            break;
+          }
           seqCounter++;
           const globalSeq = seqStartOffset + seqCounter;
 
-          const pool = pools[poolRr % pools.length];
+          const pool = dispatchRing[poolRr % dispatchRing.length];
           poolRr++;
+          if (!pool || pool.clients.length === 0) {
+            continue;
+          }
           const client = pool.clients[pool.rrIndex++ % pool.clients.length];
 
           const batchSize = Math.max(1, Math.min(100, config.batchPhonesPerSubmit ?? 1));

@@ -130,59 +130,58 @@ export function Layout({
             {isLoadRunning && (
               <button
                 onClick={() => onTabChange('dashboard')}
-                className="hidden items-center gap-1.5 rounded-[5px] border border-ok/35 bg-ok/10 px-2.5 py-1 text-xs font-medium text-ok md:inline-flex"
+                className="hidden h-8 items-center gap-1.5 rounded-[6px] border border-ok/35 bg-ok/10 px-2.5 text-xs font-medium text-ok transition-colors hover:bg-ok/15 md:inline-flex"
               >
                 <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-ok" />
-                <span>压测进行中</span>
+                <span>压测运行中</span>
               </button>
             )}
 
-            {/* Compact Carrier Stub Status Capsule */}
-            <button
-              onClick={() => onTabChange('mock')}
-              title={mocks
-                .map(
-                  (m) =>
-                    `${PROTOCOL_META[m.protocol].label} (${m.host}:${m.port}): ${m.running ? '运行中' : '已停止'}`
-                )
-                .join('\n')}
-              className="hidden items-center gap-2 rounded-[5px] border border-line bg-bench px-2.5 py-1 text-xs text-ink-2 transition-colors hover:border-line-strong hover:bg-panel hover:text-ink sm:inline-flex"
-            >
-              <div className="flex items-center gap-1">
-                {mocks.map((m) => {
-                  const meta = PROTOCOL_META[m.protocol];
-                  return (
-                    <span
-                      key={m.id ?? m.protocol}
-                      className="h-2 w-2 rounded-full"
-                      style={{
-                        backgroundColor: m.running ? meta.color : 'var(--border-strong)',
-                      }}
-                    />
-                  );
-                })}
-              </div>
-              <span className="font-medium tabular-nums">
-                运营商挡板 {mocks.filter((m) => m.running).length}/{mocks.length || 4}
-              </span>
-            </button>
+            {/* Unified Telemetry Strip: Carrier Stubs + Realtime Stream */}
+            <div className="inline-flex h-8 items-center divide-x divide-line overflow-hidden rounded-[6px] border border-line bg-bench text-xs">
+              <button
+                onClick={() => onTabChange('mock')}
+                title={mocks
+                  .map(
+                    (m) =>
+                      `${PROTOCOL_META[m.protocol].label} (${m.host}:${m.port}): ${m.running ? '运行中' : '已停止'}`
+                  )
+                  .join('\n')}
+                className="hidden h-full items-center gap-2 px-2.5 text-ink-2 transition-colors hover:bg-panel hover:text-ink sm:inline-flex"
+              >
+                <div className="flex items-center gap-1">
+                  {mocks.map((m) => {
+                    const meta = PROTOCOL_META[m.protocol];
+                    return (
+                      <span
+                        key={m.id ?? m.protocol}
+                        className="h-1.5 w-1.5 rounded-full"
+                        style={{
+                          backgroundColor: m.running ? meta.color : 'var(--border-strong)',
+                        }}
+                      />
+                    );
+                  })}
+                </div>
+                <span className="font-medium tabular-nums">
+                  挡板 {mocks.filter((m) => m.running).length}/{mocks.length || 4}
+                </span>
+              </button>
 
-            {/* WebSocket Connection Pill */}
-            <div
-              className={`flex items-center gap-1.5 rounded-[5px] border px-2.5 py-1 text-xs font-medium whitespace-nowrap ${
-                wsConnected
-                  ? 'border-line bg-bench text-ink'
-                  : 'border-danger/35 bg-danger/10 text-danger'
-              }`}
-            >
-              <span
-                className={`h-2 w-2 rounded-full ${
-                  wsConnected ? 'bg-ok' : 'bg-danger'
+              <div
+                className={`flex h-full items-center gap-1.5 px-2.5 font-medium whitespace-nowrap ${
+                  wsConnected ? 'text-ink-2' : 'bg-danger/10 text-danger'
                 }`}
-              />
-              <span className="hidden sm:inline">
-                {wsConnected ? '实时流在线' : '实时流断开'}
-              </span>
+              >
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    wsConnected ? 'bg-ok' : 'bg-danger'
+                  }`}
+                />
+                <span className="hidden sm:inline">
+                  {wsConnected ? '在线' : '断开'}
+                </span>
+              </div>
             </div>
 
             {/* 3-State Theme Switcher (Light -> Dark -> System) */}
@@ -196,7 +195,7 @@ export function Layout({
                     : '当前：跟随系统（点击切换浅色）'
               }
               aria-label="切换界面主题"
-              className="flex h-8 items-center gap-1.5 rounded-[5px] border border-line bg-bench px-2.5 text-xs font-medium text-ink-2 transition-colors hover:border-line-strong hover:bg-panel hover:text-ink"
+              className="flex h-8 w-8 items-center justify-center rounded-[6px] border border-line bg-bench text-ink-2 transition-colors hover:border-line-strong hover:bg-panel hover:text-ink"
             >
               {themePref === 'light' ? (
                 <Sun className="h-3.5 w-3.5 text-warn" />
@@ -205,9 +204,6 @@ export function Layout({
               ) : (
                 <Monitor className="h-3.5 w-3.5 text-ok" />
               )}
-              <span className="hidden xl:inline">
-                {themePref === 'light' ? '浅色' : themePref === 'dark' ? '深色' : '系统'}
-              </span>
             </button>
           </div>
         </div>

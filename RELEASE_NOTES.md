@@ -1,27 +1,27 @@
-# SMS-Lab v1.2.0 正式发布说明 (Release Notes)
+# SMS-Lab v1.3.0 正式发布说明 (Release Notes)
 
-**发布版本**：`v1.2.0`  
+**发布版本**：`v1.3.0`  
 **运行要求**：Node.js `v22.13+` / `v24+`（推荐使用 Node.js v24 LTS，零原生 C++ 编译依赖；完整兼容 RHEL 8/9 及基于 Docker/`glibc-217` 的 RHEL 7）  
-**构建入口**：`backend/dist/index.js`（已内嵌前端静态产物 `frontend/dist`、Worker 线程模块 `backend/dist/mock/stub-worker.js` / `backend/dist/engine/load-worker.js` 与共享编码库 `shared/dist`）
+**构建入口**：`backend/dist/index.js`（已内嵌 Vite 分包前端产物 `frontend/dist`、Worker 线程模块 `backend/dist/mock/stub-worker.js` / `backend/dist/engine/load-worker.js` 与共享编码库 `shared/dist`）
 
 ---
 
-## 1. v1.2.0 核心升级亮点与能力矩阵
+## 1. v1.3.0 核心升级亮点与能力矩阵
 
-`v1.2.0` 在 `v1.1.0` 全规则运营商挡板与三网实时监控基础上，重点攻克 **单机 30,000+ PDU/s 高并发全链路发压性能瓶颈**、修复多片长短信 PDU 限速偏差与跨页签状态丢失缺陷、默认全面启用挡板多核 Worker 隔离，并交付 **Linux RHEL 7/8/9 兼容性方案** 与 **图文并茂的 PDF/Word 操作手册**：
+`v1.3.0` 在 `v1.2.0` 多核 30,000+ PDU/s 高并发引擎基础上，全面强化 **高并发连接池治理、生产运维安全审计、全站通信精密仪器级 UI 体验与全栈自动化测试防线**：
 
-| 能力域 | v1.2.0 交付能力 |
+| 能力域 | v1.3.0 交付能力 |
 | :--- | :--- |
-| **多核 `worker_threads` 并行发压引擎** | 支持 `自动` / `1` / `2` / `4` / `8` 核并行发压（[`load-worker.ts`](backend/src/engine/load-worker.ts)）；自动将 CMPP/SMGP 连接均匀分片并在同回调地址下安全合并 SGIP 分片；支持运行期按权重动态调速 (`setQps`) 与 SLA 熔断停压 |
-| **客户端报文抓包开关与按比例抽样** | 「压测编排」支持 **全量抓包 / 按比例抽样 (`10%`, `1%`, `0.1%`, 自定义 `1/N`) / 关闭抓包 (高速)** 三模式切换；抓包缓冲重构为真 O(1) 环形队列 |
-| **发压客户端热路径深度优化** | 协议客户端改用单连接 500ms 周期超时巡检（零每包 `setTimeout`）、O(1) `WaiterQueue`、`pushInto` 零拷贝分帧、`socket.cork()/uncork()` 批写；新增 `prepareSmsSegmentsFast()` 与静态模板预编译直编路径 |
-| **默认多核挡板与 RHEL 7/8/9 兼容** | 服务入口、Docker、Compose 与 `start.sh` 默认启用 `SMS_LAB_STUB_WORKERS=1`（支持 `--no-stub-workers` 关闭）；新增 `start-high-perf.sh` 及完整 RHEL 7/8/9 防火墙/SELinux/内核调优指南 |
-| **PDU 精准控速与体验修复** | 修复多片长短信 `rateLimitUnit: 'pdu'` 令牌预扣丢弃缺陷；实现跨页签草稿状态持久化（切去挡板页不再重置 `底层 PDU/s`）；动态呈现 `PDU/s` 与 `条/s` 单位 |
-| **图文操作手册交付** | 在 `docs/` 新增 9 章、14 张高清图（2 张架构与协议时序图 + 12 张真实控制台运行截图）的 `PDF` 与 `Word (.docx)` 双格式离线用户手册 |
+| **通道独立启停与即时断连** | 通道管理新增独立 **「启用 / 停用」** 按钮与 `POST /api/channels/:id/enabled` 接口；停用瞬间释放断开单线程及多核 Worker 持有的全部 TCP 连接，停用态全接口自动拦截 |
+| **200 并发连接池 & 并发分批建连** | 每通道连接数上限由 `32` 放宽至 **`200`**，通道新增/编辑页支持配置 `默认连接数 (1-200)`；单线程路径升级为 **20 条/批并发建连**，并全协议启用 `TCP KeepAlive (30s)` |
+| **按通道连接数混压 & 平滑权重分流** | 压测编排支持 **「按通道配置」** 与 **均匀轮询 / 按连接数比例 / 自定义权重 (Smooth WRR)** 三种多通道分流模式，精准复现生产三网配比 |
+| **可选口令鉴权、审计日志与 DB 治理** | 新增 `SMS_LAB_AUTH_TOKEN` 可选 REST/WS 访问保护与前端解锁浮窗；新增 `audit_logs` 表及 `GET /api/audit-logs` 追踪高危变更；SQLite 按 `SMS_LAB_MAX_RUNS`（默认 200）自动淘汰旧报告并压缩 WAL |
+| **全站 UI 精修 & Vite 拆包** | 修复挡板 `0.0.0.0` 状态胶囊歧义并增加切回本机二次确认；Toast 上移防遮挡表单；拆除多层卡片套框、折叠抓包通道栏、新增双报告对比摘要带与相对百分比；Vite 拆分 `vendor-react`/`vendor-charts`/`vendor-icons` |
+| **全栈测试防线跃迁** | 后端扩展至 **12 套 / 73 项测试**（含 200 连接零泄漏、协议 Fuzzing、乱序重组、网关闪断重连、多核 SLA 熔断、高吞吐内存长稳 Soak 测试）；Playwright 扩展至 **2 套 / 12 项全栈 E2E** |
 
 ---
 
-## 2. 实测性能基准
+## 2. 历史实测性能基准（v1.2.0+ 持续保持）
 
 ### 2.1 全链路压测基准（多核发压 Worker → 默认 Worker 隔离挡板）
 
@@ -54,8 +54,8 @@
 
 | 文件名 | 用途说明 |
 | :--- | :--- |
-| `sms-lab-v1.2.0.tar.gz` | Linux / RHEL / macOS 离线独立部署包（内置 `start.sh`、`start-high-perf.sh` 及完整 `docs/` PDF/Word 手册） |
-| `sms-lab-v1.2.0.zip` | Windows 服务器离线独立部署包（解压后支持 `start.bat` / `start.ps1` 透传启动参数） |
+| `sms-lab-v1.3.0.tar.gz` | Linux / RHEL / macOS 离线独立部署包（内置 `start.sh`、`start-high-perf.sh` 及完整 `docs/` 文档与手册） |
+| `sms-lab-v1.3.0.zip` | Windows 服务器离线独立部署包（解压后支持 `start.bat` / `start.ps1` 透传启动参数） |
 | `SHA256SUMS.txt` | 两个发布压缩包的 SHA-256 完整性校验摘要 |
 
 ### 完整性校验方法
@@ -67,7 +67,7 @@ sha256sum -c SHA256SUMS.txt
 
 **Windows PowerShell：**
 ```powershell
-Get-FileHash sms-lab-v1.2.0.zip -Algorithm SHA256
+Get-FileHash sms-lab-v1.3.0.zip -Algorithm SHA256
 Get-Content SHA256SUMS.txt
 ```
 
@@ -75,4 +75,4 @@ Get-Content SHA256SUMS.txt
 
 ## 4. 升级与兼容性
 
-从 `v1.0.0` 或 `v1.1.0` 升级至 `v1.2.0` 时数据库无需人工介入自动迁移，新增行为（默认开启 `SMS_LAB_STUB_WORKERS=1`、客户端抓包开关、RHEL 7/8/9 运行指引）详见 [升级指南 (docs/UPGRADE.md)](docs/UPGRADE.md) 与 [部署文档 (docs/DEPLOYMENT.md)](docs/DEPLOYMENT.md)。
+从 `v1.0.0` / `v1.1.0` / `v1.2.0` 升级至 `v1.3.0` 时数据库自动完成 `channels.connections`、`channels.enabled` 与 `audit_logs` 表幂等迁移，无需人工介入；新增环境变量（`SMS_LAB_AUTH_TOKEN`、`SMS_LAB_MAX_RUNS`）与升级步骤详见 [升级指南 (docs/UPGRADE.md)](docs/UPGRADE.md) 与 [部署文档 (docs/DEPLOYMENT.md)](docs/DEPLOYMENT.md)。

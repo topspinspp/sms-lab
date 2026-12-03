@@ -35,6 +35,8 @@ export interface ChannelConfig {
   sgipCallbackHost: string;
   sgipCallbackPort: number;
   windowSize: number;
+  connections?: number; // Default concurrent TCP connections per channel (1..200)
+  enabled?: boolean; // Whether the channel is enabled (default true)
   heartbeatIntervalMs: number;
   reconnectEnabled: boolean;
   isBuiltinMock: boolean;
@@ -64,6 +66,16 @@ export interface ScenarioWeight {
 }
 
 export type RateLimitUnit = 'logical' | 'pdu';
+export type ChannelDispatchMode = 'equal' | 'by_connections' | 'weighted';
+
+export interface AuditLogEntry {
+  id: number;
+  action: string;
+  target: string;
+  actorIp: string;
+  detail: Record<string, unknown>;
+  createdAt: string;
+}
 
 export interface SlaConfig {
   enabled: boolean;
@@ -98,6 +110,9 @@ export interface LoadTestConfig {
   totalMessages: number;
   durationSec: number;
   connectionsPerChannel: number;
+  useChannelConnections?: boolean; // Use each channel's own configured `connections` instead of uniform override
+  channelDispatchMode?: ChannelDispatchMode; // 'equal' | 'by_connections' | 'weighted'
+  channelWeights?: Record<string, number>; // Custom per-channel traffic weight (1..100) when channelDispatchMode='weighted'
   windowSize: number;
   batchPhonesPerSubmit?: number; // 1..100
   encodingMode: EncodingMode;

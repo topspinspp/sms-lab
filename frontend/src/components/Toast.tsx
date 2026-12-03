@@ -65,17 +65,17 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       {children}
       <div
         aria-live="polite"
-        className="pointer-events-none fixed right-5 bottom-5 z-50 flex w-full max-w-sm flex-col gap-2"
+        className="pointer-events-none fixed top-[68px] right-5 z-50 flex w-full max-w-sm flex-col gap-2"
       >
         {items.map((item) => (
           <div
             key={item.id}
-            className={`pointer-events-auto flex items-center gap-2.5 rounded-[8px] border px-3.5 py-2.5 text-xs font-medium shadow-lg ${
+            className={`toast-enter pointer-events-auto flex items-center gap-2.5 rounded-[8px] border px-3.5 py-2.5 text-xs font-medium shadow-lg backdrop-blur-sm ${
               item.kind === 'success'
-                ? 'border-ok/35 bg-panel text-ink'
+                ? 'border-ok/35 bg-panel/95 text-ink'
                 : item.kind === 'error'
-                  ? 'border-danger/40 bg-panel text-danger'
-                  : 'border-line-strong bg-panel text-ink'
+                  ? 'border-danger/40 bg-panel/95 text-danger'
+                  : 'border-line-strong bg-panel/95 text-ink'
             }`}
           >
             {item.kind === 'success' && (

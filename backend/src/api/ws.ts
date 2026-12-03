@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import type http from 'node:http';
 import { WebSocket, WebSocketServer } from 'ws';
 import type {
@@ -9,17 +10,46 @@ import type {
   TestRunRecord,
 } from '@sms-lab/shared';
 
+function safeTokenEqual(provided: string, expected: string): boolean {
+  const a = Buffer.from(provided);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
 export class WsHub {
   private readonly wss: WebSocketServer;
   private packetBuffer: CapturedPacket[] = [];
   private packetFlushTimer: NodeJS.Timeout | null = null;
 
-  constructor(server: http.Server) {
+  constructor(server: http.Server, authToken?: string) {
+    const expectedToken = (authToken ?? '').trim();
     this.wss = new WebSocketServer({ server, path: '/ws' });
-    this.wss.on('connection', (ws) => {
+    this.wss.on('connection', (ws, req) => {
       ws.on('error', () => {
         // Prevent unhandled error crashes on abrupt client disconnects
       });
+      if (expectedToken) {
+        let provided = '';
+        try {
+          const parsedUrl = new URL(req.url ?? '/ws', 'http://localhost');
+          provided = parsedUrl.searchParams.get('token') ?? '';
+        } catch {
+          provided = '';
+        }
+        if (!provided) {
+          const authHeader = String(req.headers.authorization ?? '');
+          if (authHeader.toLowerCase().startsWith('bearer ')) {
+            provided = authHeader.slice(7).trim();
+          } else if (typeof req.headers['x-sms-lab-token'] === 'string') {
+            provided = req.headers['x-sms-lab-token'].trim();
+          }
+        }
+        if (!provided || !safeTokenEqual(provided, expectedToken)) {
+          ws.close(4401, 'Unauthorized');
+          return;
+        }
+      }
       try {
         ws.send(JSON.stringify({ type: 'hello', timestamp: new Date().toISOString() }));
       } catch {

@@ -18,6 +18,7 @@ export interface SmsLabAppOptions {
   basePortOffset?: number;
   sgipCallbackPort?: number;
   stubWorkers?: boolean;
+  authToken?: string;
 }
 
 /**
@@ -96,8 +97,9 @@ export async function createSmsLabApp(options: SmsLabAppOptions = {}) {
     }
   );
 
+  const authToken = (options.authToken ?? process.env.SMS_LAB_AUTH_TOKEN ?? '').trim();
   const server = http.createServer(app);
-  const wsHub = new WsHub(server);
+  const wsHub = new WsHub(server, authToken);
 
   packetCapture.subscribe((pkt) => wsHub.emitPacket(pkt));
 
@@ -144,6 +146,7 @@ export async function createSmsLabApp(options: SmsLabAppOptions = {}) {
       loadRunner,
       version: readAppVersion(),
       mode: stubOnly ? 'stub' : 'full',
+      authToken,
     })
   );
 

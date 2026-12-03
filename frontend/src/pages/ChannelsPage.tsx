@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import type { ChannelConfig, ProtocolType } from '@sms-lab/shared';
-import { CheckCircle2, Edit3, Plus, Trash2, Wifi, X, XCircle } from 'lucide-react';
+import { CheckCircle2, Edit3, Plus, Power, Trash2, Wifi, X, XCircle } from 'lucide-react';
 import { api } from '../api/client.ts';
 import { ProtocolBadge } from '../components/StatusBadge.tsx';
 import { useToast } from '../components/Toast.tsx';
@@ -18,6 +18,8 @@ const EMPTY_FORM: Partial<ChannelConfig> = {
   sgipCallbackHost: '127.0.0.1',
   sgipCallbackPort: 8802,
   windowSize: 64,
+  connections: 2,
+  enabled: true,
   heartbeatIntervalMs: 15000,
   reconnectEnabled: true,
   autoPrefix86: false,
@@ -39,6 +41,7 @@ export function ChannelsPage({
     Record<string, { ok: boolean; message: string }>
   >({});
   const [testingId, setTestingId] = useState<string | null>(null);
+  const [togglingId, setTogglingId] = useState<string | null>(null);
   const [testingAll, setTestingAll] = useState(false);
 
   const openCreate = () => {
@@ -83,6 +86,33 @@ export function ChannelsPage({
     }
   };
 
+  const handleToggleEnabled = async (ch: ChannelConfig, nextEnabled: boolean) => {
+    setTogglingId(ch.id);
+    try {
+      const res = await api.setChannelEnabled(ch.id, nextEnabled);
+      if (!nextEnabled) {
+        setTestResults((prev) => {
+          const next = { ...prev };
+          delete next[ch.id];
+          return next;
+        });
+        const extra = res.stoppedRun
+          ? '，已释放全部连接并停止当前压测'
+          : res.disconnectedCount > 0
+            ? `，已立即释放断开 ${res.disconnectedCount} 条活动连接`
+            : '，连接已全部释放';
+        pushToast('info', `已停用通道「${ch.name}」${extra}`);
+      } else {
+        pushToast('success', `已启用通道「${ch.name}」`);
+      }
+      onRefresh();
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setTogglingId(null);
+    }
+  };
+
   const handleTest = async (id: string) => {
     setTestingId(id);
     try {
@@ -105,11 +135,15 @@ export function ChannelsPage({
   };
 
   const handleTestAll = async () => {
-    if (channels.length === 0) return;
+    const enabledChannels = channels.filter((c) => c.enabled !== false);
+    if (enabledChannels.length === 0) {
+      pushToast('info', '当前没有已启用的通道可供巡检');
+      return;
+    }
     setTestingAll(true);
     try {
       const entries = await Promise.all(
-        channels.map(async (ch) => {
+        enabledChannels.map(async (ch) => {
           try {
             const res = await api.testChannel(ch.id);
             return [ch.id, { ok: res.ok, message: res.message }] as const;
@@ -128,12 +162,14 @@ export function ChannelsPage({
       const okCount = entries.filter(([, r]) => r.ok).length;
       pushToast(
         okCount === entries.length ? 'success' : 'info',
-        `全量巡检完成：${okCount}/${entries.length} 条通道握手成功`
+        `全量巡检完成：${okCount}/${entries.length} 条启用通道握手成功`
       );
     } finally {
       setTestingAll(false);
     }
   };
+
+  const enabledCount = channels.filter((c) => c.enabled !== false).length;
 
   const cmppCount = channels.filter(
     (c) => c.protocol === 'cmpp2' || c.protocol === 'cmpp3'
@@ -172,9 +208,9 @@ export function ChannelsPage({
       {/* Compact Carrier Summary Strip */}
       <div className="grid grid-cols-2 gap-px overflow-hidden rounded-[8px] border border-line bg-line shadow-panel sm:grid-cols-4">
         <div className="flex items-center justify-between bg-panel px-4 py-2.5 text-xs">
-          <span className="text-ink-3">已配置通道</span>
+          <span className="text-ink-3">启用 / 总通道</span>
           <span className="font-mono text-sm font-semibold text-ink tabular-nums">
-            {channels.length}
+            <span className="text-ok">{enabledCount}</span> / {channels.length}
           </span>
         </div>
         <div className="flex items-center justify-between bg-panel px-4 py-2.5 text-xs">
@@ -207,57 +243,70 @@ export function ChannelsPage({
                 <th className="px-3 py-2.5 font-medium">通道名称</th>
                 <th className="whitespace-nowrap px-3 py-2.5 font-medium">网关地址</th>
                 <th className="whitespace-nowrap px-3 py-2.5 font-medium">账号 / 接入码</th>
-                <th className="whitespace-nowrap px-3 py-2.5 font-medium">窗口</th>
+                <th className="whitespace-nowrap px-3 py-2.5 font-medium">连接 / 窗口</th>
                 <th className="px-3 py-2.5 font-medium">握手检测</th>
-                <th className="whitespace-nowrap py-2.5 pl-3 pr-4 text-right font-medium">操作</th>
+                <th className="whitespace-nowrap py-2.5 pl-3 pr-4 text-right font-medium">启停与操作</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-line">
               {channels.map((ch) => {
                 const testRes = testResults[ch.id];
+                const isEnabled = ch.enabled !== false;
                 return (
-                  <tr key={ch.id} className="hover:bg-hover">
+                  <tr
+                    key={ch.id}
+                    className={`transition-colors hover:bg-hover ${
+                      isEnabled ? '' : 'bg-bench/50 opacity-70'
+                    }`}
+                  >
                     <td className="whitespace-nowrap py-3 pl-4 pr-3">
                       <ProtocolBadge protocol={ch.protocol} showCarrier />
                     </td>
                     <td className="px-3 py-3">
                       <div className="flex items-center gap-2">
                         <span className="font-medium text-ink">{ch.name}</span>
-                        {ch.isBuiltinMock && (
-                          <span className="shrink-0 rounded-[4px] border border-line bg-well px-1.5 py-0.5 text-[10px] font-medium text-ink-2">
-                            内置 Mock
+                        {!isEnabled && (
+                          <span className="shrink-0 rounded-[4px] bg-well px-1.5 py-0.5 text-xs font-medium text-ink-3">
+                            已停用
+                          </span>
+                        )}
+                        {!ch.isBuiltinMock && (
+                          <span className="shrink-0 rounded-[4px] bg-brand/10 px-1.5 py-0.5 text-xs font-medium text-brand">
+                            外部网关
                           </span>
                         )}
                       </div>
-                      <div className="mt-0.5 font-mono text-[11px] text-ink-3 tabular-nums">
+                      <div className="mt-0.5 text-xs text-ink-3 tabular-nums">
                         {ch.protocol === 'sgip12'
-                          ? `业务 ${ch.serviceId} / Node ${ch.nodeId} / 回调 ${ch.sgipCallbackHost}:${ch.sgipCallbackPort}`
-                          : `业务代码 ${ch.serviceId} / 心跳 ${Math.round(ch.heartbeatIntervalMs / 1000)}s`}
+                          ? `业务 ${ch.serviceId} · Node ${ch.nodeId} · 回调 ${ch.sgipCallbackHost}:${ch.sgipCallbackPort}`
+                          : `业务代码 ${ch.serviceId} · 心跳 ${Math.round(ch.heartbeatIntervalMs / 1000)}s`}
                       </div>
                     </td>
                     <td className="whitespace-nowrap px-3 py-3 font-mono text-ink tabular-nums">
                       {ch.host}:{ch.port}
                     </td>
-                    <td className="whitespace-nowrap px-3 py-3 font-mono text-ink-2 tabular-nums">
-                      <div>账号 {ch.account}</div>
-                      <div className="flex items-center gap-1.5 text-[11px] text-ink-3">
+                    <td className="whitespace-nowrap px-3 py-3 text-ink-2 tabular-nums">
+                      <div className="font-medium text-ink">账号 {ch.account}</div>
+                      <div className="flex items-center gap-1.5 text-xs text-ink-3">
                         <span>SP {ch.spId}{ch.extCode ? ` (+${ch.extCode})` : ''}</span>
                         {ch.autoPrefix86 && (
-                          <span className="rounded bg-well px-1 text-[10px] font-medium text-ink-2">
+                          <span className="rounded bg-well px-1 text-[11px] font-medium text-ink-2">
                             +86
                           </span>
                         )}
                       </div>
                     </td>
-                    <td className="whitespace-nowrap px-3 py-3 font-mono text-ink tabular-nums">
-                      {ch.windowSize}
+                    <td className="whitespace-nowrap px-3 py-3 text-ink tabular-nums">
+                      <div className="font-medium">{ch.connections ?? 2} 连接</div>
+                      <div className="text-xs text-ink-3">窗口 {ch.windowSize}</div>
                     </td>
                     <td className="px-3 py-3">
                       <div className="flex flex-wrap items-center gap-2">
                         <button
                           onClick={() => handleTest(ch.id)}
-                          disabled={testingId === ch.id}
-                          className="inline-flex shrink-0 items-center gap-1 rounded-[5px] border border-line-strong bg-panel px-2.5 py-1 text-xs font-medium text-ink hover:border-brand hover:text-brand disabled:opacity-50"
+                          disabled={!isEnabled || testingId === ch.id}
+                          title={!isEnabled ? '通道已停用，请先启用' : '测试 TCP 与协议鉴权握手'}
+                          className="inline-flex shrink-0 items-center gap-1 rounded-[5px] border border-line-strong bg-panel px-2.5 py-1 text-xs font-medium text-ink transition-colors hover:border-brand hover:text-brand disabled:cursor-not-allowed disabled:opacity-45"
                         >
                           <Wifi className="h-3.5 w-3.5 text-brand" />
                           <span>{testingId === ch.id ? '握手中...' : '测试握手'}</span>
@@ -281,7 +330,30 @@ export function ChannelsPage({
                       </div>
                     </td>
                     <td className="whitespace-nowrap py-3 pl-3 pr-4">
-                      <div className="ml-auto flex w-[62px] items-center justify-end gap-1">
+                      <div className="ml-auto flex items-center justify-end gap-1.5">
+                        {isEnabled ? (
+                          <button
+                            type="button"
+                            onClick={() => handleToggleEnabled(ch, false)}
+                            disabled={togglingId === ch.id}
+                            title="停用通道并立即释放断开所有活动连接"
+                            className="inline-flex h-7 items-center gap-1 rounded-[5px] border border-line-strong bg-bench px-2.5 text-xs font-medium text-ink-2 transition-colors hover:border-danger/50 hover:bg-danger/10 hover:text-danger disabled:opacity-50"
+                          >
+                            <Power className="h-3.5 w-3.5" />
+                            <span>{togglingId === ch.id ? '停用中...' : '停用'}</span>
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => handleToggleEnabled(ch, true)}
+                            disabled={togglingId === ch.id}
+                            title="启用通道"
+                            className="inline-flex h-7 items-center gap-1 rounded-[5px] border border-ok/40 bg-ok/10 px-2.5 text-xs font-medium text-ok transition-colors hover:bg-ok/20 disabled:opacity-50"
+                          >
+                            <Power className="h-3.5 w-3.5" />
+                            <span>{togglingId === ch.id ? '启用中...' : '启用'}</span>
+                          </button>
+                        )}
                         <button
                           onClick={() => openEdit(ch)}
                           title="编辑通道"
@@ -355,9 +427,28 @@ export function ChannelsPage({
                 </div>
 
                 <div>
+                  <label className="mb-1 block font-medium text-ink-2">默认连接数 (1-200)</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={200}
+                    value={form.connections ?? 2}
+                    onChange={(e) =>
+                      setForm((p) => ({
+                        ...p,
+                        connections: Math.max(1, Math.min(200, Number(e.target.value) || 1)),
+                      }))
+                    }
+                    className="w-full rounded-[6px] border border-line-strong bg-panel px-3 py-2 font-mono text-sm tabular-nums"
+                  />
+                </div>
+
+                <div>
                   <label className="mb-1 block font-medium text-ink-2">默认滑动窗口</label>
                   <input
                     type="number"
+                    min={1}
+                    max={2048}
                     value={form.windowSize ?? 64}
                     onChange={(e) =>
                       setForm((p) => ({ ...p, windowSize: Number(e.target.value) }))

@@ -11,7 +11,7 @@ import type {
   StubTelemetrySnapshot,
   TestRunRecord,
 } from '@sms-lab/shared';
-import { api } from './api/client.ts';
+import { api, getStoredAuthToken, setStoredAuthToken } from './api/client.ts';
 import {
   Layout,
   type NavTab,
@@ -65,6 +65,10 @@ export default function App() {
   const [activeTab, setActiveTabState] = useState<NavTab>(getInitialTab);
   const [themePref, setThemePref] = useState<ThemePreference>(getInitialThemePref);
   const [wsConnected, setWsConnected] = useState(false);
+  const [authLocked, setAuthLocked] = useState(false);
+  const [authInput, setAuthInput] = useState('');
+  const [authError, setAuthError] = useState('');
+  const [authNonce, setAuthNonce] = useState(0);
 
   const [channels, setChannels] = useState<ChannelConfig[]>([]);
   const [templates, setTemplates] = useState<SmsTemplate[]>([]);
@@ -198,14 +202,51 @@ export default function App() {
   }, [latestHistoryRun]);
 
   useEffect(() => {
+    const checkAuth = async () => {
+      try {
+        const st = await api.authStatus();
+        setAuthLocked(st.authRequired && !st.authenticated);
+      } catch {
+        // ignore
+      }
+    };
+    void checkAuth();
+    const onAuthRequired = () => setAuthLocked(true);
+    window.addEventListener('sms-lab-auth-required', onAuthRequired);
+    return () => window.removeEventListener('sms-lab-auth-required', onAuthRequired);
+  }, [authNonce]);
+
+  const handleUnlockSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError('');
+    setStoredAuthToken(authInput);
+    try {
+      const st = await api.authStatus();
+      if (st.authenticated) {
+        setAuthLocked(false);
+        setAuthInput('');
+        setAuthNonce((n) => n + 1);
+        void refreshStatic();
+      } else {
+        setStoredAuthToken('');
+        setAuthError('口令无效，请核对服务端 SMS_LAB_AUTH_TOKEN 配置');
+      }
+    } catch {
+      setAuthError('验证请求失败，请检查服务连通性');
+    }
+  };
+
+  useEffect(() => {
+    if (authLocked) return;
     refreshStatic();
     const poll = setInterval(() => {
       api.listMocks().then(setMocks).catch(() => {});
     }, 3000);
     return () => clearInterval(poll);
-  }, [refreshStatic]);
+  }, [refreshStatic, authLocked]);
 
   useEffect(() => {
+    if (authLocked) return;
     let ws: WebSocket | null = null;
     let reconnectTimer: number | null = null;
     let disposed = false;
@@ -213,7 +254,9 @@ export default function App() {
 
     const connectWs = () => {
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      ws = new WebSocket(`${proto}//${window.location.host}/ws`);
+      const token = getStoredAuthToken();
+      const qs = token ? `?token=${encodeURIComponent(token)}` : '';
+      ws = new WebSocket(`${proto}//${window.location.host}/ws${qs}`);
       ws.onopen = () => {
         setWsConnected(true);
         if (hasConnectedOnce) {
@@ -294,12 +337,12 @@ export default function App() {
     };
 
     connectWs();
-    return () => {
-      disposed = true;
-      if (reconnectTimer) clearTimeout(reconnectTimer);
-      ws?.close();
-    };
-  }, [refreshStatic]);
+      return () => {
+        disposed = true;
+        if (reconnectTimer) clearTimeout(reconnectTimer);
+        ws?.close();
+      };
+    }, [refreshStatic, authLocked, authNonce]);
 
   return (
     <ToastProvider>
@@ -388,6 +431,39 @@ export default function App() {
           />
         )}
       </Layout>
+
+      {authLocked && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-xs">
+          <form
+            onSubmit={handleUnlockSubmit}
+            className="w-full max-w-sm space-y-4 rounded-[10px] border border-line bg-panel p-6 shadow-2xl"
+          >
+            <div>
+              <h2 className="text-base font-semibold text-ink">SMS-Lab 访问口令验证</h2>
+              <p className="mt-1 text-xs text-ink-3">
+                当前服务端已启用访问保护（SMS_LAB_AUTH_TOKEN），请输入口令解锁工作台
+              </p>
+            </div>
+            <div>
+              <input
+                type="password"
+                autoFocus
+                value={authInput}
+                onChange={(e) => setAuthInput(e.target.value)}
+                placeholder="输入访问口令..."
+                className="h-9 w-full rounded-[6px] border border-line-strong bg-bench px-3 text-sm text-ink focus:border-brand focus:bg-panel focus:outline-none"
+              />
+              {authError && <p className="mt-1.5 text-xs text-danger">{authError}</p>}
+            </div>
+            <button
+              type="submit"
+              className="h-9 w-full rounded-[6px] bg-brand text-sm font-semibold text-white transition-colors hover:bg-brand-hover"
+            >
+              验证并进入
+            </button>
+          </form>
+        </div>
+      )}
     </ToastProvider>
   );
 }

@@ -154,6 +154,7 @@ export class SgipCallbackServer {
 
   private handleConnection(socket: net.Socket): void {
     socket.setNoDelay(true);
+    socket.setKeepAlive(true, 30_000);
     this.sockets.add(socket);
     const parser = new LengthPrefixedFrameParser(20, 65536);
 
@@ -425,6 +426,7 @@ export class SgipClient implements ISmsClient {
         port: this.config.port,
       });
       socket.setNoDelay(true);
+      socket.setKeepAlive(true, 30_000);
       this.socket = socket;
 
       let settled = false;

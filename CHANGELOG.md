@@ -4,6 +4,36 @@
 
 ---
 
+## [1.3.0] - 2026-12-03 (正式封版 Release)
+
+### 新增 (Added)
+- **通道独立「启用 / 停用」与即时连接释放 (`POST /api/channels/:id/enabled`)**：
+  - 通道管理列表为每条通道提供独立的 **「启用」/「停用」** 操作按钮；停用后自动拦截握手、单条实发、合规验收与发压，并调用 `LoadRunner.disconnectChannel()` 立即释放断开单线程或多核 Worker 线程中该通道持有的全部 TCP 连接（若压测任务全部目标通道均被停用则自动优雅停压）。
+- **每通道默认连接数配置 & 压测端连接上限提升至 200**：
+  - 新增/编辑通道抽屉新增 `默认连接数 (1-200)` 持久化配置（SQLite `channels.connections` / `channels.enabled` 自动迁移兼容旧库）。
+  - 全链路前后端连接数上限从 `32` 放宽至 **`200`**；单线程发压路径改为 **20 条/批并发建连 (`Promise.all`)**，大幅压缩高并发连接池冷启动耗时。
+- **按通道独立连接数混压 & 平滑加权分流 (`useChannelConnections` / `channelDispatchMode`)**：
+  - 压测编排新增 **「按通道配置」** 连接模式及 **「均匀轮询 (1:1) / 按连接数比例 / 自定义权重」** 三种多通道分流策略（基于 Smooth WRR 零分配调度环），精确复现生产三网流量配比。
+- **可选管理台口令保护 (`SMS_LAB_AUTH_TOKEN`) & 运维审计日志 (`GET /api/audit-logs`)**：
+  - 配置 `SMS_LAB_AUTH_TOKEN` 后自动启用常量时间 Token 校验，保护全部受控 REST API 与 WebSocket `/ws`（`/api/health` 与 `/api/auth/status` 保持放行），前端自动弹出简洁口令解锁浮窗。
+  - 新增 `audit_logs` 持久化表，自动记录 `stub.bind_host`、`channel.enable/disable/delete`、`stub.rule.create` 等高危运维变更的来源 IP、时间与参数。
+- **SQLite 历史记录自动淘汰 (`SMS_LAB_MAX_RUNS`) & 全协议 TCP `KeepAlive`**：
+  - 压测终态落库后自动按 `SMS_LAB_MAX_RUNS`（默认 `200`）级联清理最旧历史任务与秒级快照并执行 `PRAGMA wal_checkpoint(TRUNCATE)`。
+  - CMPP / SGIP / SMGP 全部客户端与挡板服务端统一开启 `socket.setKeepAlive(true, 30_000)`，防止跨网段/防火墙静默回收空闲长连接。
+
+### 优化与体验升级 (Improved)
+- **全站 UI/UX 精工重塑（基于 `/gemini-frontend-design` 规范）**：
+  - 精简顶栏遥测胶囊为单框 `1px` 分隔条；Toast 提示条由右下角上移至顶栏下方（`top-[68px]`）彻底消除遮挡底部表单与 Webhook 输入框问题。
+  - 修复运营商挡板页「已对外监听 0.0.0.0」状态/按钮歧义，拆分为只读态标识（`对外 0.0.0.0`）+ 显式 `切回本机` 按钮并增加二次确认弹窗防误断连。
+  - 全站拆除多余内层卡片套框、清理全部 `transition-all` 残留、收敛 `font-mono` 到纯技术码流字段；抓包审计默认折叠通道多选筛选条释放垂直视口；场景实验室将结果输出移至右栏消除底部空白死区；历史双报告对比页顶部新增 3 格核心结论摘要带与百分比变化幅度。
+- **前端 Vite 构建分包 (`manualChunks`)**：将 `react`、`recharts`、`lucide-react` 独立拆包（`vendor-react` / `vendor-charts` / `vendor-icons`），主业务包瘦身至 ~239 KB。
+
+### 验证 (Verified)
+- 后端扩展至 **12 个测试套件 / 73 项测试全部通过**（新增通道启停即时断连与 200 并发连接池、协议 1B 拆包/畸形帧 Fuzzing/乱序重组/网关闪断重连/多核 SLA 熔断、高吞吐长稳内存与事件循环延迟基准、按连接数/权重分流、Token 鉴权、审计日志与 SQLite 自动淘汰测试）。
+- Playwright Chromium 扩展至 **2 个测试套件 / 12 项全栈 E2E 测试全部通过**（新增通道 50 连接配置与启停闭环、200 上限校验、挡板 `切回本机` 取消防误断连守卫、双报告对比摘要带及浅色/深色双主题零错零溢出遍历）。
+
+---
+
 ## [1.2.0] - 2026-12-02 (正式封版 Release)
 
 ### 新增 (Added)

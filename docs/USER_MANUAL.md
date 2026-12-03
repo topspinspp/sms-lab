@@ -1,4 +1,4 @@
-# SMS-Lab 用户操作手册 (`v1.2.0`)
+# SMS-Lab 用户操作手册 (`v1.3.0`)
 
 欢迎使用 **SMS-Lab（中国三大运营商短信协议压力测试与挡板服务平台）**。本手册详细介绍控制台全部界面操作、编码与合规验收、通道与运营商挡板服务、三网实时监控、多核高速压测编排、客户端抓包与抽样、SLA 告警、报文全链路抓包及 REST / Prometheus / WebSocket 接口规范。
 
@@ -29,7 +29,7 @@
   2. **压测编排**：保存/加载压测方案（切去其他页面再返回自动保留当前配置草稿）、目标通道选择（默认全不勾选防误触）、4 种施压曲线、限速口径切换（逻辑短信/s vs 底层 PDU/s）、**客户端抓包模式 (`全量抓包` / `按比例抽样` / `关闭抓包`)**、**发压多核并行引擎 (`自动` / `1` / `2` / `4` / `8 核 Worker`)**、单包群发人数、自定义号码池导入、SLA 与 Webhook 配置。
   3. **场景实验室**：12 套内置标准/极限场景、实时 140B 分片刻度尺与**商业计费条数**、自定义模板管理（新增/编辑/删除）、单条链路实发核验及**一键全场景合规验收**。
   4. **运营商挡板**：总监控示波器与移动/联通/电信三网专属监控面板、多端口挡板实例管理、高速挡板与 SGIP 回调连接池配置、优先级响应规则引擎、SP 鉴权账号与 IP 白名单、上行 MO 反向推送与 MT/MO 双收件箱。
-  5. **通道管理**：管理内置及外部网关通道（含 `extCode` 扩展码与 `autoPrefix86` 开关）、单条或**全部握手巡检**。
+  5. **通道管理**：管理内置及外部网关通道（含 `connections (1-200)` 默认连接数、`extCode` 扩展码与 `autoPrefix86` 开关）、独立 **启用/停用**（停用立即释放断开该通道所有 TCP 连接）及单条/**全部握手巡检**。
   6. **抓包审计**：按协议 / 方向 / **压测通道多选过滤（支持一键同步压测通道）** / 全链路关键字检索、`↑/↓` 键盘切帧、`JSON/TXT` 证据导出与字段级 Hex/ASCII 解码器。
   7. **历史报告**：历史任务列表、双报告并排指标对比、**以此配置复压**、失败样本明细表与 `JSON / CSV / HTML` 报告导出。
 - **顶部状态与主题控制**：
@@ -152,10 +152,13 @@
 
 | 方法 | 路径 | 说明 |
 | :--- | :--- | :--- |
-| `GET` | `/api/health` | 健康探针、平台版本号 (`v1.2.0`)、运行模式 (`mode`) 与全部挡板在线状态 |
+| `GET` | `/api/health` | 健康探针、平台版本号 (`v1.3.0`)、运行模式 (`mode`) 与全部挡板在线状态 |
+| `GET` | `/api/auth/status` | 查询服务端是否启用 `SMS_LAB_AUTH_TOKEN` 及当前请求认证状态 |
+| `GET` | `/api/audit-logs?limit=100` | 查询关键运维操作审计日志（`bind-host` 切换、通道启停/删除、规则变更等） |
 | `GET` | `/metrics` | Prometheus OpenMetrics 指标输出 (`text/plain; version=0.0.4`) |
-| `GET` / `POST` | `/api/channels` | 查询通道列表 / 新增协议通道 |
+| `GET` / `POST` | `/api/channels` | 查询通道列表 / 新增协议通道（支持 `connections: 1..200` 与 `enabled`） |
 | `PUT` / `DELETE` | `/api/channels/:id` | 更新通道 / 删除外部通道（内置 Mock 通道受保护返回 `400`） |
+| `POST` | `/api/channels/:id/enabled` | 启用或停用指定通道（`{"enabled":true\|false}`）；停用时立即释放断开全部连接 |
 | `POST` | `/api/channels/:id/test` | 测试指定通道 TCP 连接与协议登录鉴权耗时 |
 | `GET` / `POST` | `/api/templates` | 查询场景模板列表 / 新增自定义模板 |
 | `PUT` / `DELETE` | `/api/templates/:id` | 更新模板 / 删除自定义模板（内置模板受保护返回 `400`） |
@@ -166,7 +169,7 @@
 | `POST` | `/api/conformance/run` | 在指定通道上串行回归全部场景模板并返回合规验收报告 |
 | `GET` | `/api/load-tests/active` | 查询当前活跃压测任务与最新实时快照 |
 | `GET` | `/api/load-tests/active/failures` | 查询当前活跃压测任务最新 100 条失败样本明细 |
-| `POST` | `/api/load-tests/start` | 启动新压测任务（支持 `packetCaptureMode`/`packetSampleRate`/`loadWorkers`；并发双开互斥拒绝 `400`） |
+| `POST` | `/api/load-tests/start` | 启动新压测任务（支持 `connectionsPerChannel: 1..200`、`useChannelConnections`、`channelDispatchMode`、`channelWeights`、`packetCaptureMode`/`loadWorkers`；并发双开互斥拒绝 `400`） |
 | `POST` | `/api/load-tests/stop` | 优雅停止当前运行中的压测任务 |
 | `POST` | `/api/load-tests/qps` | 运行中实时调整目标速率 (`{"targetQps": 200}`) |
 | `GET` | `/api/load-tests` | 历史压测任务列表（最近 50 条） |

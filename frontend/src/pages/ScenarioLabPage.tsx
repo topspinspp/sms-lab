@@ -251,25 +251,27 @@ export function ScenarioLabPage({
       {/* Compact Scenario Preset Strip (expands on demand to show all templates) */}
       <section className="rounded-[10px] border border-line bg-panel px-4 py-3 shadow-panel">
         <div className="flex flex-wrap items-center justify-between gap-2.5">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span className="mr-1 text-xs font-semibold text-ink-2">常用场景</span>
-            {compactList.map((tpl) => {
-              const isSelected = activePresetId === tpl.id;
-              return (
-                <button
-                  key={tpl.id}
-                  onClick={() => applyPreset(tpl)}
-                  title={tpl.description}
-                  className={`h-8 rounded-[5px] border px-2.5 text-xs transition-colors ${
-                    isSelected
-                      ? 'border-brand bg-brand/10 font-medium text-brand'
-                      : 'border-line bg-bench text-ink hover:border-brand hover:bg-panel hover:text-brand'
-                  }`}
-                >
-                  {tpl.name}
-                </button>
-              );
-            })}
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs font-semibold text-ink-2">常用场景</span>
+            <div className="inline-flex flex-wrap divide-x divide-line overflow-hidden rounded-[6px] border border-line bg-bench">
+              {compactList.map((tpl) => {
+                const isSelected = activePresetId === tpl.id;
+                return (
+                  <button
+                    key={tpl.id}
+                    onClick={() => applyPreset(tpl)}
+                    title={tpl.description}
+                    className={`h-8 px-3 text-xs transition-colors ${
+                      isSelected
+                        ? 'bg-brand/12 font-medium text-brand'
+                        : 'text-ink-2 hover:bg-panel hover:text-ink'
+                    }`}
+                  >
+                    {tpl.name}
+                  </button>
+                );
+              })}
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -479,8 +481,13 @@ export function ScenarioLabPage({
                     className="h-9 w-full rounded-[6px] border border-line-strong bg-panel px-2.5 text-[13px] text-ink"
                   >
                     {channels.map((ch) => (
-                      <option key={ch.id} value={ch.id}>
+                      <option
+                        key={ch.id}
+                        value={ch.id}
+                        disabled={ch.enabled === false}
+                      >
                         [{ch.protocol.toUpperCase()}] {ch.name}
+                        {ch.enabled === false ? ' (已停用)' : ''}
                       </option>
                     ))}
                   </select>
@@ -497,15 +504,178 @@ export function ScenarioLabPage({
               <button
                 onClick={handleSend}
                 disabled={sending || !channelId}
-                className="flex h-10 w-full items-center justify-center gap-2 rounded-[6px] bg-brand px-4 text-sm font-semibold text-white hover:bg-brand-hover disabled:opacity-50"
+                className="flex h-10 w-full items-center justify-center gap-2 rounded-[6px] bg-brand px-4 text-sm font-semibold text-white transition-colors hover:bg-brand-hover disabled:opacity-50"
               >
                 <Send className="h-4 w-4" />
                 <span>{sending ? '正在发送并等待回执...' : '发送并核验'}</span>
               </button>
             </div>
           </section>
+        </div>
 
-          {/* Send & Reassembly Result */}
+        {/* Right Bench: 140-Byte Scale PDU Segment Ruler & Reassembly Result */}
+        <div className="space-y-4 xl:col-span-7">
+          <section className="overflow-hidden rounded-[10px] border border-line bg-panel shadow-panel">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-3">
+              <div>
+                <h2 className="text-sm font-semibold text-ink">
+                  140 字节 PDU 分片刻度尺
+                </h2>
+                <p className="text-xs text-ink-3">
+                  琥珀色为 UDH 长短信头，钴蓝色为正文编码载荷，确保字素簇与代理对不被拆裂
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                {preview && (
+                  <span className="rounded-[5px] bg-bench px-2.5 py-1 text-xs font-medium text-ink tabular-nums">
+                    MsgFmt={preview.msgFmt} · {preview.totalSegments} 片
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setShowHex((v) => !v)}
+                  className={`inline-flex items-center gap-1 rounded-[5px] border px-2.5 py-1 text-xs font-medium transition-colors ${
+                    showHex
+                      ? 'border-brand/40 bg-brand/10 text-brand'
+                      : 'border-line-strong bg-panel text-ink-2 hover:bg-bench'
+                  }`}
+                >
+                  <Code2 className="h-3.5 w-3.5" />
+                  <span>Hex 监视</span>
+                </button>
+              </div>
+            </div>
+
+            {preview && (
+              <div className="grid grid-cols-2 gap-px border-b border-line bg-line text-xs sm:grid-cols-4">
+                <div className="bg-bench/70 px-3.5 py-2.5">
+                  <div className="text-xs text-ink-3">实际编码</div>
+                  <div className="mt-0.5 font-semibold text-ink tabular-nums">
+                    {preview.resolvedEncoding.toUpperCase()} (Fmt={preview.msgFmt})
+                  </div>
+                </div>
+                <div className="bg-bench/70 px-3.5 py-2.5">
+                  <div className="text-xs text-ink-3">拆分判定</div>
+                  <div className="mt-0.5 font-semibold text-ink tabular-nums">
+                    {preview.isLongSms ? `长短信 (${preview.totalSegments} 片)` : '单条直发'}
+                  </div>
+                </div>
+                <div className="bg-bench/70 px-3.5 py-2.5">
+                  <div className="text-xs text-ink-3">单片正文上限</div>
+                  <div className="mt-0.5 font-semibold text-ink tabular-nums">
+                    {preview.isLongSms
+                      ? preview.udhMode === '7byte'
+                        ? preview.resolvedEncoding === 'ucs2'
+                          ? '132 B (偶数对齐)'
+                          : '133 B'
+                        : '134 B'
+                      : '140 B'}
+                  </div>
+                </div>
+                <div className="bg-bench/70 px-3.5 py-2.5">
+                  <div className="text-xs text-ink-3">编解码往返校验</div>
+                  <div
+                    className={`mt-0.5 font-semibold ${
+                      preview.losslessMatch ? 'text-ok' : 'text-warn'
+                    }`}
+                  >
+                    {preview.losslessMatch
+                      ? `100% 无损匹配 (计费 ${preview.billingUnits} 条)`
+                      : `丢字 ${preview.unmappableChars.length} 处`}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            <div className="space-y-3 p-4">
+              {(preview?.segments ?? []).map((seg) => {
+                const udhPct = (seg.udhBytes / 140) * 100;
+                const bodyPct = (seg.payloadBytes / 140) * 100;
+                return (
+                  <div
+                    key={seg.index}
+                    className="rounded-[6px] border-l-2 border-l-brand bg-bench/70 p-3.5 space-y-2.5"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div className="flex items-center gap-2">
+                        <span className="font-semibold text-brand tabular-nums">
+                          分片 {seg.index}/{seg.total}
+                        </span>
+                        <span className="text-ink-2 tabular-nums">
+                          {seg.graphemeCount} 字素
+                        </span>
+                        {seg.hasEmoji && (
+                          <span className="rounded-[4px] bg-warn/12 px-1.5 py-0.5 text-xs font-medium text-warn">
+                            含 Emoji
+                          </span>
+                        )}
+                        {seg.hasSurrogate && (
+                          <span className="rounded-[4px] bg-brand/12 px-1.5 py-0.5 text-xs font-medium text-brand">
+                            4B 代理对
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="text-ink-2 tabular-nums">
+                        {seg.udhBytes > 0 && (
+                          <span className="text-warn">UDH {seg.udhBytes}B + </span>
+                        )}
+                        <span>正文 {seg.payloadBytes}B = </span>
+                        <strong className="text-ink">{seg.totalBytes} / 140 B</strong>
+                      </div>
+                    </div>
+
+                    {/* Proportional 0..140B Segmented Ruler */}
+                    <div>
+                      <div className="flex h-2 w-full overflow-hidden rounded-full bg-well">
+                        {seg.udhBytes > 0 && (
+                          <div
+                            className="h-full bg-warn"
+                            style={{ width: `${udhPct}%` }}
+                            title={`UDH ${seg.udhBytes}B`}
+                          />
+                        )}
+                        <div
+                          className="h-full bg-brand"
+                          style={{ width: `${bodyPct}%` }}
+                          title={`正文载荷 ${seg.payloadBytes}B`}
+                        />
+                      </div>
+                      <div className="mt-1 flex justify-between text-[11px] text-ink-3 tabular-nums">
+                        <span>0B</span>
+                        <span>70B</span>
+                        <span>140B 上限</span>
+                      </div>
+                    </div>
+
+                    <div className="rounded-[5px] bg-panel px-3 py-2 text-sm whitespace-pre-wrap break-all text-ink">
+                      {seg.text}
+                    </div>
+
+                    {showHex && (
+                      <div className="scope-surface rounded-[5px] border border-scope-line bg-scope-canvas p-2.5 font-mono text-xs leading-relaxed">
+                        {seg.udhHex && (
+                          <div className="text-scope-warn">
+                            <span className="text-scope-ink-3">UDH  </span>
+                            {formatGroupedHex(seg.udhHex, 1)}
+                          </div>
+                        )}
+                        <div className="break-all text-scope-ok">
+                          <span className="text-scope-ink-3">BODY </span>
+                          {formatGroupedHex(
+                            seg.bodyHex,
+                            preview?.resolvedEncoding === 'ucs2' ? 2 : 1
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+
+          {/* Send & Reassembly Result (right column output stream to keep columns balanced) */}
           {sendResult && (
             <section className="rounded-[10px] border border-line bg-panel p-4 shadow-panel space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -516,15 +686,15 @@ export function ScenarioLabPage({
                       sendResult.success ? 'text-ok' : 'text-danger'
                     }`}
                   >
-                    {sendResult.success ? '发送完成' : '发送失败'}
+                    {sendResult.success ? '实发与回执核验完成' : '发送失败'}
                   </span>
                 </div>
                 {sendResult.exactMatch !== undefined && (
                   <span
-                    className={`inline-flex items-center gap-1.5 rounded-[5px] border px-2.5 py-1 text-xs font-medium ${
+                    className={`inline-flex items-center gap-1.5 rounded-[5px] px-2.5 py-1 text-xs font-medium ${
                       sendResult.exactMatch
-                        ? 'border-ok/35 bg-ok/10 text-ok'
-                        : 'border-danger/35 bg-danger/10 text-danger'
+                        ? 'bg-ok/12 text-ok'
+                        : 'bg-danger/12 text-danger'
                     }`}
                   >
                     <CheckCircle2 className="h-3.5 w-3.5" />
@@ -541,19 +711,19 @@ export function ScenarioLabPage({
                 </div>
               )}
 
-              <div className="divide-y divide-line rounded-[6px] border border-line">
+              <div className="divide-y divide-line/70 border-y border-line/70">
                 {sendResult.segmentResults.map((seg) => (
                   <div
                     key={seg.index}
-                    className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 font-mono text-xs tabular-nums"
+                    className="flex flex-wrap items-center justify-between gap-2 py-2 text-xs tabular-nums"
                   >
                     <span className="font-semibold text-brand">
                       分片 {seg.index}/{seg.total}
                     </span>
-                    <span className="max-w-[160px] truncate text-ink-2" title={seg.msgId}>
+                    <span className="max-w-[180px] truncate font-mono text-ink-2" title={seg.msgId}>
                       {seg.msgId}
                     </span>
-                    <span className={seg.resultCode === 0 ? 'text-ok' : 'text-danger'}>
+                    <span className={seg.resultCode === 0 ? 'font-medium text-ok' : 'font-medium text-danger'}>
                       Resp={seg.resultCode} ({seg.latencyMs}ms)
                     </span>
                     <span className="text-ink-2">
@@ -566,7 +736,7 @@ export function ScenarioLabPage({
               </div>
 
               {sendResult.mockInboxItem && (
-                <div className="rounded-[6px] border border-line bg-bench p-3 text-xs">
+                <div className="rounded-[6px] bg-bench/75 p-3 text-xs">
                   <div className="mb-1 text-ink-3">运营商挡板重组后正文</div>
                   <div className="whitespace-pre-wrap break-all text-ink">
                     {sendResult.mockInboxItem.text}
@@ -576,167 +746,6 @@ export function ScenarioLabPage({
             </section>
           )}
         </div>
-
-        {/* Right Bench: 140-Byte Scale PDU Segment Ruler */}
-        <section className="rounded-[10px] border border-line bg-panel shadow-panel xl:col-span-7">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-3">
-            <div>
-              <h2 className="text-sm font-semibold text-ink">
-                140 字节 PDU 分片刻度尺
-              </h2>
-              <p className="text-xs text-ink-3">
-                琥珀色为 UDH 长短信头，钴蓝色为正文编码载荷，确保字素簇与代理对不被拆裂
-              </p>
-            </div>
-            <div className="flex items-center gap-2">
-              {preview && (
-                <span className="rounded-[5px] border border-line bg-bench px-2.5 py-1 font-mono text-xs text-ink tabular-nums">
-                  MsgFmt={preview.msgFmt} / {preview.totalSegments} 片
-                </span>
-              )}
-              <button
-                type="button"
-                onClick={() => setShowHex((v) => !v)}
-                className={`inline-flex items-center gap-1 rounded-[5px] border px-2.5 py-1 text-xs font-medium transition-colors ${
-                  showHex
-                    ? 'border-brand/40 bg-brand/10 text-brand'
-                    : 'border-line-strong bg-panel text-ink-2 hover:bg-bench'
-                }`}
-              >
-                <Code2 className="h-3.5 w-3.5" />
-                <span>Hex 监视</span>
-              </button>
-            </div>
-          </div>
-
-          <div className="space-y-4 p-4">
-            {(preview?.segments ?? []).map((seg) => {
-              const udhPct = (seg.udhBytes / 140) * 100;
-              const bodyPct = (seg.payloadBytes / 140) * 100;
-              return (
-                <div
-                  key={seg.index}
-                  className="rounded-[6px] border border-line bg-bench/60 p-3.5 space-y-3"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <div className="flex items-center gap-2">
-                      <span className="rounded-[4px] border border-brand/30 bg-brand/10 px-2 py-0.5 font-mono font-semibold text-brand tabular-nums">
-                        分片 {seg.index}/{seg.total}
-                      </span>
-                      <span className="text-ink-2 tabular-nums">
-                        {seg.graphemeCount} 字素
-                      </span>
-                      {seg.hasEmoji && (
-                        <span className="rounded-[4px] border border-warn/30 bg-warn/10 px-1.5 py-0.5 text-[11px] font-medium text-warn">
-                          含 Emoji
-                        </span>
-                      )}
-                      {seg.hasSurrogate && (
-                        <span className="rounded-[4px] border border-brand/30 bg-brand/10 px-1.5 py-0.5 text-[11px] font-medium text-brand">
-                          4B 代理对
-                        </span>
-                      )}
-                    </div>
-
-                    <div className="font-mono text-ink-2 tabular-nums">
-                      {seg.udhBytes > 0 && (
-                        <span className="text-warn">UDH {seg.udhBytes}B + </span>
-                      )}
-                      <span>正文 {seg.payloadBytes}B = </span>
-                      <strong className="text-ink">{seg.totalBytes} / 140 B</strong>
-                    </div>
-                  </div>
-
-                  {/* Proportional 0..140B Segmented Ruler */}
-                  <div>
-                    <div className="flex h-2.5 w-full overflow-hidden rounded-[3px] border border-line-strong bg-well">
-                      {seg.udhBytes > 0 && (
-                        <div
-                          className="h-full bg-warn"
-                          style={{ width: `${udhPct}%` }}
-                          title={`UDH ${seg.udhBytes}B`}
-                        />
-                      )}
-                      <div
-                        className="h-full bg-brand"
-                        style={{ width: `${bodyPct}%` }}
-                        title={`正文载荷 ${seg.payloadBytes}B`}
-                      />
-                    </div>
-                    <div className="mt-1 flex justify-between font-mono text-[10px] text-ink-3 tabular-nums">
-                      <span>0B</span>
-                      <span>70B</span>
-                      <span>140B 上限</span>
-                    </div>
-                  </div>
-
-                  <div className="rounded-[5px] border border-line bg-panel px-3 py-2 text-sm whitespace-pre-wrap break-all text-ink">
-                    {seg.text}
-                  </div>
-
-                  {showHex && (
-                    <div className="scope-surface rounded-[5px] border border-scope-line bg-scope-canvas p-2.5 font-mono text-[11px] leading-relaxed">
-                      {seg.udhHex && (
-                        <div className="text-scope-warn">
-                          <span className="text-scope-ink-3">UDH  </span>
-                          {formatGroupedHex(seg.udhHex, 1)}
-                        </div>
-                      )}
-                      <div className="break-all text-scope-ok">
-                        <span className="text-scope-ink-3">BODY </span>
-                        {formatGroupedHex(
-                          seg.bodyHex,
-                          preview?.resolvedEncoding === 'ucs2' ? 2 : 1
-                        )}
-                      </div>
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-
-            {preview && (
-              <div className="grid grid-cols-2 gap-px overflow-hidden rounded-[6px] border border-line bg-line text-xs sm:grid-cols-4">
-                <div className="bg-bench px-3 py-2">
-                  <div className="text-[11px] text-ink-3">实际编码</div>
-                  <div className="mt-0.5 font-mono font-medium text-ink">
-                    {preview.resolvedEncoding.toUpperCase()} (Fmt={preview.msgFmt})
-                  </div>
-                </div>
-                <div className="bg-bench px-3 py-2">
-                  <div className="text-[11px] text-ink-3">拆分判定</div>
-                  <div className="mt-0.5 font-medium text-ink">
-                    {preview.isLongSms ? `长短信 (${preview.totalSegments} 片)` : '单条直发'}
-                  </div>
-                </div>
-                <div className="bg-bench px-3 py-2">
-                  <div className="text-[11px] text-ink-3">单片正文上限</div>
-                  <div className="mt-0.5 font-mono font-medium text-ink tabular-nums">
-                    {preview.isLongSms
-                      ? preview.udhMode === '7byte'
-                        ? preview.resolvedEncoding === 'ucs2'
-                          ? '132 B (偶数对齐)'
-                          : '133 B'
-                        : '134 B'
-                      : '140 B'}
-                  </div>
-                </div>
-                <div className="bg-bench px-3 py-2">
-                  <div className="text-[11px] text-ink-3">编解码往返校验</div>
-                  <div
-                    className={`mt-0.5 font-medium ${
-                      preview.losslessMatch ? 'text-ok' : 'text-warn'
-                    }`}
-                  >
-                    {preview.losslessMatch
-                      ? `100% 无损匹配 (计费 ${preview.billingUnits} 条)`
-                      : `丢字 ${preview.unmappableChars.length} 处`}
-                  </div>
-                </div>
-              </div>
-            )}
-          </div>
-        </section>
       </div>
 
       {/* Conformance Result Modal */}

@@ -1,4 +1,4 @@
-# SMS-Lab 运维手册 (`v1.2.0`)
+# SMS-Lab 运维手册 (`v1.3.0`)
 
 本文档面向平台管理员与测试运维人员，涵盖 SMS-Lab 的多核并发架构与有界资源模型（含 **发压/挡板双侧 Worker 线程隔离**、`DelayWheel` 时间轮与客户端抓包抽样）、Prometheus `/metrics` 监控与日常巡检、SQLite 数据库备份/迁移/容灾恢复、30,000+ PDU/s 高并发调优、安全基线、三大运营商协议错误码及故障排查 SOP。
 
@@ -21,7 +21,8 @@ SMS-Lab 默认同时采用 **挡板多核 Worker 隔离（`SMS_LAB_STUB_WORKERS=
 
 | 组件 | 内存 / 存储策略 | 说明 |
 | :--- | :--- | :--- |
-| **TCP 连接池与同步滑动窗口** | 按 `通道数 × 连接数 × 窗口大小` 严格限流（`pendingSubmits + windowReserved <= windowSize`） | 在途等待达到 `3 × 总窗口容量` 时发包循环自动让出调度；SGIP 回调按全局唯一序列号精确路由防多连接重复计数 |
+| **TCP 连接池、KeepAlive 与同步滑动窗口** | 按 `通道数 × 连接数(上限200) × 窗口大小` 严格限流（`pendingSubmits + windowReserved <= windowSize`），20 条/批并发建连并全协议启用 `TCP KeepAlive (30s)` | 在途等待达到 `3 × 总窗口容量` 时发包循环自动让出调度；停用通道时立即断开并释放全部 TCP 连接；SGIP 回调按全局唯一序列号精确路由防多连接重复计数 |
+| **SQLite 历史保留与运维审计日志** | `test_runs` 默认按 `SMS_LAB_MAX_RUNS=200` 自动淘汰旧记录并执行 `wal_checkpoint(TRUNCATE)`；`audit_logs` 保留最近 500 条高危操作 | 防止长期运行磁盘无限膨胀；`bind-host` 切换、通道启停/删除、规则创建均记录来源 IP 与参数，支持 `GET /api/audit-logs` 溯源 |
 | **流式零拷贝分帧与批写** | $O(N)$ 游标扫描 (`pushInto`) + `socket.cork()` / `uncork()` | 消除突发粘包下的 $O(N^2)$ Buffer 分配与高频内核写 syscall |
 | **分桶时间轮 (`DelayWheel`)** | 10ms 粗粒度时间轮，单调时钟 (`performance.now()`)，待调度上限 `250,000` 条 | 替代每条延迟响应/回执独立 `setTimeout`，空闲时自动停表零 CPU 占用 |
 | **挡板 TCP 背压与 SGIP 回调池** | 单连接写缓冲上限 `maxWriteBufferBytes`（默认 `8 MB`），SGIP 回调连接池 `1..16` 轮询 | 当慢速外部客户端导致写缓冲超限时安全丢弃并计数 `totalBackpressureDropped` (`BACKPRESSURE_DROP`)，防止 OOM |
@@ -48,7 +49,7 @@ curl -sf http://127.0.0.1:3100/api/health
 ```json
 {
   "ok": true,
-  "version": "1.2.0",
+  "version": "1.3.0",
   "mode": "full",
   "timestamp": "2026-12-01T10:00:00.000Z",
   "runningLoadTest": false,

@@ -223,6 +223,7 @@ export class CmppMockServer {
 
   private handleConnection(socket: net.Socket): void {
     socket.setNoDelay(true);
+    socket.setKeepAlive(true, 30_000);
     this.sockets.add(socket);
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();

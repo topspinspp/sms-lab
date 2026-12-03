@@ -245,7 +245,7 @@ function ErrorCodeList({
             </div>
             <div className="h-1.5 overflow-hidden rounded-full bg-well">
               <div
-                className="h-full bg-danger transition-all"
+                className="h-full bg-danger transition-[width] duration-200 ease-out"
                 style={{ width: `${Math.max(4, pct)}%` }}
               />
             </div>
@@ -747,38 +747,43 @@ export function StubMonitorPanel({
                     <div className="flex items-center justify-between gap-2">
                       <div>
                         <div className="text-sm font-semibold text-ink">{c.label}</div>
-                        <div className="font-mono text-[11px] text-ink-3">{ui.protocolText}</div>
+                        <div className="text-xs text-ink-3">{ui.protocolText}</div>
                       </div>
                       <span
-                        className={`rounded-[4px] border px-2 py-0.5 font-mono text-[11px] font-medium tabular-nums ${
+                        className={`inline-flex items-center gap-1.5 rounded-[5px] px-2 py-0.5 text-xs font-medium tabular-nums ${
                           c.runningInstances > 0
-                            ? 'border-ok/35 bg-ok/10 text-ok'
-                            : 'border-line bg-panel text-ink-3'
+                            ? 'bg-ok/10 text-ok'
+                            : 'bg-well text-ink-3'
                         }`}
                       >
+                        <span
+                          className={`h-1.5 w-1.5 rounded-full ${
+                            c.runningInstances > 0 ? 'bg-ok' : 'bg-ink-3'
+                          }`}
+                        />
                         在线 {c.runningInstances}/{c.totalInstances}
                       </span>
                     </div>
 
-                    <div className="grid grid-cols-3 divide-x divide-line rounded-[6px] border border-line bg-panel py-2 text-center font-mono tabular-nums">
+                    <div className="grid grid-cols-3 divide-x divide-line/70 border-y border-line/70 py-2 text-center tabular-nums">
                       <div>
-                        <div className="text-[10px] text-ink-3">入站 TPS</div>
-                        <div className="text-sm font-semibold text-brand">
+                        <div className="text-xs text-ink-3">入站 TPS</div>
+                        <div className="mt-0.5 text-sm font-semibold text-brand">
                           {c.inboundSubmitTps}
                         </div>
                       </div>
                       <div>
-                        <div className="text-[10px] text-ink-3">峰值 Peak</div>
-                        <div className="text-sm font-semibold text-ink">{c.peakInboundTps}</div>
+                        <div className="text-xs text-ink-3">峰值 Peak</div>
+                        <div className="mt-0.5 text-sm font-semibold text-ink">{c.peakInboundTps}</div>
                       </div>
                       <div>
-                        <div className="text-[10px] text-ink-3">回执 TPS</div>
-                        <div className="text-sm font-semibold text-ok">{c.outboundReportTps}</div>
+                        <div className="text-xs text-ink-3">回执 TPS</div>
+                        <div className="mt-0.5 text-sm font-semibold text-ok">{c.outboundReportTps}</div>
                       </div>
                     </div>
 
                     {/* Mini Sparkline */}
-                    <div className="h-[64px] rounded-[6px] border border-line bg-panel px-1.5 py-1">
+                    <div className="h-[60px] rounded-[6px] bg-panel/75 px-1.5 py-1">
                       <ResponsiveContainer width="100%" height="100%">
                         <AreaChart data={chartSeries}>
                           <Area
@@ -795,7 +800,7 @@ export function StubMonitorPanel({
                     </div>
 
                     <div className="space-y-1.5 text-xs">
-                      <div className="flex items-center justify-between font-mono tabular-nums">
+                      <div className="flex items-center justify-between tabular-nums">
                         <span className="text-ink-3">受理率 {c.acceptRatePct}%</span>
                         <span className="text-ink-2">
                           收 {c.totalReceived} / 拒 {c.totalFailed} / 会话 {c.activeSessions}
@@ -803,7 +808,7 @@ export function StubMonitorPanel({
                       </div>
                       <div className="h-1.5 overflow-hidden rounded-full bg-well">
                         <div
-                          className="h-full transition-all"
+                          className="h-full transition-[width] duration-200 ease-out"
                           style={{
                             width: `${Math.min(100, Math.max(0, c.acceptRatePct))}%`,
                             backgroundColor: ui.color,
@@ -812,8 +817,8 @@ export function StubMonitorPanel({
                       </div>
                     </div>
 
-                    <div className="flex items-center justify-between border-t border-line pt-2.5 text-xs">
-                      <span className="font-mono text-[11px] text-ink-3 tabular-nums">
+                    <div className="flex items-center justify-between border-t border-line/70 pt-2.5 text-xs">
+                      <span className="text-ink-3 tabular-nums">
                         流控 {c.totalThrottled} · 丢弃 {c.totalDropped} · 回执 {c.totalReportsSent}
                       </span>
                       <button

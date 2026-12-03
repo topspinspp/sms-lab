@@ -257,6 +257,7 @@ export class SgipMockServer {
 
   private handleConnection(socket: net.Socket): void {
     socket.setNoDelay(true);
+    socket.setKeepAlive(true, 30_000);
     this.sockets.add(socket);
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
@@ -611,6 +612,7 @@ export class SgipMockServer {
     entry.connecting = new Promise<net.Socket>((resolve, reject) => {
       const sock = net.createConnection({ host: cbHost, port: cbPort });
       sock.setNoDelay(true);
+      sock.setKeepAlive(true, 30_000);
       this.allCallbackSockets.add(sock);
       const parser = new LengthPrefixedFrameParser(20, 65536);
       let settled = false;

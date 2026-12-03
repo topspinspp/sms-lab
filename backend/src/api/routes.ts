@@ -37,6 +37,8 @@ const ChannelSchema = z.object({
   sgipCallbackHost: z.string().default('127.0.0.1'),
   sgipCallbackPort: z.number().int().min(0).max(65535).default(8802),
   windowSize: z.number().int().min(1).max(2048).default(32),
+  connections: z.number().int().min(1).max(200).default(2),
+  enabled: z.boolean().default(true),
   heartbeatIntervalMs: z.number().int().min(1000).max(120000).default(15000),
   reconnectEnabled: z.boolean().default(true),
   isBuiltinMock: z.boolean().default(false),
@@ -77,7 +79,10 @@ const LoadTestSchema = z.object({
   burstPeakSec: z.number().min(1).default(5),
   totalMessages: z.number().int().min(1).default(1000),
   durationSec: z.number().int().min(1).max(86400).default(20),
-  connectionsPerChannel: z.number().int().min(1).max(32).default(2),
+  connectionsPerChannel: z.number().int().min(1).max(200).default(2),
+  useChannelConnections: z.boolean().default(false),
+  channelDispatchMode: z.enum(['equal', 'by_connections', 'weighted']).default('equal'),
+  channelWeights: z.record(z.string(), z.number().int().min(1).max(100)).optional(),
   windowSize: z.number().int().min(1).max(2048).default(64),
   encodingMode: EncodingSchema.default('auto'),
   udhMode: UdhSchema.default('6byte'),
@@ -142,8 +147,86 @@ export function createApiRouter(deps: {
   loadRunner: LoadRunner;
   version?: string;
   mode?: 'full' | 'stub';
+  authToken?: string;
 }): Router {
   const router = express.Router();
+  const expectedToken = (deps.authToken ?? '').trim();
+
+  const extractToken = (req: express.Request): string => {
+    const authHeader = String(req.headers.authorization ?? '');
+    if (authHeader.toLowerCase().startsWith('bearer ')) {
+      return authHeader.slice(7).trim();
+    }
+    const headerToken = req.headers['x-sms-lab-token'];
+    if (typeof headerToken === 'string' && headerToken.trim()) {
+      return headerToken.trim();
+    }
+    if (typeof req.query.token === 'string' && req.query.token.trim()) {
+      return req.query.token.trim();
+    }
+    return '';
+  };
+
+  const isTokenValid = (provided: string): boolean => {
+    if (!expectedToken) return true;
+    const a = Buffer.from(provided);
+    const b = Buffer.from(expectedToken);
+    if (a.length !== b.length) return false;
+    return crypto.timingSafeEqual(a, b);
+  };
+
+  const getActorIp = (req: express.Request): string => {
+    const xff = req.headers['x-forwarded-for'];
+    const raw =
+      typeof xff === 'string' && xff.trim()
+        ? xff.split(',')[0].trim()
+        : req.socket.remoteAddress ?? '';
+    return raw.replace(/^::ffff:/, '');
+  };
+
+  const recordAudit = (
+    req: express.Request,
+    action: string,
+    target: string,
+    detail?: Record<string, unknown>
+  ) => {
+    const actorIp = getActorIp(req);
+    deps.db.appendAuditLog({ action, target, actorIp, detail });
+    console.log(
+      `[Audit] ${action} target=${target} ip=${actorIp} detail=${JSON.stringify(detail ?? {})}`
+    );
+  };
+
+  router.get('/auth/status', (req, res) => {
+    const provided = extractToken(req);
+    res.json({
+      authRequired: expectedToken.length > 0,
+      authenticated: isTokenValid(provided),
+    });
+  });
+
+  // Optional API Token guard (enabled only when SMS_LAB_AUTH_TOKEN is configured)
+  if (expectedToken) {
+    router.use((req, res, next) => {
+      if (req.path === '/health' || req.path === '/auth/status') {
+        next();
+        return;
+      }
+      if (!isTokenValid(extractToken(req))) {
+        res.status(401).json({
+          error: '未授权访问，请先输入访问口令 (SMS_LAB_AUTH_TOKEN)',
+          authRequired: true,
+        });
+        return;
+      }
+      next();
+    });
+  }
+
+  router.get('/audit-logs', (req, res) => {
+    const limit = Number(req.query.limit ?? 100);
+    res.json(deps.db.listAuditLogs(Number.isFinite(limit) ? limit : 100));
+  });
 
   router.get('/health', (_req, res) => {
     res.json({
@@ -182,13 +265,18 @@ export function createApiRouter(deps: {
     res.status(201).json(saved);
   });
 
-  router.put('/channels/:id', (req, res) => {
+  router.put('/channels/:id', async (req, res) => {
     const existing = deps.db.getChannel(req.params.id);
     if (!existing) {
       res.status(404).json({ error: '通道不存在' });
       return;
     }
-    const parsed = ChannelSchema.safeParse({ ...req.body, id: req.params.id });
+    const parsed = ChannelSchema.safeParse({
+      ...req.body,
+      id: req.params.id,
+      enabled: req.body?.enabled ?? existing.enabled ?? true,
+      connections: req.body?.connections ?? existing.connections ?? 2,
+    });
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.flatten() });
       return;
@@ -199,10 +287,45 @@ export function createApiRouter(deps: {
       isBuiltinMock: existing.isBuiltinMock,
       createdAt: existing.createdAt,
     });
+    if (saved.enabled === false) {
+      await deps.loadRunner.disconnectChannel(saved.id);
+    }
     res.json(saved);
   });
 
-  router.delete('/channels/:id', (req, res) => {
+  router.post('/channels/:id/enabled', async (req, res) => {
+    const existing = deps.db.getChannel(req.params.id);
+    if (!existing) {
+      res.status(404).json({ error: '通道不存在' });
+      return;
+    }
+    const schema = z.object({ enabled: z.boolean() });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.flatten() });
+      return;
+    }
+    const saved = deps.db.upsertChannel({
+      ...existing,
+      enabled: parsed.data.enabled,
+    });
+    let disconnectedCount = 0;
+    let stoppedRun = false;
+    if (!parsed.data.enabled) {
+      const releaseRes = await deps.loadRunner.disconnectChannel(existing.id);
+      disconnectedCount = releaseRes.disconnectedCount;
+      stoppedRun = releaseRes.stoppedRun;
+    }
+    recordAudit(
+      req,
+      parsed.data.enabled ? 'channel.enable' : 'channel.disable',
+      existing.id,
+      { name: existing.name, disconnectedCount, stoppedRun }
+    );
+    res.json({ channel: saved, disconnectedCount, stoppedRun });
+  });
+
+  router.delete('/channels/:id', async (req, res) => {
     const existing = deps.db.getChannel(req.params.id);
     if (!existing) {
       res.status(404).json({ error: '通道不存在' });
@@ -212,7 +335,9 @@ export function createApiRouter(deps: {
       res.status(400).json({ error: '内置 Mock 通道不可删除' });
       return;
     }
+    await deps.loadRunner.disconnectChannel(req.params.id);
     const deleted = deps.db.deleteChannel(req.params.id);
+    recordAudit(req, 'channel.delete', existing.id, { name: existing.name });
     res.json({ ok: deleted });
   });
 
@@ -220,6 +345,10 @@ export function createApiRouter(deps: {
     const ch = deps.db.getChannel(req.params.id);
     if (!ch) {
       res.status(404).json({ error: '通道不存在' });
+      return;
+    }
+    if (ch.enabled === false) {
+      res.status(400).json({ error: `通道「${ch.name}」已停用，请先启用后再测试握手` });
       return;
     }
     const result = await deps.loadRunner.testChannelHandshake(ch);
@@ -369,6 +498,11 @@ export function createApiRouter(deps: {
       return;
     }
     try {
+      const ch = deps.db.getChannel(parsed.data.channelId);
+      if (ch && ch.enabled === false) {
+        res.status(400).json({ error: `通道「${ch.name}」已停用，请先启用后再发送` });
+        return;
+      }
       const result = await deps.loadRunner.sendSingle(parsed.data);
       res.json(result);
     } catch (err) {
@@ -388,6 +522,11 @@ export function createApiRouter(deps: {
       return;
     }
     try {
+      const ch = deps.db.getChannel(parsed.data.channelId);
+      if (ch && ch.enabled === false) {
+        res.status(400).json({ error: `通道「${ch.name}」已停用，请先启用后再验收` });
+        return;
+      }
       const result = await deps.loadRunner.runConformanceSuite(parsed.data);
       res.json(result);
     } catch (err) {
@@ -667,7 +806,9 @@ export function createApiRouter(deps: {
       return;
     }
     try {
-      const list = await deps.mockManager.setAllBindHost(parsed.data.host.trim());
+      const targetHost = parsed.data.host.trim();
+      const list = await deps.mockManager.setAllBindHost(targetHost);
+      recordAudit(req, 'stub.bind_host', 'all', { host: targetHost });
       res.json(list);
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
@@ -780,6 +921,11 @@ export function createApiRouter(deps: {
     }
     const id = parsed.data.id ?? `rule-${crypto.randomBytes(4).toString('hex')}`;
     const saved = deps.mockManager.upsertRule({ ...parsed.data, id } as StubRule);
+    recordAudit(req, 'stub.rule.create', id, {
+      name: saved.name,
+      instanceId: saved.instanceId,
+      submitAction: saved.submitAction,
+    });
     res.status(201).json(saved);
   });
 

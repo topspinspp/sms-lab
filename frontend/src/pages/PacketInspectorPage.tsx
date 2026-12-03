@@ -3,6 +3,7 @@ import type { CapturedPacket, ChannelConfig, TestRunRecord } from '@sms-lab/shar
 import {
   ArrowDownLeft,
   ArrowUpRight,
+  ChevronDown,
   Download,
   Filter,
   Pause,
@@ -40,6 +41,7 @@ export function PacketInspectorPage({
   const [cmdSearch, setCmdSearch] = useState('');
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [expandedScope, setExpandedScope] = useState(false);
+  const [channelFilterOpen, setChannelFilterOpen] = useState(false);
 
   const toggleChannelId = (id: string) => {
     setSelectedChannelIds((prev) =>
@@ -176,34 +178,58 @@ export function PacketInspectorPage({
               <option value="inbound">接收 (IN)</option>
             </select>
 
+            <button
+              type="button"
+              onClick={() => setChannelFilterOpen((v) => !v)}
+              className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-[5px] border px-2.5 text-xs font-medium transition-colors ${
+                selectedChannelIds.length > 0 || channelFilterOpen
+                  ? 'border-brand/40 bg-brand/10 text-brand'
+                  : 'border-line-strong bg-panel text-ink-2 hover:bg-bench hover:text-ink'
+              }`}
+            >
+              <Filter className="h-3.5 w-3.5" />
+              <span>
+                {selectedChannelIds.length === 0
+                  ? '通道筛选'
+                  : `已选 ${selectedChannelIds.length} 通道`}
+              </span>
+              <ChevronDown
+                className={`h-3.5 w-3.5 transition-transform duration-150 ${
+                  channelFilterOpen ? 'rotate-180' : ''
+                }`}
+              />
+            </button>
+
             <input
               value={cmdSearch}
               onChange={(e) => setCmdSearch(e.target.value)}
               placeholder="全链路追踪：手机号 / MsgID / Sequence / 命令 / Hex (↑/↓切帧)"
-              className="h-8 min-w-[240px] max-w-md flex-1 rounded-[5px] border border-line-strong bg-panel px-3 text-[13px] text-ink focus:border-brand focus:outline-none"
+              className="h-8 min-w-[220px] max-w-md flex-1 rounded-[5px] border border-line-strong bg-panel px-3 text-[13px] text-ink focus:border-brand focus:outline-none"
             />
           </div>
 
           <div className="flex shrink-0 items-center gap-2">
-            <span className="font-mono text-xs text-ink-3 tabular-nums">
+            <span className="text-xs font-medium text-ink-3 tabular-nums">
               {filtered.length} 帧
             </span>
-            {(['json', 'txt'] as const).map((fmt) => (
-              <a
-                key={fmt}
-                href={api.getPacketsExportUrl(fmt, {
-                  protocol: protoFilter !== 'all' ? protoFilter : undefined,
-                  direction: dirFilter !== 'all' ? dirFilter : undefined,
-                  channelIds: selectedChannelIds.length > 0 ? selectedChannelIds : undefined,
-                  q: cmdSearch || undefined,
-                })}
-                download
-                className="inline-flex h-8 items-center gap-1 rounded-[5px] border border-line-strong bg-bench px-2.5 text-xs font-medium uppercase text-ink hover:border-brand hover:bg-panel hover:text-brand"
-              >
-                <Download className="h-3.5 w-3.5" />
-                <span>{fmt}</span>
-              </a>
-            ))}
+            <div className="inline-flex h-8 divide-x divide-line overflow-hidden rounded-[5px] border border-line-strong bg-bench">
+              {(['json', 'txt'] as const).map((fmt) => (
+                <a
+                  key={fmt}
+                  href={api.getPacketsExportUrl(fmt, {
+                    protocol: protoFilter !== 'all' ? protoFilter : undefined,
+                    direction: dirFilter !== 'all' ? dirFilter : undefined,
+                    channelIds: selectedChannelIds.length > 0 ? selectedChannelIds : undefined,
+                    q: cmdSearch || undefined,
+                  })}
+                  download
+                  className="inline-flex items-center gap-1 px-2.5 text-xs font-medium uppercase text-ink transition-colors hover:bg-panel hover:text-brand"
+                >
+                  <Download className="h-3 w-3" />
+                  <span>{fmt}</span>
+                </a>
+              ))}
+            </div>
             <button
               onClick={onTogglePause}
               className={`inline-flex h-8 items-center gap-1.5 rounded-[5px] border px-3 text-xs font-medium ${
@@ -234,82 +260,79 @@ export function PacketInspectorPage({
           </div>
         </div>
 
-        {/* Multi-select Channel Filter Row */}
-        <div className="flex flex-wrap items-center gap-1.5 border-t border-line pt-2.5 text-xs">
-          <span className="mr-1 inline-flex items-center gap-1 font-medium text-ink-3">
-            <Filter className="h-3 w-3" />
-            <span>压测通道过滤</span>
-          </span>
-
-          <button
-            type="button"
-            onClick={() => setSelectedChannelIds([])}
-            className={`h-7 rounded-[5px] border px-2.5 font-medium transition-colors ${
-              selectedChannelIds.length === 0
-                ? 'border-brand bg-brand/10 text-brand'
-                : 'border-line bg-bench text-ink-2 hover:border-line-strong hover:text-ink'
-            }`}
-          >
-            全部通道 ({packets.length})
-          </button>
-
-          {syncTarget && (
+        {/* Collapsible Multi-select Channel Filter Row */}
+        {channelFilterOpen && (
+          <div className="flex flex-wrap items-center gap-1.5 border-t border-line/70 pt-2.5 text-xs">
             <button
               type="button"
-              onClick={() => {
-                setSelectedChannelIds([...syncTarget.ids]);
-                pushToast('info', `已同步筛选：${syncTarget.label} (${syncTarget.ids.length} 条)`);
-              }}
+              onClick={() => setSelectedChannelIds([])}
               className={`h-7 rounded-[5px] border px-2.5 font-medium transition-colors ${
-                isSyncMatched
-                  ? 'border-brand bg-brand text-white'
-                  : 'border-brand/40 bg-brand/8 text-brand hover:bg-brand/15'
+                selectedChannelIds.length === 0
+                  ? 'border-brand bg-brand/10 text-brand'
+                  : 'border-line bg-bench text-ink-2 hover:border-line-strong hover:text-ink'
               }`}
             >
-              仅看{syncTarget.label} ({syncTarget.ids.length})
+              全部通道 ({packets.length})
             </button>
-          )}
 
-          {channels.map((ch) => {
-            const active = selectedChannelIds.includes(ch.id);
-            const cnt = channelPacketCounts.get(ch.id) ?? 0;
-            const meta = PROTOCOL_META[ch.protocol];
-            return (
+            {syncTarget && (
               <button
-                key={ch.id}
                 type="button"
-                onClick={() => toggleChannelId(ch.id)}
-                className={`inline-flex h-7 items-center gap-1.5 rounded-[5px] border px-2.5 transition-colors ${
-                  active
-                    ? 'border-brand bg-brand/10 font-medium text-brand'
-                    : 'border-line bg-bench text-ink-2 hover:border-line-strong hover:text-ink'
+                onClick={() => {
+                  setSelectedChannelIds([...syncTarget.ids]);
+                  pushToast('info', `已同步筛选：${syncTarget.label} (${syncTarget.ids.length} 条)`);
+                }}
+                className={`h-7 rounded-[5px] border px-2.5 font-medium transition-colors ${
+                  isSyncMatched
+                    ? 'border-brand bg-brand text-white'
+                    : 'border-brand/40 bg-brand/8 text-brand hover:bg-brand/15'
                 }`}
               >
-                <span
-                  className="h-1.5 w-1.5 shrink-0 rounded-full"
-                  style={{ backgroundColor: meta.color }}
-                />
-                <span className="max-w-[160px] truncate">{ch.name}</span>
-                <span className="font-mono text-[10px] text-ink-3 tabular-nums">({cnt})</span>
+                仅看{syncTarget.label} ({syncTarget.ids.length})
               </button>
-            );
-          })}
+            )}
 
-          <button
-            type="button"
-            onClick={() => toggleChannelId('__mock__')}
-            className={`inline-flex h-7 items-center gap-1.5 rounded-[5px] border px-2.5 transition-colors ${
-              selectedChannelIds.includes('__mock__')
-                ? 'border-brand bg-brand/10 font-medium text-brand'
-                : 'border-line bg-bench text-ink-2 hover:border-line-strong hover:text-ink'
-            }`}
-          >
-            <span>运营商挡板帧</span>
-            <span className="font-mono text-[10px] text-ink-3 tabular-nums">
-              ({mockSideCount})
-            </span>
-          </button>
-        </div>
+            {channels.map((ch) => {
+              const active = selectedChannelIds.includes(ch.id);
+              const cnt = channelPacketCounts.get(ch.id) ?? 0;
+              const meta = PROTOCOL_META[ch.protocol];
+              return (
+                <button
+                  key={ch.id}
+                  type="button"
+                  onClick={() => toggleChannelId(ch.id)}
+                  className={`inline-flex h-7 items-center gap-1.5 rounded-[5px] border px-2.5 transition-colors ${
+                    active
+                      ? 'border-brand bg-brand/10 font-medium text-brand'
+                      : 'border-line bg-bench text-ink-2 hover:border-line-strong hover:text-ink'
+                  }`}
+                >
+                  <span
+                    className="h-1.5 w-1.5 shrink-0 rounded-full"
+                    style={{ backgroundColor: meta.color }}
+                  />
+                  <span className="max-w-[160px] truncate">{ch.name}</span>
+                  <span className="text-xs text-ink-3 tabular-nums">({cnt})</span>
+                </button>
+              );
+            })}
+
+            <button
+              type="button"
+              onClick={() => toggleChannelId('__mock__')}
+              className={`inline-flex h-7 items-center gap-1.5 rounded-[5px] border px-2.5 transition-colors ${
+                selectedChannelIds.includes('__mock__')
+                  ? 'border-brand bg-brand/10 font-medium text-brand'
+                  : 'border-line bg-bench text-ink-2 hover:border-line-strong hover:text-ink'
+              }`}
+            >
+              <span>运营商挡板帧</span>
+              <span className="text-xs text-ink-3 tabular-nums">
+                ({mockSideCount})
+              </span>
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Persistent Wireshark-style Split Pane (supports full-width scope expand) */}
