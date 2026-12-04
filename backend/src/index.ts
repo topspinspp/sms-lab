@@ -8,6 +8,7 @@ import { formatPrometheusMetrics } from './api/prometheus.js';
 import { createApiRouter } from './api/routes.js';
 import { WsHub } from './api/ws.js';
 import { SmsLabDatabase } from './db/database.js';
+import { ChannelPoolManager } from './engine/channel-pool.js';
 import { LoadRunner } from './engine/load-runner.js';
 import { PacketCaptureBuffer } from './engine/packet-capture.js';
 import { MockManager } from './mock/mock-manager.js';
@@ -130,13 +131,25 @@ export async function createSmsLabApp(options: SmsLabAppOptions = {}) {
 
   await mockManager.startAll();
 
+  const channelPool = new ChannelPoolManager({
+    db,
+    mockManager,
+    packetCapture,
+    onStatusChange: (statuses) => wsHub.emitChannelPoolStatus(statuses),
+  });
+
   const loadRunner = new LoadRunner({
     db,
     mockManager,
     packetCapture,
+    channelPool,
     onMetricsTick: (snap) => wsHub.emitMetrics(snap),
     onRunStateChange: (run) => wsHub.emitRunState(run),
   });
+
+  if (!stubOnly) {
+    channelPool.startAutoConnect();
+  }
 
   app.use(
     '/api',
@@ -145,6 +158,7 @@ export async function createSmsLabApp(options: SmsLabAppOptions = {}) {
       mockManager,
       packetCapture,
       loadRunner,
+      channelPool,
       version: readAppVersion(),
       mode: stubOnly ? 'stub' : 'full',
       authToken,
@@ -226,6 +240,7 @@ export async function createSmsLabApp(options: SmsLabAppOptions = {}) {
 
   const shutdown = async () => {
     await loadRunner.stopRun().catch(() => {});
+    await channelPool.shutdown().catch(() => {});
     await mockManager.stopAll().catch(() => {});
     wsHub.close();
     server.closeIdleConnections?.();
@@ -241,6 +256,7 @@ export async function createSmsLabApp(options: SmsLabAppOptions = {}) {
     db,
     mockManager,
     packetCapture,
+    channelPool,
     loadRunner,
     wsHub,
     shutdown,

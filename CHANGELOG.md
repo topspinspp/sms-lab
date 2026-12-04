@@ -4,6 +4,22 @@
 
 ---
 
+## [1.3.2] - 2026-12-04 (通道空闲常驻连接池与 MO 直收 Release)
+
+### 新增 (Added)
+- **通道空闲常驻 TCP 连接池、心跳保活与免压测上行 MO 直收 (`ChannelPoolManager`)**：
+  - 新增通道持久化字段 `keepConnected`（SQLite `channels.keep_connected` 自动幂等迁移）；开启后未启动压测的空闲状态下也会按通道配置连接数（`1..200`，20 条/批并发建连）常驻保持 TCP 长连接在线，自动发送协议心跳（CMPP/SMGP `ACTIVE_TEST` + TCP KeepAlive 30s + SGIP 回调服务常驻监听），并支持断链指数退避自动重连。
+  - 常驻连接直接接入 `mockManager.recordMoMessage()` 与 `packetCapture.record()`，网关/挡板主动推送的上行短信 MO 与心跳帧无需启动压测即可实时入库与抓包查看。
+  - **压测自动让渡与无缝恢复**：启动单核或多核压测时自动 `suspendChannels()` 释放目标通道空闲常驻连接，避免触发远端网关 `maxConnections` 限流；压测结束后在 `finally` 中自动 `resumeChannels()` 恢复常驻在线。
+  - 新增 REST API：`GET /api/channels/pool-status`、`POST /api/channels/:id/connect`、`POST /api/channels/:id/disconnect`（同步写入 `audit_logs`）及 WebSocket `/ws` `channel_pool_status` 实时状态推送。
+  - 前端「通道管理」页面新增顶部 **「常驻在线连接」** 汇总计数、行内实时连接状态徽标（`常驻在线 N/N` / `建连中` / `部分在线` / `压测接管中` / `常驻异常` / `按需建连`）、一键 **「常驻建连 / 断开常驻」** 按钮，以及通道抽屉内 **「空闲常驻在线」**、**「心跳间隔 (ms)」** 与 **「断链自动重连」** 配置项。
+
+### 验证 (Verified)
+- 新增后端集成测试 `backend/src/__tests__/channel-persistent-pool.test.ts`，后端扩展至 **13 套 / 77 项测试全部通过**；Playwright **2 套 / 12 项全栈 E2E 全部通过**。
+- 同步更新全套 Markdown 文档与 `v1.3.2` 图文版 PDF/Word 操作手册。
+
+---
+
 ## [1.3.1] - 2026-12-03 (补丁加固与 1 小时采样窗口 Release)
 
 ### 新增与升级 (Added & Improved)

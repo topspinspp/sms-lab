@@ -21,6 +21,7 @@ import {
 } from '@sms-lab/shared';
 import type { SmsLabDatabase } from '../db/database.js';
 import type { MockManager } from '../mock/mock-manager.js';
+import type { ChannelPoolManager } from './channel-pool.js';
 import {
   materializePreparedSms,
   prepareSmsSegments,
@@ -108,6 +109,7 @@ export interface LoadRunnerDeps {
   db: SmsLabDatabase;
   mockManager: MockManager;
   packetCapture: PacketCaptureBuffer;
+  channelPool?: ChannelPoolManager;
   onMetricsTick?: (snapshot: MetricsSnapshot) => void;
   onRunStateChange?: (run: TestRunRecord) => void;
 }
@@ -341,11 +343,16 @@ export class LoadRunner {
       config.rateLimitUnit ?? 'logical'
     );
     const rateLimiter = new DynamicRateLimiter(config);
-    this.activeChannelIds = new Set(selectedChannels.map((c) => c.id));
+    const selectedChannelIds = selectedChannels.map((c) => c.id);
+    this.activeChannelIds = new Set(selectedChannelIds);
     this.activeChannelConnCounts = new Map(
       selectedChannels.map((c) => [c.id, this.resolveChannelConnections(c, config)])
     );
     this.activeSnapshots = [];
+
+    // Temporarily yield any idle persistent connections on target channels so load test
+    // owns 100% of gateway connection slots cleanly (restored in finally).
+    await this.deps.channelPool?.suspendChannels(selectedChannelIds);
 
     // Decide whether to fan out across multi-core worker_threads (Scheme B)
     const workerPlan = this.planWorkerShards(config, selectedChannels);
@@ -358,11 +365,13 @@ export class LoadRunner {
           rateLimiter,
           scenarios,
           workerPlan,
+          selectedChannelIds,
         });
       } catch (err) {
         this.activeChannelIds.clear();
         this.activeChannelConnCounts.clear();
         this.activeSnapshots = [];
+        void this.deps.channelPool?.resumeChannels(selectedChannelIds);
         throw err;
       }
     }
@@ -431,6 +440,7 @@ export class LoadRunner {
       this.activeChannelIds.clear();
       this.activeChannelConnCounts.clear();
       this.activeSnapshots = [];
+      void this.deps.channelPool?.resumeChannels(selectedChannelIds);
       throw err;
     }
 
@@ -452,6 +462,7 @@ export class LoadRunner {
       if (pools.length === 0) {
         this.activeChannelIds.clear();
         this.activeChannelConnCounts.clear();
+        void this.deps.channelPool?.resumeChannels(selectedChannelIds);
         throw new Error('压测任务启动期间所有目标通道已被停用');
       }
     }
@@ -463,6 +474,7 @@ export class LoadRunner {
       this.activeChannelIds.clear();
       this.activeChannelConnCounts.clear();
       this.activeSnapshots = [];
+      void this.deps.channelPool?.resumeChannels(selectedChannelIds);
       throw new Error('压测任务在启动期间被中止');
     }
 
@@ -481,6 +493,7 @@ export class LoadRunner {
       metrics,
       rateLimiter,
       scenarios,
+      selectedChannelIds,
     });
 
     return runRecord;
@@ -668,8 +681,9 @@ export class LoadRunner {
       totalConnections: number;
       workerChannelWeights?: Record<string, number>;
     }>;
+    selectedChannelIds: string[];
   }): Promise<TestRunRecord> {
-    const { runRecord, config, metrics, rateLimiter, scenarios, workerPlan } = ctx;
+    const { runRecord, config, metrics, rateLimiter, scenarios, workerPlan, selectedChannelIds } = ctx;
     const handles: ActiveLoadWorkerHandle[] = [];
     const readyPromises: Promise<void>[] = [];
     const donePromises: Promise<void>[] = [];
@@ -912,6 +926,7 @@ export class LoadRunner {
         this.activeSnapshots = [];
         this.activeLoopPromise = null;
         this.deps.onRunStateChange?.(runRecord);
+        void this.deps.channelPool?.resumeChannels(selectedChannelIds);
       }
     })();
 
@@ -925,8 +940,9 @@ export class LoadRunner {
     metrics: MetricsCollector;
     rateLimiter: DynamicRateLimiter;
     scenarios: Array<{ weight: number; content: string }>;
+    selectedChannelIds: string[];
   }): Promise<void> {
-    const { runRecord, config, pools, metrics, rateLimiter, scenarios } = ctx;
+    const { runRecord, config, pools, metrics, rateLimiter, scenarios, selectedChannelIds } = ctx;
     const refNumGen = new RefNumGenerator();
     const startMs = performance.now();
     const maxDurationMs =
@@ -1318,6 +1334,7 @@ export class LoadRunner {
       this.activeSnapshots = [];
       this.activeLoopPromise = null;
       this.deps.onRunStateChange?.(runRecord);
+      void this.deps.channelPool?.resumeChannels(selectedChannelIds);
     }
   }
 

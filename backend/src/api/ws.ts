@@ -3,6 +3,7 @@ import type http from 'node:http';
 import { WebSocket, WebSocketServer } from 'ws';
 import type {
   CapturedPacket,
+  ChannelPoolStatus,
   MetricsSnapshot,
   MoMessageItem,
   MockInboxItem,
@@ -102,6 +103,10 @@ export class WsHub {
 
   emitStubTelemetry(snapshot: StubTelemetrySnapshot): void {
     this.broadcast('stub_telemetry', snapshot);
+  }
+
+  emitChannelPoolStatus(statuses: ChannelPoolStatus[]): void {
+    this.broadcast('channel_pool_status', statuses);
   }
 
   /**

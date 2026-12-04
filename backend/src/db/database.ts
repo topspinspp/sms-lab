@@ -148,6 +148,7 @@ export class SmsLabDatabase {
     this.ensureColumn('channels', 'ext_code', "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn('channels', 'connections', 'INTEGER NOT NULL DEFAULT 2');
     this.ensureColumn('channels', 'enabled', 'INTEGER NOT NULL DEFAULT 1');
+    this.ensureColumn('channels', 'keep_connected', 'INTEGER NOT NULL DEFAULT 0');
     this.ensureColumn('test_runs', 'failed_samples_json', 'TEXT');
   }
 
@@ -330,6 +331,7 @@ export class SmsLabDatabase {
       windowSize: Number(row.window_size),
       connections: Math.max(1, Math.min(200, Number(row.connections ?? 2) || 2)),
       enabled: row.enabled === undefined || row.enabled === null ? true : Number(row.enabled) !== 0,
+      keepConnected: Number(row.keep_connected ?? 0) === 1,
       heartbeatIntervalMs: Number(row.heartbeat_interval_ms),
       reconnectEnabled: Number(row.reconnect_enabled) === 1,
       isBuiltinMock: Number(row.is_builtin_mock) === 1,
@@ -362,9 +364,9 @@ export class SmsLabDatabase {
       .prepare(
         `INSERT INTO channels (
           id, name, protocol, host, port, account, password, sp_id, service_id,
-          node_id, sgip_callback_host, sgip_callback_port, window_size, connections, enabled,
+          node_id, sgip_callback_host, sgip_callback_port, window_size, connections, enabled, keep_connected,
           heartbeat_interval_ms, reconnect_enabled, is_builtin_mock, auto_prefix_86, ext_code, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           name=excluded.name,
           protocol=excluded.protocol,
@@ -380,6 +382,7 @@ export class SmsLabDatabase {
           window_size=excluded.window_size,
           connections=excluded.connections,
           enabled=excluded.enabled,
+          keep_connected=excluded.keep_connected,
           heartbeat_interval_ms=excluded.heartbeat_interval_ms,
           reconnect_enabled=excluded.reconnect_enabled,
           is_builtin_mock=excluded.is_builtin_mock,
@@ -403,6 +406,7 @@ export class SmsLabDatabase {
         ch.windowSize,
         Math.max(1, Math.min(200, Number(ch.connections ?? 2) || 2)),
         ch.enabled === false ? 0 : 1,
+        ch.keepConnected ? 1 : 0,
         ch.heartbeatIntervalMs,
         ch.reconnectEnabled ? 1 : 0,
         ch.isBuiltinMock ? 1 : 0,

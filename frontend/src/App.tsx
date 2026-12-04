@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   CapturedPacket,
   ChannelConfig,
+  ChannelPoolStatus,
   LoadTestConfig,
   MetricsSnapshot,
   MoMessageItem,
@@ -71,6 +72,9 @@ export default function App() {
   const authLocked = authState === 'locked';
 
   const [channels, setChannels] = useState<ChannelConfig[]>([]);
+  const [channelPoolStatuses, setChannelPoolStatuses] = useState<
+    Record<string, ChannelPoolStatus>
+  >({});
   const [templates, setTemplates] = useState<SmsTemplate[]>([]);
   const [mocks, setMocks] = useState<MockGatewayConfig[]>([]);
   const [stubTelemetry, setStubTelemetry] = useState<StubTelemetrySnapshot | null>(null);
@@ -144,8 +148,9 @@ export default function App() {
   }, []);
 
   const refreshStatic = useCallback(async () => {
-    const [chs, tpls, mks, ibx, moIbx, pkts, act, runs, telemetry] = await Promise.all([
+    const [chs, poolList, tpls, mks, ibx, moIbx, pkts, act, runs, telemetry] = await Promise.all([
       api.listChannels().catch(() => []),
+      api.getChannelPoolStatus().catch(() => []),
       api.listTemplates().catch(() => []),
       api.listMocks().catch(() => []),
       api.listMockInbox().catch(() => []),
@@ -161,6 +166,9 @@ export default function App() {
       api.getStubTelemetry().catch(() => null),
     ]);
     setChannels(chs);
+    setChannelPoolStatuses(
+      Object.fromEntries(poolList.map((st) => [st.channelId, st]))
+    );
     setTemplates(tpls);
     setMocks(mks);
     if (telemetry) {
@@ -389,6 +397,11 @@ export default function App() {
                 history: nextHist,
               };
             });
+          } else if (msg.type === 'channel_pool_status') {
+            const list = msg.payload as ChannelPoolStatus[];
+            setChannelPoolStatuses(
+              Object.fromEntries(list.map((st) => [st.channelId, st]))
+            );
           }
         } catch {
           // ignore
@@ -467,7 +480,18 @@ export default function App() {
         {activeTab === 'channels' && (
           <ChannelsPage
             channels={channels}
-            onRefresh={() => api.listChannels().then(setChannels).catch(() => {})}
+            poolStatuses={channelPoolStatuses}
+            onRefresh={() => {
+              api.listChannels().then(setChannels).catch(() => {});
+              api
+                .getChannelPoolStatus()
+                .then((list) =>
+                  setChannelPoolStatuses(
+                    Object.fromEntries(list.map((st) => [st.channelId, st]))
+                  )
+                )
+                .catch(() => {});
+            }}
           />
         )}
         {activeTab === 'packets' && (

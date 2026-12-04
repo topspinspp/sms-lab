@@ -1,4 +1,4 @@
-# SMS-Lab · 中国三大运营商短信协议压力测试与挡板服务平台 (`v1.3.1`)
+# SMS-Lab · 中国三大运营商短信协议压力测试与挡板服务平台 (`v1.3.2`)
 
 全功能、开箱即用、可独立部署的中国三大运营商短信协议压力测试、**全规则运营商挡板服务**、全场景仿真与协议调试平台，完整支持：
 
@@ -18,7 +18,7 @@
 
 2. **高并发多核压测引擎、200 并发连接池、权重分流与 SLA 自动熔断**
    - 支持恒定 (`constant`)、阶梯 (`step`)、脉冲 (`burst`)、固定总量 (`fixed_count`) 四种施压模式，支持运行中动态调速 (`POST /api/load-tests/qps`)；**每通道并发连接数上限提升至 `200`**，支持 **通道独立连接数配置** 与 **20 条/批并发建连**，并支持多通道 **均匀轮询 / 按连接数比例 / 自定义权重 (Smooth WRR)** 平滑分流。
-   - **通道热启停与即时释放 (`POST /api/channels/:id/enabled`)**：支持对任意通道独立一键启用/停用，停用时立即释放并断开单线程或多核 Worker 中持有的全部 TCP 长连接；全协议客户端与挡板统一开启 OS 级 `TCP KeepAlive (30s)` 保活防护。
+   - **通道热启停、空闲常驻连接池与即时释放 (`POST /api/channels/:id/enabled` / `connect` / `disconnect`)**：支持对任意通道一键开启 **「空闲常驻在线」**（未压测时长期保持 `1..200` 条 TCP 长连接、协议心跳保活与免压测上行 MO 直收；压测时自动让渡防撞 `maxConnections` 上限，压测结束自动恢复常驻）；停用通道时立即释放断开全部常驻及发压长连接；全协议客户端与挡板统一开启 OS 级 `TCP KeepAlive (30s)` 保活防护。
    - **多核 `worker_threads` 并行发压引擎 (`loadWorkers`)**：支持 `自动`（高 QPS 自动开启）/ `1` / `2` / `4` / `8` 核并行发压，结合协议客户端单连接周期超时巡检（零每包 `setTimeout`）、O(1) `WaiterQueue`、批量 `socket.cork()/uncork()` 写包及无占位符模板预编译直编路径，本机多核实测可达 **31,000 ~ 48,900+ PDU/s**。
    - **客户端报文抓包开关与按比例抽样 (`packetCaptureMode`)**：支持 **全量抓包 (`all`) / 按比例抽样 (`sample`，preset `10%`/`1%`/`0.1%` 或 `1/N`) / 关闭抓包 (`off`)**，消除极限吞吐场景下逐帧解码 CPU 开销。
    - 支持 **限速口径切换**（逻辑短信/s vs 底层 PDU/s，跨页签自动保留草稿状态与动态单位展示）、**单包群发多号码**（`batchPhonesPerSubmit: 1..100`）、被叫 **`+86` 前缀规范化**、SP **扩展码后缀拼接 (`extCode`)**，以及顺序/随机/**自定义号码池（粘贴 + `.txt`/`.csv` 导入）**。
@@ -45,7 +45,7 @@
 # 1. 安装依赖（要求 Node.js v22.13+ 或 v24+）
 npm install
 
-# 2. 运行后端全量单元测试、安全/韧性/并发/挡板性能与长稳测试 (12 个套件, 74 项测试)
+# 2. 运行后端全量单元测试、安全/韧性/并发/挡板性能与长稳测试 (13 个套件, 77 项测试)
 npm test
 
 # 3. 编译构建全部工作区 (shared + backend + frontend，含 Vite vendor 分包)
@@ -66,7 +66,7 @@ npm start
 # 或仅启动纯运营商挡板模式（如需回退单进程模式可加 --no-stub-workers）
 SMS_LAB_MODE=stub npm start
 
-# 7. 一键校验构建、测试并封版生成离线发布包 (release/sms-lab-v1.3.1.tar.gz & .zip)
+# 7. 一键校验构建、测试并封版生成离线发布包 (release/sms-lab-v1.3.2.tar.gz & .zip)
 npm run release
 
 # 或开发模式（同时启动后端热重载与 Vite 前端 dev server http://localhost:5173）
@@ -83,13 +83,13 @@ docker compose up -d --build
 
 ## 文档导航
 
-- [用户操作手册 (docs/USER_MANUAL.md)](docs/USER_MANUAL.md) — 控制台使用、全场景长短信/Emoji/生僻字与合规验收、运营商挡板工作台与三网 1 小时监控、SLA 压测编排、客户端抓包/抽样、MO 上行及全量 API/WS 速查
-- 图文版用户使用操作手册：[PDF 版本 (docs/SMS-Lab-v1.3.1-用户使用操作手册.pdf)](docs/SMS-Lab-v1.3.1-用户使用操作手册.pdf) / [Word 版本 (docs/SMS-Lab-v1.3.1-用户使用操作手册.docx)](docs/SMS-Lab-v1.3.1-用户使用操作手册.docx) — 含 `v1.3.1` 最新系统架构与协议时序图及全功能真实控制台运行截图的详尽实操指南
+- [用户操作手册 (docs/USER_MANUAL.md)](docs/USER_MANUAL.md) — 控制台使用、通道空闲常驻连接与 MO 直收、全场景长短信/Emoji/生僻字与合规验收、运营商挡板工作台与三网 1 小时监控、SLA 压测编排、客户端抓包/抽样及全量 API/WS 速查
+- 图文版用户使用操作手册：[PDF 版本 (docs/SMS-Lab-v1.3.2-用户使用操作手册.pdf)](docs/SMS-Lab-v1.3.2-用户使用操作手册.pdf) / [Word 版本 (docs/SMS-Lab-v1.3.2-用户使用操作手册.docx)](docs/SMS-Lab-v1.3.2-用户使用操作手册.docx) — 含 `v1.3.2` 最新系统架构与协议时序图及全功能真实控制台运行截图的详尽实操指南
 - [部署文档 (docs/DEPLOYMENT.md)](docs/DEPLOYMENT.md) — 离线发布包部署、Windows/Linux systemd/Nginx/Docker/RHEL 7/8/9 部署与 30,000+ PDU 调优指南
-- [升级指南 (docs/UPGRADE.md)](docs/UPGRADE.md) — `v1.0.0 ~ v1.3.0 → v1.3.1` 行为变更评估、SQLite 自动迁移清单、在线备份、平滑升级与秒级回滚 SOP
-- [运维文档 (docs/OPERATIONS.md)](docs/OPERATIONS.md) — 有界内存模型、1 小时环形缓冲、多核 Worker 发压/挡板隔离架构、可选口令鉴权与审计日志、Prometheus `/metrics` 告警、SQLite 热备份与自动清理、3 万级 PDU 调优及三大运营商错误码 SOP
-- [版本发布说明 (RELEASE_NOTES.md)](RELEASE_NOTES.md) — `v1.3.1` 封版能力清单、实测性能基准、关键改进汇总与产物校验指引
-- [更新日志 (CHANGELOG.md)](CHANGELOG.md) — `v1.3.1`、`v1.3.0`、`v1.2.0`、`v1.1.0` 与 `v1.0.0` 完整变更记录
+- [升级指南 (docs/UPGRADE.md)](docs/UPGRADE.md) — `v1.0.0 ~ v1.3.1 → v1.3.2` 行为变更评估、SQLite 自动迁移清单、在线备份、平滑升级与秒级回滚 SOP
+- [运维文档 (docs/OPERATIONS.md)](docs/OPERATIONS.md) — 有界内存模型、通道常驻连接池、1 小时环形缓冲、多核 Worker 发压/挡板隔离架构、可选口令鉴权与审计日志、Prometheus `/metrics` 告警、SQLite 热备份与自动清理、3 万级 PDU 调优及三大运营商错误码 SOP
+- [版本发布说明 (RELEASE_NOTES.md)](RELEASE_NOTES.md) — `v1.3.2` 封版能力清单、实测性能基准、关键改进汇总与产物校验指引
+- [更新日志 (CHANGELOG.md)](CHANGELOG.md) — `v1.3.2`、`v1.3.1`、`v1.3.0`、`v1.2.0`、`v1.1.0` 与 `v1.0.0` 完整变更记录
 
 ---
 

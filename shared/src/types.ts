@@ -37,6 +37,7 @@ export interface ChannelConfig {
   windowSize: number;
   connections?: number; // Default concurrent TCP connections per channel (1..200)
   enabled?: boolean; // Whether the channel is enabled (default true)
+  keepConnected?: boolean; // Keep persistent idle TCP connections + heartbeat + MO receive online
   heartbeatIntervalMs: number;
   reconnectEnabled: boolean;
   isBuiltinMock: boolean;
@@ -44,6 +45,24 @@ export interface ChannelConfig {
   extCode?: string;
   createdAt?: string;
   updatedAt?: string;
+}
+
+export type ChannelPoolState =
+  | 'disconnected'
+  | 'connecting'
+  | 'connected'
+  | 'degraded'
+  | 'error'
+  | 'suspended_for_load';
+
+export interface ChannelPoolStatus {
+  channelId: string;
+  keepConnected: boolean;
+  state: ChannelPoolState;
+  targetConnections: number;
+  connectedConnections: number;
+  lastError?: string;
+  updatedAt: string;
 }
 
 export interface SmsTemplate {

@@ -1,4 +1,4 @@
-# SMS-Lab 运维手册 (`v1.3.1`)
+# SMS-Lab 运维手册 (`v1.3.2`)
 
 本文档面向平台管理员与测试运维人员，涵盖 SMS-Lab 的多核并发架构与有界资源模型（含 **发压/挡板双侧 Worker 线程隔离**、`DelayWheel` 时间轮与客户端抓包抽样）、Prometheus `/metrics` 监控与日常巡检、SQLite 数据库备份/迁移/容灾恢复、30,000+ PDU/s 高并发调优、安全基线、三大运营商协议错误码及故障排查 SOP。
 
@@ -21,7 +21,7 @@ SMS-Lab 默认同时采用 **挡板多核 Worker 隔离（`SMS_LAB_STUB_WORKERS=
 
 | 组件 | 内存 / 存储策略 | 说明 |
 | :--- | :--- | :--- |
-| **TCP 连接池、KeepAlive 与同步滑动窗口** | 按 `通道数 × 连接数(上限200) × 窗口大小` 严格限流（`pendingSubmits + windowReserved <= windowSize`），20 条/批并发建连并全协议启用 `TCP KeepAlive (30s)` | 在途等待达到 `3 × 总窗口容量` 时发包循环自动让出调度；停用通道时立即断开并释放全部 TCP 连接；SGIP 回调按全局唯一序列号精确路由防多连接重复计数 |
+| **TCP 连接池、常驻保活与同步滑动窗口** | 按 `通道数 × 连接数(上限200) × 窗口大小` 严格限流（`pendingSubmits + windowReserved <= windowSize`），20 条/批并发建连并全协议启用 `TCP KeepAlive (30s)`；`ChannelPoolManager` 支持空闲常驻在线与心跳保活 | 在途等待达到 `3 × 总窗口容量` 时发包循环自动让出调度；压测启动自动让渡空闲常驻连接，结束后自动恢复；停用通道立即释放断开全部常驻及发压 TCP 连接；SGIP 回调按全局唯一序列号精确路由防多连接重复计数 |
 | **SQLite 历史保留与运维审计日志** | `PRAGMA busy_timeout = 5000`；`test_runs` 默认按 `SMS_LAB_MAX_RUNS=200` 在 `BEGIN IMMEDIATE` 事务内淘汰非活跃旧记录并执行非阻塞 `wal_checkpoint(PASSIVE)`；`audit_logs` 保留最近 500 条高危操作 | 防止长期运行磁盘无限膨胀与锁冲突；`bind-host` 切换、通道启停/删除、规则创建均记录来源 IP（支持 `SMS_LAB_TRUST_PROXY=1`）与参数，支持 `GET /api/audit-logs` 溯源 |
 | **流式零拷贝分帧与批写** | $O(N)$ 游标扫描 (`pushInto`) + `socket.cork()` / `uncork()` | 消除突发粘包下的 $O(N^2)$ Buffer 分配与高频内核写 syscall |
 | **分桶时间轮 (`DelayWheel`)** | 10ms 粗粒度时间轮，单调时钟 (`performance.now()`)，待调度上限 `250,000` 条 | 替代每条延迟响应/回执独立 `setTimeout`，空闲时自动停表零 CPU 占用 |
@@ -49,7 +49,7 @@ curl -sf http://127.0.0.1:3100/api/health
 ```json
 {
   "ok": true,
-  "version": "1.3.1",
+  "version": "1.3.2",
   "mode": "full",
   "timestamp": "2026-12-01T10:00:00.000Z",
   "runningLoadTest": false,
@@ -244,7 +244,7 @@ $$\text{Max PDU TPS} \approx \frac{\text{通道数} \times \text{每通道连接
 # 1. 编译前后端及共享协议层
 npm run build
 
-# 2. 后端 12 套 / 74 项单测、安全、挡板、多核 Worker 及高性能发压测试
+# 2. 后端 13 套 / 77 项单测、安全、常驻连接池、挡板、多核 Worker 及高性能发压测试
 npm test
 
 # 3. 前端 + 后端真实浏览器 E2E 全栈测试（2 套 / 12 项，使用独立端口 3310、内存库与 +19000 Mock 端口偏移，不干扰 3100 线上进程）

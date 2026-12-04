@@ -1,6 +1,6 @@
 {
   "name": "sms-lab",
-  "version": "1.3.1",
+  "version": "1.3.2",
   "private": true,
   "description": "China 3-Carrier SMS Protocol Load Testing Platform (CMPP 2.0/3.0, SGIP 1.2, SMGP 3.0)",
   "workspaces": [

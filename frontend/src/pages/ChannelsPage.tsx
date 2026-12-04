@@ -1,6 +1,17 @@
 import { useState } from 'react';
-import type { ChannelConfig, ProtocolType } from '@sms-lab/shared';
-import { CheckCircle2, Edit3, Plus, Power, Trash2, Wifi, X, XCircle } from 'lucide-react';
+import type { ChannelConfig, ChannelPoolStatus, ProtocolType } from '@sms-lab/shared';
+import {
+  CheckCircle2,
+  Edit3,
+  Link2,
+  Plus,
+  Power,
+  Trash2,
+  Unlink,
+  Wifi,
+  X,
+  XCircle,
+} from 'lucide-react';
 import { api } from '../api/client.ts';
 import { ProtocolBadge } from '../components/StatusBadge.tsx';
 import { useToast } from '../components/Toast.tsx';
@@ -20,6 +31,7 @@ const EMPTY_FORM: Partial<ChannelConfig> = {
   windowSize: 64,
   connections: 2,
   enabled: true,
+  keepConnected: false,
   heartbeatIntervalMs: 15000,
   reconnectEnabled: true,
   autoPrefix86: false,
@@ -28,9 +40,11 @@ const EMPTY_FORM: Partial<ChannelConfig> = {
 
 export function ChannelsPage({
   channels,
+  poolStatuses = {},
   onRefresh,
 }: {
   channels: ChannelConfig[];
+  poolStatuses?: Record<string, ChannelPoolStatus>;
   onRefresh: () => void;
 }) {
   const { pushToast } = useToast();
@@ -42,6 +56,7 @@ export function ChannelsPage({
   >({});
   const [testingId, setTestingId] = useState<string | null>(null);
   const [togglingId, setTogglingId] = useState<string | null>(null);
+  const [connectingId, setConnectingId] = useState<string | null>(null);
   const [testingAll, setTestingAll] = useState(false);
 
   const openCreate = () => {
@@ -113,6 +128,43 @@ export function ChannelsPage({
     }
   };
 
+  const handleTogglePersistent = async (ch: ChannelConfig, connect: boolean) => {
+    setConnectingId(ch.id);
+    try {
+      if (connect) {
+        const res = await api.connectChannel(ch.id);
+        const st = res.poolStatus;
+        if (st && st.state === 'connected') {
+          pushToast(
+            'success',
+            `通道「${ch.name}」已建立常驻连接 (${st.connectedConnections}/${st.targetConnections})，心跳保活与 MO 接收已就绪`
+          );
+        } else if (st && st.connectedConnections > 0) {
+          pushToast(
+            'info',
+            `通道「${ch.name}」部分常驻建连 (${st.connectedConnections}/${st.targetConnections})：${st.lastError ?? '将自动重试补齐'}`
+          );
+        } else {
+          pushToast(
+            'error',
+            `通道「${ch.name}」常驻建连失败：${st?.lastError ?? '请检查网关地址与端口'}`
+          );
+        }
+      } else {
+        const res = await api.disconnectChannel(ch.id);
+        pushToast(
+          'info',
+          `通道「${ch.name}」已关闭常驻连接，释放 ${res.disconnectedCount} 条 TCP 长连接`
+        );
+      }
+      onRefresh();
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setConnectingId(null);
+    }
+  };
+
   const handleTest = async (id: string) => {
     setTestingId(id);
     try {
@@ -170,6 +222,10 @@ export function ChannelsPage({
   };
 
   const enabledCount = channels.filter((c) => c.enabled !== false).length;
+  const totalPersistentOnline = Object.values(poolStatuses).reduce(
+    (sum, s) => sum + (s.connectedConnections || 0),
+    0
+  );
 
   const cmppCount = channels.filter(
     (c) => c.protocol === 'cmpp2' || c.protocol === 'cmpp3'
@@ -183,7 +239,7 @@ export function ChannelsPage({
         <div className="space-y-1">
           <h1 className="text-base font-semibold text-ink">运营商通道管理</h1>
           <p className="text-xs text-ink-3">
-            管理 4 条内置 Mock 通道或新增外部真实网关通道，支持一键并发巡检 TCP 与协议鉴权握手
+            管理 4 条内置 Mock 通道或新增外部真实网关通道，支持一键并发巡检握手与空闲常驻长连接保活 / 上行 MO 接收
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -206,11 +262,17 @@ export function ChannelsPage({
       </div>
 
       {/* Compact Carrier Summary Strip */}
-      <div className="grid grid-cols-2 gap-px overflow-hidden rounded-[8px] border border-line bg-line shadow-panel sm:grid-cols-4">
+      <div className="grid grid-cols-2 gap-px overflow-hidden rounded-[8px] border border-line bg-line shadow-panel sm:grid-cols-5">
         <div className="flex items-center justify-between bg-panel px-4 py-2.5 text-xs">
           <span className="text-ink-3">启用 / 总通道</span>
           <span className="font-mono text-sm font-semibold text-ink tabular-nums">
             <span className="text-ok">{enabledCount}</span> / {channels.length}
+          </span>
+        </div>
+        <div className="flex items-center justify-between bg-panel px-4 py-2.5 text-xs">
+          <span className="text-ink-3">常驻在线连接</span>
+          <span className="font-mono text-sm font-semibold text-ok tabular-nums">
+            {totalPersistentOnline}
           </span>
         </div>
         <div className="flex items-center justify-between bg-panel px-4 py-2.5 text-xs">
@@ -244,7 +306,7 @@ export function ChannelsPage({
                 <th className="whitespace-nowrap px-3 py-2.5 font-medium">网关地址</th>
                 <th className="whitespace-nowrap px-3 py-2.5 font-medium">账号 / 接入码</th>
                 <th className="whitespace-nowrap px-3 py-2.5 font-medium">连接 / 窗口</th>
-                <th className="px-3 py-2.5 font-medium">握手检测</th>
+                <th className="px-3 py-2.5 font-medium">常驻连接 / 握手检测</th>
                 <th className="whitespace-nowrap py-2.5 pl-3 pr-4 text-right font-medium">启停与操作</th>
               </tr>
             </thead>
@@ -252,6 +314,11 @@ export function ChannelsPage({
               {channels.map((ch) => {
                 const testRes = testResults[ch.id];
                 const isEnabled = ch.enabled !== false;
+                const pool = poolStatuses[ch.id];
+                const isPersistent = Boolean(ch.keepConnected || pool?.keepConnected);
+                const poolState = pool?.state ?? 'disconnected';
+                const connectedConns = pool?.connectedConnections ?? 0;
+                const targetConns = pool?.targetConnections ?? ch.connections ?? 2;
                 return (
                   <tr
                     key={ch.id}
@@ -297,15 +364,75 @@ export function ChannelsPage({
                       </div>
                     </td>
                     <td className="whitespace-nowrap px-3 py-3 text-ink tabular-nums">
-                      <div className="font-medium">{ch.connections ?? 2} 连接</div>
-                      <div className="text-xs text-ink-3">窗口 {ch.windowSize}</div>
+                      <div className="font-medium">
+                        {ch.connections ?? 2} 连接 · 窗口 {ch.windowSize}
+                      </div>
+                      <div className="mt-0.5 flex items-center gap-1.5 text-xs">
+                        {poolState === 'connected' ? (
+                          <span className="inline-flex items-center gap-1 rounded-[4px] bg-ok/12 px-1.5 py-0.5 font-medium text-ok">
+                            <span className="h-1.5 w-1.5 rounded-full bg-ok" />
+                            常驻在线 {connectedConns}/{targetConns}
+                          </span>
+                        ) : poolState === 'connecting' ? (
+                          <span className="inline-flex items-center gap-1 rounded-[4px] bg-warn/15 px-1.5 py-0.5 font-medium text-warn">
+                            建连中 {connectedConns}/{targetConns}
+                          </span>
+                        ) : poolState === 'degraded' ? (
+                          <span
+                            title={pool?.lastError}
+                            className="inline-flex items-center gap-1 rounded-[4px] bg-warn/15 px-1.5 py-0.5 font-medium text-warn"
+                          >
+                            部分在线 {connectedConns}/{targetConns}
+                          </span>
+                        ) : poolState === 'suspended_for_load' ? (
+                          <span className="inline-flex items-center gap-1 rounded-[4px] bg-brand/12 px-1.5 py-0.5 font-medium text-brand">
+                            压测接管中
+                          </span>
+                        ) : poolState === 'error' ? (
+                          <span
+                            title={pool?.lastError}
+                            className="inline-flex items-center gap-1 rounded-[4px] bg-danger/12 px-1.5 py-0.5 font-medium text-danger"
+                          >
+                            常驻异常 (0/{targetConns})
+                          </span>
+                        ) : (
+                          <span className="text-ink-3">按需建连</span>
+                        )}
+                      </div>
                     </td>
                     <td className="px-3 py-3">
-                      <div className="flex flex-wrap items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {isPersistent ? (
+                          <button
+                            type="button"
+                            onClick={() => handleTogglePersistent(ch, false)}
+                            disabled={connectingId === ch.id}
+                            title="关闭空闲常驻连接并立即释放 TCP 长连接"
+                            className="inline-flex shrink-0 items-center gap-1 rounded-[5px] border border-ok/40 bg-ok/10 px-2.5 py-1 text-xs font-medium text-ok transition-colors hover:border-danger/50 hover:bg-danger/10 hover:text-danger disabled:opacity-45"
+                          >
+                            <Unlink className="h-3.5 w-3.5" />
+                            <span>{connectingId === ch.id ? '断开中...' : '断开常驻'}</span>
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => handleTogglePersistent(ch, true)}
+                            disabled={!isEnabled || connectingId === ch.id}
+                            title={
+                              !isEnabled
+                                ? '通道已停用，请先启用'
+                                : `立即建立 ${ch.connections ?? 2} 条常驻 TCP 长连接并保持心跳保活与 MO 上行接收`
+                            }
+                            className="inline-flex shrink-0 items-center gap-1 rounded-[5px] border border-line-strong bg-panel px-2.5 py-1 text-xs font-medium text-ink transition-colors hover:border-ok hover:text-ok disabled:cursor-not-allowed disabled:opacity-45"
+                          >
+                            <Link2 className="h-3.5 w-3.5 text-ok" />
+                            <span>{connectingId === ch.id ? '建连中...' : '常驻建连'}</span>
+                          </button>
+                        )}
                         <button
                           onClick={() => handleTest(ch.id)}
                           disabled={!isEnabled || testingId === ch.id}
-                          title={!isEnabled ? '通道已停用，请先启用' : '测试 TCP 与协议鉴权握手'}
+                          title={!isEnabled ? '通道已停用，请先启用' : '测试 TCP 与协议鉴权握手（测完即断）'}
                           className="inline-flex shrink-0 items-center gap-1 rounded-[5px] border border-line-strong bg-panel px-2.5 py-1 text-xs font-medium text-ink transition-colors hover:border-brand hover:text-brand disabled:cursor-not-allowed disabled:opacity-45"
                         >
                           <Wifi className="h-3.5 w-3.5 text-brand" />
@@ -532,6 +659,29 @@ export function ChannelsPage({
                   />
                 </div>
 
+                <div>
+                  <label className="mb-1 block font-medium text-ink-2">
+                    心跳间隔 (ms)
+                  </label>
+                  <input
+                    type="number"
+                    min={3000}
+                    max={120000}
+                    step={1000}
+                    value={form.heartbeatIntervalMs ?? 15000}
+                    onChange={(e) =>
+                      setForm((p) => ({
+                        ...p,
+                        heartbeatIntervalMs: Math.max(
+                          3000,
+                          Math.min(120000, Number(e.target.value) || 15000)
+                        ),
+                      }))
+                    }
+                    className="w-full rounded-[6px] border border-line-strong bg-panel px-3 py-2 font-mono text-sm tabular-nums"
+                  />
+                </div>
+
                 <div className="flex items-end pb-1.5">
                   <label className="flex cursor-pointer items-center gap-2 text-xs font-medium text-ink">
                     <input
@@ -543,6 +693,34 @@ export function ChannelsPage({
                       className="rounded border-line-strong text-brand"
                     />
                     <span>被叫号码自动补全 86 前缀</span>
+                  </label>
+                </div>
+
+                <div className="col-span-2 rounded-[6px] border border-line bg-bench p-3 space-y-2">
+                  <label className="flex cursor-pointer items-center gap-2 text-xs font-medium text-ink">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(form.keepConnected)}
+                      onChange={(e) =>
+                        setForm((p) => ({ ...p, keepConnected: e.target.checked }))
+                      }
+                      className="rounded border-line-strong text-brand"
+                    />
+                    <span>空闲常驻在线（自动建连、心跳保活并接收上行 MO）</span>
+                  </label>
+                  <p className="pl-5 text-[11px] leading-relaxed text-ink-3">
+                    开启后未启动压测时也会自动保持 {form.connections ?? 2} 条 TCP 长连接与协议心跳，可直接接收网关主动下发的上行 MO；启动压测时由压测引擎自动接管，压测结束后自动恢复常驻。
+                  </p>
+                  <label className="flex cursor-pointer items-center gap-2 pt-1 text-xs font-medium text-ink-2">
+                    <input
+                      type="checkbox"
+                      checked={form.reconnectEnabled !== false}
+                      onChange={(e) =>
+                        setForm((p) => ({ ...p, reconnectEnabled: e.target.checked }))
+                      }
+                      className="rounded border-line-strong text-brand"
+                    />
+                    <span>远端闪断自动指数退避重连</span>
                   </label>
                 </div>
 

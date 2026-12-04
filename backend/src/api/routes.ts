@@ -8,6 +8,7 @@ import type {
   StubRule,
 } from '@sms-lab/shared';
 import type { SmsLabDatabase } from '../db/database.js';
+import type { ChannelPoolManager } from '../engine/channel-pool.js';
 import type { LoadRunner } from '../engine/load-runner.js';
 import type { PacketCaptureBuffer } from '../engine/packet-capture.js';
 import type { MockManager } from '../mock/mock-manager.js';
@@ -39,6 +40,7 @@ const ChannelSchema = z.object({
   windowSize: z.number().int().min(1).max(2048).default(32),
   connections: z.number().int().min(1).max(200).default(2),
   enabled: z.boolean().default(true),
+  keepConnected: z.boolean().default(false),
   heartbeatIntervalMs: z.number().int().min(1000).max(120000).default(15000),
   reconnectEnabled: z.boolean().default(true),
   isBuiltinMock: z.boolean().default(false),
@@ -148,6 +150,7 @@ export function createApiRouter(deps: {
   mockManager: MockManager;
   packetCapture: PacketCaptureBuffer;
   loadRunner: LoadRunner;
+  channelPool?: ChannelPoolManager;
   version?: string;
   mode?: 'full' | 'stub';
   authToken?: string;
@@ -252,9 +255,13 @@ export function createApiRouter(deps: {
     });
   });
 
-  // Channels CRUD + Handshake Test
+  // Channels CRUD + Persistent Connection Pool + Handshake Test
   router.get('/channels', (_req, res) => {
     res.json(deps.db.listChannels());
+  });
+
+  router.get('/channels/pool-status', (_req, res) => {
+    res.json(deps.channelPool?.getStatuses() ?? []);
   });
 
   router.post('/channels', (req, res) => {
@@ -269,6 +276,9 @@ export function createApiRouter(deps: {
       return;
     }
     const saved = deps.db.upsertChannel({ ...parsed.data, id, isBuiltinMock: false });
+    if (saved.enabled !== false && saved.keepConnected) {
+      void deps.channelPool?.syncChannel(saved).catch(() => {});
+    }
     res.status(201).json(saved);
   });
 
@@ -283,6 +293,7 @@ export function createApiRouter(deps: {
       id: req.params.id,
       enabled: req.body?.enabled ?? existing.enabled ?? true,
       connections: req.body?.connections ?? existing.connections ?? 2,
+      keepConnected: req.body?.keepConnected ?? existing.keepConnected ?? false,
     });
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.flatten() });
@@ -295,17 +306,28 @@ export function createApiRouter(deps: {
       createdAt: existing.createdAt,
     });
     if (saved.enabled === false) {
-      const releaseRes = await deps.loadRunner.disconnectChannel(saved.id);
+      const [releaseRes, poolRes] = await Promise.all([
+        deps.loadRunner.disconnectChannel(saved.id),
+        deps.channelPool?.disconnectChannel(saved.id) ??
+          Promise.resolve({ disconnectedCount: 0 }),
+      ]);
       if (existing.enabled !== false) {
         recordAudit(req, 'channel.disable', saved.id, {
           name: saved.name,
           via: 'put',
-          disconnectedCount: releaseRes.disconnectedCount,
+          disconnectedCount: releaseRes.disconnectedCount + poolRes.disconnectedCount,
           stoppedRun: releaseRes.stoppedRun,
         });
       }
-    } else if (existing.enabled === false) {
-      recordAudit(req, 'channel.enable', saved.id, { name: saved.name, via: 'put' });
+    } else {
+      if (existing.enabled === false) {
+        recordAudit(req, 'channel.enable', saved.id, { name: saved.name, via: 'put' });
+      }
+      if (!saved.keepConnected) {
+        await deps.channelPool?.disconnectChannel(saved.id);
+      } else {
+        void deps.channelPool?.syncChannel(saved).catch(() => {});
+      }
     }
     res.json(saved);
   });
@@ -329,9 +351,15 @@ export function createApiRouter(deps: {
     let disconnectedCount = 0;
     let stoppedRun = false;
     if (!parsed.data.enabled) {
-      const releaseRes = await deps.loadRunner.disconnectChannel(existing.id);
-      disconnectedCount = releaseRes.disconnectedCount;
+      const [releaseRes, poolRes] = await Promise.all([
+        deps.loadRunner.disconnectChannel(existing.id),
+        deps.channelPool?.disconnectChannel(existing.id) ??
+          Promise.resolve({ disconnectedCount: 0 }),
+      ]);
+      disconnectedCount = releaseRes.disconnectedCount + poolRes.disconnectedCount;
       stoppedRun = releaseRes.stoppedRun;
+    } else if (saved.keepConnected) {
+      void deps.channelPool?.syncChannel(saved).catch(() => {});
     }
     recordAudit(
       req,
@@ -340,6 +368,56 @@ export function createApiRouter(deps: {
       { name: existing.name, disconnectedCount, stoppedRun }
     );
     res.json({ channel: saved, disconnectedCount, stoppedRun });
+  });
+
+  router.post('/channels/:id/connect', async (req, res) => {
+    const existing = deps.db.getChannel(req.params.id);
+    if (!existing) {
+      res.status(404).json({ error: '通道不存在' });
+      return;
+    }
+    if (existing.enabled === false) {
+      res.status(400).json({ error: `通道「${existing.name}」已停用，请先启用后再建立常驻连接` });
+      return;
+    }
+    const saved = deps.db.upsertChannel({
+      ...existing,
+      keepConnected: true,
+    });
+    const poolStatus = deps.channelPool
+      ? await deps.channelPool.connectChannel(saved)
+      : undefined;
+    recordAudit(req, 'channel.connect', existing.id, {
+      name: existing.name,
+      targetConnections: saved.connections ?? 2,
+      connectedConnections: poolStatus?.connectedConnections ?? 0,
+      state: poolStatus?.state ?? 'disconnected',
+    });
+    res.json({ channel: saved, poolStatus });
+  });
+
+  router.post('/channels/:id/disconnect', async (req, res) => {
+    const existing = deps.db.getChannel(req.params.id);
+    if (!existing) {
+      res.status(404).json({ error: '通道不存在' });
+      return;
+    }
+    const saved = deps.db.upsertChannel({
+      ...existing,
+      keepConnected: false,
+    });
+    const releaseRes = deps.channelPool
+      ? await deps.channelPool.disconnectChannel(existing.id)
+      : { disconnectedCount: 0, poolStatus: undefined };
+    recordAudit(req, 'channel.disconnect', existing.id, {
+      name: existing.name,
+      disconnectedCount: releaseRes.disconnectedCount,
+    });
+    res.json({
+      channel: saved,
+      disconnectedCount: releaseRes.disconnectedCount,
+      poolStatus: releaseRes.poolStatus,
+    });
   });
 
   router.delete('/channels/:id', async (req, res) => {
@@ -352,7 +430,10 @@ export function createApiRouter(deps: {
       res.status(400).json({ error: '内置 Mock 通道不可删除' });
       return;
     }
-    await deps.loadRunner.disconnectChannel(req.params.id);
+    await Promise.all([
+      deps.loadRunner.disconnectChannel(req.params.id),
+      deps.channelPool?.disconnectChannel(req.params.id),
+    ]);
     const deleted = deps.db.deleteChannel(req.params.id);
     recordAudit(req, 'channel.delete', existing.id, { name: existing.name });
     res.json({ ok: deleted });

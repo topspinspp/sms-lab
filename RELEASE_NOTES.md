@@ -1,23 +1,23 @@
-# SMS-Lab v1.3.1 正式发布说明 (Release Notes)
+# SMS-Lab v1.3.2 正式发布说明 (Release Notes)
 
-**发布版本**：`v1.3.1`  
+**发布版本**：`v1.3.2`  
 **运行要求**：Node.js `v22.13+` / `v24+`（推荐使用 Node.js v24 LTS，零原生 C++ 编译依赖；完整兼容 RHEL 8/9 及基于 Docker/`glibc-217` 的 RHEL 7）  
 **构建入口**：`backend/dist/index.js`（已内嵌 Vite 分包前端产物 `frontend/dist`、Worker 线程模块 `backend/dist/mock/stub-worker.js` / `backend/dist/engine/load-worker.js` 与共享编码库 `shared/dist`）
 
 ---
 
-## 1. v1.3.1 核心升级亮点与能力矩阵
+## 1. v1.3.2 核心升级亮点与能力矩阵
 
-`v1.3.1` 在 `v1.3.0` 高并发连接池与企业级安全运维治理基础上，新增 **全站 1 小时采样窗口与交互式多档窗口点选**，并一次性完成 **16 项深度对抗式代码审查加固（P0/P1/P2）** 与最新图文版手册同步：
+`v1.3.2` 在 `v1.3.1` 1 小时采样窗口与 16 项全栈安全并发加固基础上，正式推出 **通道空闲常驻 TCP 连接池、协议心跳保活与免压测上行 MO 直收** 能力，完整覆盖真实 SP 客户端常驻在线联调与高并发压测双场景：
 
-| 能力域 | v1.3.1 交付能力 |
+| 能力域 | v1.3.2 交付能力 |
 | :--- | :--- |
-| **1 小时采样窗口与多档切换** | 监控大盘、运营商挡板（总览与三网下钻）及历史报告回放统一支持 **`1m / 5m / 15m / 30m / 1h`**（报告含 `全部`）窗口点选；后端升级为 O(1) 3,600 秒环形缓冲（`SMS_LAB_TELEMETRY_WINDOW_SEC` 最高支持 86,400 秒），前端内置无断崖保峰降采样与 `mm:ss` 时间轴 |
-| **全链路鉴权闭环与零 DB 指标抓取** | `/metrics` 端点默认受 `SMS_LAB_AUTH_TOKEN` 保护（可配 `SMS_LAB_METRICS_PUBLIC=1` 放行）且 Prometheus 抓取零 SQLite 扫描；报告与抓包导出改用 `Authorization: Bearer` 安全 Blob 下载；前端三态鉴权门控 + WS `4401` 自动终止重连并锁屏 |
-| **多核精准分流与 200 连接并发断连** | 修复多核 `loadWorkers >= 2` 下倒挂连接数的 `weighted`/`equal` 流量占比偏斜；全协议客户端与 SGIP 回调升级持久 `socket.on('error')` 与建连总超时；200 连接停用/停压改为 `Promise.allSettled` 并发释放，建连测试耗时由 1,542ms 缩短至 **858ms** |
-| **数据库事务与审计安全加固** | SQLite 启用 `PRAGMA busy_timeout = 5000`，`pruneOldTestRuns()` 事务保护、跳过活跃任务并改为非阻塞 `PASSIVE` checkpoint；`X-Forwarded-For` 仅在 `SMS_LAB_TRUST_PROXY=1` 时信任并防 CRLF 注入；修复报告大快照 `Math.max` 潜在爆栈 |
-| **通道独立启停、200 连接池 & 权重分流** | 保留并完善 `v1.3.0` 通道独立启停与即时断连、每通道 `1..200` 连接配置、按通道配置混压、Smooth WRR 权重分流、全站双主题精修与 Vite 拆包 |
-| **全栈测试防线与最新图文手册** | 后端扩展至 **12 套 / 74 项测试**（新增 `/metrics` 鉴权与双 Worker 倒挂权重回归测试）；Playwright **2 套 / 12 项全栈 E2E** 全部通过；同步更新全套 Markdown 文档与 `v1.3.1` 图文版 PDF/Word 操作手册 |
+| **通道空闲常驻连接池与 MO 直收（新增）** | 通道支持一键 **「常驻建连 / 断开常驻」** 及持久化 `keepConnected` 开关；未启动压测时也可按通道连接数（`1..200`）常驻保持长连接、心跳保活（`ACTIVE_TEST` + KeepAlive 30s）并直收网关主动下发的上行 MO；压测期间自动让渡防撞网关 `maxConnections` 上限，压测结束自动恢复常驻 |
+| **1 小时采样窗口与多档切换** | 监控大盘、运营商挡板（总览与三网下钻）及历史报告回放统一支持 **`1m / 5m / 15m / 30m / 1h`**（报告含 `全部`）窗口点选；后端 O(1) 3,600 秒环形缓冲（`SMS_LAB_TELEMETRY_WINDOW_SEC` 最高 86,400 秒），前端无断崖保峰降采样与 `mm:ss` 时间轴 |
+| **全链路鉴权闭环与零 DB 指标抓取** | `/metrics` 默认受 `SMS_LAB_AUTH_TOKEN` 保护（可配 `SMS_LAB_METRICS_PUBLIC=1` 放行）且 Prometheus 抓取零 SQLite 扫描；报告与抓包导出改用 `Authorization: Bearer` 安全 Blob 下载；前端三态鉴权门控 + WS `4401` 自动终止重连并锁屏 |
+| **多核精准分流与 200 连接并发建连/断连** | 多核 `loadWorkers >= 2` 精确按全局权重分流；全协议客户端与 SGIP 回调升级持久 `socket.on('error')` 与建连总超时；200 连接停用/停压并发释放，压测全周期耗时缩短至 ~800ms |
+| **数据库事务与审计安全加固** | SQLite 启用 `PRAGMA busy_timeout = 5000`，`pruneOldTestRuns()` 事务保护并改为非阻塞 `PASSIVE` checkpoint；`X-Forwarded-For` 仅在 `SMS_LAB_TRUST_PROXY=1` 时信任并防 CRLF 注入；通道常驻建连/断连、启停与规则变更全程记入 `audit_logs` |
+| **全栈测试防线与最新图文手册** | 后端扩展至 **13 套 / 77 项测试**（新增常驻连接池、MO 直收、压测让渡恢复与停用释放集成测试）；Playwright **2 套 / 12 项全栈 E2E** 全部通过；同步更新全套 Markdown 文档与 `v1.3.2` 图文版 PDF/Word 操作手册 |
 
 ---
 
@@ -54,8 +54,8 @@
 
 | 文件名 | 用途说明 |
 | :--- | :--- |
-| `sms-lab-v1.3.1.tar.gz` | Linux / RHEL / macOS 离线独立部署包（内置 `start.sh`、`start-high-perf.sh` 及完整 `docs/` 文档与 `v1.3.1` 图文手册） |
-| `sms-lab-v1.3.1.zip` | Windows 服务器离线独立部署包（解压后支持 `start.bat` / `start.ps1` 透传启动参数） |
+| `sms-lab-v1.3.2.tar.gz` | Linux / RHEL / macOS 离线独立部署包（内置 `start.sh`、`start-high-perf.sh` 及完整 `docs/` 文档与 `v1.3.2` 图文手册） |
+| `sms-lab-v1.3.2.zip` | Windows 服务器离线独立部署包（解压后支持 `start.bat` / `start.ps1` 透传启动参数） |
 | `SHA256SUMS.txt` | 两个发布压缩包的 SHA-256 完整性校验摘要 |
 
 ### 完整性校验方法
@@ -67,7 +67,7 @@ sha256sum -c SHA256SUMS.txt
 
 **Windows PowerShell：**
 ```powershell
-Get-FileHash sms-lab-v1.3.1.zip -Algorithm SHA256
+Get-FileHash sms-lab-v1.3.2.zip -Algorithm SHA256
 Get-Content SHA256SUMS.txt
 ```
 
@@ -75,4 +75,4 @@ Get-Content SHA256SUMS.txt
 
 ## 4. 升级与兼容性
 
-从 `v1.0.0` / `v1.1.0` / `v1.2.0` / `v1.3.0` 升级至 `v1.3.1` 时数据库自动完成幂等迁移，无需人工介入；新增环境变量（`SMS_LAB_TELEMETRY_WINDOW_SEC`、`SMS_LAB_METRICS_PUBLIC`、`SMS_LAB_TRUST_PROXY`、`SMS_LAB_AUTH_TOKEN`、`SMS_LAB_MAX_RUNS`）与升级步骤详见 [升级指南 (docs/UPGRADE.md)](docs/UPGRADE.md) 与 [部署文档 (docs/DEPLOYMENT.md)](docs/DEPLOYMENT.md)。
+从 `v1.0.0` ~ `v1.3.1` 升级至 `v1.3.2` 时数据库自动完成 `channels.keep_connected` 等列幂等迁移，无需人工介入；新增能力、环境变量与升级步骤详见 [升级指南 (docs/UPGRADE.md)](docs/UPGRADE.md) 与 [部署文档 (docs/DEPLOYMENT.md)](docs/DEPLOYMENT.md)。

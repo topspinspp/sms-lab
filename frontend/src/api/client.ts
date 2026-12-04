@@ -2,6 +2,7 @@ import type {
   AuditLogEntry,
   CapturedPacket,
   ChannelConfig,
+  ChannelPoolStatus,
   ConformanceSuiteResult,
   EncodingMode,
   EncodingPreviewResult,
@@ -137,6 +138,7 @@ export const api = {
 
   // Channels
   listChannels: () => request<ChannelConfig[]>('/api/channels'),
+  getChannelPoolStatus: () => request<ChannelPoolStatus[]>('/api/channels/pool-status'),
   createChannel: (body: Partial<ChannelConfig>) =>
     request<ChannelConfig>('/api/channels', {
       method: 'POST',
@@ -159,6 +161,17 @@ export const api = {
         body: JSON.stringify({ enabled }),
       }
     ),
+  connectChannel: (id: string) =>
+    request<{ channel: ChannelConfig; poolStatus?: ChannelPoolStatus }>(
+      `/api/channels/${encodeURIComponent(id)}/connect`,
+      { method: 'POST' }
+    ),
+  disconnectChannel: (id: string) =>
+    request<{
+      channel: ChannelConfig;
+      disconnectedCount: number;
+      poolStatus?: ChannelPoolStatus;
+    }>(`/api/channels/${encodeURIComponent(id)}/disconnect`, { method: 'POST' }),
   testChannel: (id: string) =>
     request<{ ok: boolean; latencyMs: number; message: string }>(
       `/api/channels/${encodeURIComponent(id)}/test`,
