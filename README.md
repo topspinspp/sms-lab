@@ -1,4 +1,4 @@
-# SMS-Lab · 中国三大运营商短信协议压力测试与挡板服务平台 (`v1.3.0`)
+# SMS-Lab · 中国三大运营商短信协议压力测试与挡板服务平台 (`v1.3.1`)
 
 全功能、开箱即用、可独立部署的中国三大运营商短信协议压力测试、**全规则运营商挡板服务**、全场景仿真与协议调试平台，完整支持：
 
@@ -27,14 +27,14 @@
 3. **企业级三大运营商协议挡板服务 & 分运营商实时监控面板**
    - 4 个内置网关默认以 **`0.0.0.0` 对外运营商挡板服务** 运行：CMPP 2.0 (`0.0.0.0:7890`)、CMPP 3.0 (`0.0.0.0:7891`)、SGIP 1.2 (`0.0.0.0:8801`，回调支持 `auto` 自动回连与多连接回调池 `sgipCallbackPoolSize: 1..16`)、SMGP 3.0 (`0.0.0.0:8890`)，并预置 4 组默认 SP 鉴权账号（`100001`、`100002`、`10003`、`100004`，密码 `mock-secret`），支持动态新增多端口挡板与 `SMS_LAB_MODE=stub` 纯挡板独立启动。
    - **完整规则引擎 & SP 鉴权体系**：支持按 **手机号（精确/前缀/安全正则）、内容关键词、SP 账号** 命中规则（内置 ReDoS 防护与预编译索引），独立定制提交拒收错误码、**提交不回包超时 (`timeout`)**、回执失败码 (`BLACKLT`/`UNDELIV`)、静默丢弃回执 (`drop`) 以及延迟抖动与慢响应毛刺；支持 **宽松全放行 / 严格 MD5 与密码鉴权**（含来源 IP 白名单、单账号最大连接数及 **SGIP 多账号独立回调端口路由**）。
-   - **运营商挡板全景监控面板**：内置总监控示波器（总吞吐波形 / 三网对比 / 双图并排）+ **中国移动 / 中国联通 / 中国电信** 三张独立运营商状态卡片与迷你折线图，点击可下钻至分运营商专属监控（分端口实例明细、协议拆解曲线、错误码分布及活跃外部客户端 TCP 会话列表），经 `/ws` `stub_telemetry` 1 秒相位锁定实时推送。
+   - **运营商挡板全景监控面板（1 小时采样窗口）**：内置总监控示波器（总吞吐波形 / 三网对比 / 双图并排，支持 **`1m / 5m / 15m / 30m / 1h`** 窗口点选与保峰降采样）+ **中国移动 / 中国联通 / 中国电信** 三张独立运营商状态卡片与迷你折线图，点击可下钻至分运营商专属监控（分端口实例明细、协议拆解曲线、错误码分布及活跃外部客户端 TCP 会话列表），后端 O(1) 环形缓冲区默认保留 3,600 秒遥测历史（`SMS_LAB_TELEMETRY_WINDOW_SEC` 可扩至 86,400 秒），经 `/ws` `stub_telemetry` 1 秒相位锁定实时推送。
    - **高性能万级 TPS 引擎**：零拷贝游标分帧 ($O(N)$)、10ms 分桶时间轮 (`DelayWheel`) + `socket.cork()` 批量写、高速模式快解码与时间戳缓存、TCP 写缓冲背压保护 (`maxWriteBufferBytes`)，以及**默认开启的多核 Worker 线程隔离模式**（可通过 `SMS_LAB_STUB_WORKERS=0` 或 `--no-stub-workers` 显式关闭；本机实测 CMPP 2.0 单实例可达 **65,000+ TPS** 含完整异步回执）。
 
 4. **全链路报文抓包审计、明暗双主题示波器与安全加固**
     - 全站监控框、波形示波器、协议字段解码树与 Hex 视图全面适配 **浅色 / 深色 / 跟随系统** 主题。
     - 抓包环形缓冲（O(1) 循环队列，上限 500 帧）支持 **全链路关键词检索**（手机号 / MsgID / Sequence / 通道名 / 字段值 / Hex）、**按压测通道多选过滤 + 一键同步当前压测通道**、`↑/↓` 键盘切帧，以及 `JSON` / `TXT` 证据导出。
-   - 暴露标准 `GET /metrics` Prometheus 指标端点（含 6 项 `sms_lab_stub_*` 挡板遥测指标）、双历史报告并排对比及 `JSON` / `CSV`（防公式注入 + UTF-8 BOM）/ 离线 `HTML`（XSS 转义 + 内嵌 SVG 曲线与 SLA 失败样本）报告导出。
-   - **可选管理台口令保护与操作审计**：支持通过 `SMS_LAB_AUTH_TOKEN` 为全量 REST API 与 WebSocket `/ws` 开启访问口令保护（Web 端自动弹出解锁浮窗）；新增 `audit_logs` 持久化表与 `GET /api/audit-logs`，记录 `bind-host` 切换、通道启停/删除、规则变更等高危运维操作；SQLite 支持 `SMS_LAB_MAX_RUNS`（默认 200）历史记录自动淘汰与 `wal_checkpoint(TRUNCATE)`。
+   - 暴露标准 `GET /metrics` Prometheus 指标端点（含 6 项 `sms_lab_stub_*` 挡板遥测指标，零 DB 扫描且支持 `SMS_LAB_AUTH_TOKEN` 保护 / `SMS_LAB_METRICS_PUBLIC=1` 放行）、双历史报告并排对比（支持 `1m / 5m / 15m / 30m / 1h / 全部` 历史波形回放）及 `JSON` / `CSV`（防公式注入 + UTF-8 BOM）/ 离线 `HTML`（XSS 转义 + 内嵌 SVG 曲线与 SLA 失败样本）安全鉴权 Blob 报告导出。
+   - **可选管理台口令保护与操作审计**：支持通过 `SMS_LAB_AUTH_TOKEN` 为全量 REST API、`/metrics` 与 WebSocket `/ws` 开启访问口令保护（Web 端三态门控自动弹出解锁浮窗，杜绝启动 401 风暴与 URL `?token=` 泄漏）；新增 `audit_logs` 持久化表与 `GET /api/audit-logs`，记录 `bind-host` 切换、通道启停/删除、规则变更等高危运维操作（默认取直连 Socket IP，可设 `SMS_LAB_TRUST_PROXY=1` 信任反向代理头）；SQLite 启用 `busy_timeout = 5000`，支持 `SMS_LAB_MAX_RUNS`（默认 200）事务化安全淘汰与非阻塞 `wal_checkpoint(PASSIVE)`。
    - 持久化基于 Node.js 原生 `node:sqlite`（WAL 模式），支持旧表结构无损自动迁移、`SIGINT`/`SIGTERM` 优雅停机及启动时宕机残留任务自动恢复。
 
 ---
@@ -45,7 +45,7 @@
 # 1. 安装依赖（要求 Node.js v22.13+ 或 v24+）
 npm install
 
-# 2. 运行后端全量单元测试、安全/韧性/并发/挡板性能与长稳测试 (12 个套件, 73 项测试)
+# 2. 运行后端全量单元测试、安全/韧性/并发/挡板性能与长稳测试 (12 个套件, 74 项测试)
 npm test
 
 # 3. 编译构建全部工作区 (shared + backend + frontend，含 Vite vendor 分包)
@@ -66,7 +66,7 @@ npm start
 # 或仅启动纯运营商挡板模式（如需回退单进程模式可加 --no-stub-workers）
 SMS_LAB_MODE=stub npm start
 
-# 7. 一键校验构建、测试并封版生成离线发布包 (release/sms-lab-v1.3.0.tar.gz & .zip)
+# 7. 一键校验构建、测试并封版生成离线发布包 (release/sms-lab-v1.3.1.tar.gz & .zip)
 npm run release
 
 # 或开发模式（同时启动后端热重载与 Vite 前端 dev server http://localhost:5173）
@@ -83,13 +83,13 @@ docker compose up -d --build
 
 ## 文档导航
 
-- [用户操作手册 (docs/USER_MANUAL.md)](docs/USER_MANUAL.md) — 控制台使用、全场景长短信/Emoji/生僻字与合规验收、运营商挡板工作台与三网监控、SLA 压测编排、客户端抓包/抽样、MO 上行及全量 API/WS 速查
-- 图文版用户使用操作手册：[PDF 版本 (docs/SMS-Lab-v1.2.0-用户使用操作手册.pdf)](docs/SMS-Lab-v1.2.0-用户使用操作手册.pdf) / [Word 版本 (docs/SMS-Lab-v1.2.0-用户使用操作手册.docx)](docs/SMS-Lab-v1.2.0-用户使用操作手册.docx) — 含系统架构与协议时序图及 12 张真实控制台运行截图的详尽实操指南
+- [用户操作手册 (docs/USER_MANUAL.md)](docs/USER_MANUAL.md) — 控制台使用、全场景长短信/Emoji/生僻字与合规验收、运营商挡板工作台与三网 1 小时监控、SLA 压测编排、客户端抓包/抽样、MO 上行及全量 API/WS 速查
+- 图文版用户使用操作手册：[PDF 版本 (docs/SMS-Lab-v1.3.1-用户使用操作手册.pdf)](docs/SMS-Lab-v1.3.1-用户使用操作手册.pdf) / [Word 版本 (docs/SMS-Lab-v1.3.1-用户使用操作手册.docx)](docs/SMS-Lab-v1.3.1-用户使用操作手册.docx) — 含 `v1.3.1` 最新系统架构与协议时序图及全功能真实控制台运行截图的详尽实操指南
 - [部署文档 (docs/DEPLOYMENT.md)](docs/DEPLOYMENT.md) — 离线发布包部署、Windows/Linux systemd/Nginx/Docker/RHEL 7/8/9 部署与 30,000+ PDU 调优指南
-- [升级指南 (docs/UPGRADE.md)](docs/UPGRADE.md) — `v1.0.0 ~ v1.2.0 → v1.3.0` 行为变更评估、SQLite 自动迁移清单、在线备份、平滑升级与秒级回滚 SOP
-- [运维文档 (docs/OPERATIONS.md)](docs/OPERATIONS.md) — 有界内存模型、多核 Worker 发压/挡板隔离架构、可选口令鉴权与审计日志、Prometheus `/metrics` 告警、SQLite 热备份与自动清理、3 万级 PDU 调优及三大运营商错误码 SOP
-- [版本发布说明 (RELEASE_NOTES.md)](RELEASE_NOTES.md) — `v1.3.0` 封版能力清单、实测性能基准、关键改进汇总与产物校验指引
-- [更新日志 (CHANGELOG.md)](CHANGELOG.md) — `v1.3.0`、`v1.2.0`、`v1.1.0` 与 `v1.0.0` 完整变更记录
+- [升级指南 (docs/UPGRADE.md)](docs/UPGRADE.md) — `v1.0.0 ~ v1.3.0 → v1.3.1` 行为变更评估、SQLite 自动迁移清单、在线备份、平滑升级与秒级回滚 SOP
+- [运维文档 (docs/OPERATIONS.md)](docs/OPERATIONS.md) — 有界内存模型、1 小时环形缓冲、多核 Worker 发压/挡板隔离架构、可选口令鉴权与审计日志、Prometheus `/metrics` 告警、SQLite 热备份与自动清理、3 万级 PDU 调优及三大运营商错误码 SOP
+- [版本发布说明 (RELEASE_NOTES.md)](RELEASE_NOTES.md) — `v1.3.1` 封版能力清单、实测性能基准、关键改进汇总与产物校验指引
+- [更新日志 (CHANGELOG.md)](CHANGELOG.md) — `v1.3.1`、`v1.3.0`、`v1.2.0`、`v1.1.0` 与 `v1.0.0` 完整变更记录
 
 ---
 

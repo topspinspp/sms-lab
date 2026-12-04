@@ -1,4 +1,4 @@
-# SMS-Lab 运维手册 (`v1.3.0`)
+# SMS-Lab 运维手册 (`v1.3.1`)
 
 本文档面向平台管理员与测试运维人员，涵盖 SMS-Lab 的多核并发架构与有界资源模型（含 **发压/挡板双侧 Worker 线程隔离**、`DelayWheel` 时间轮与客户端抓包抽样）、Prometheus `/metrics` 监控与日常巡检、SQLite 数据库备份/迁移/容灾恢复、30,000+ PDU/s 高并发调优、安全基线、三大运营商协议错误码及故障排查 SOP。
 
@@ -22,7 +22,7 @@ SMS-Lab 默认同时采用 **挡板多核 Worker 隔离（`SMS_LAB_STUB_WORKERS=
 | 组件 | 内存 / 存储策略 | 说明 |
 | :--- | :--- | :--- |
 | **TCP 连接池、KeepAlive 与同步滑动窗口** | 按 `通道数 × 连接数(上限200) × 窗口大小` 严格限流（`pendingSubmits + windowReserved <= windowSize`），20 条/批并发建连并全协议启用 `TCP KeepAlive (30s)` | 在途等待达到 `3 × 总窗口容量` 时发包循环自动让出调度；停用通道时立即断开并释放全部 TCP 连接；SGIP 回调按全局唯一序列号精确路由防多连接重复计数 |
-| **SQLite 历史保留与运维审计日志** | `test_runs` 默认按 `SMS_LAB_MAX_RUNS=200` 自动淘汰旧记录并执行 `wal_checkpoint(TRUNCATE)`；`audit_logs` 保留最近 500 条高危操作 | 防止长期运行磁盘无限膨胀；`bind-host` 切换、通道启停/删除、规则创建均记录来源 IP 与参数，支持 `GET /api/audit-logs` 溯源 |
+| **SQLite 历史保留与运维审计日志** | `PRAGMA busy_timeout = 5000`；`test_runs` 默认按 `SMS_LAB_MAX_RUNS=200` 在 `BEGIN IMMEDIATE` 事务内淘汰非活跃旧记录并执行非阻塞 `wal_checkpoint(PASSIVE)`；`audit_logs` 保留最近 500 条高危操作 | 防止长期运行磁盘无限膨胀与锁冲突；`bind-host` 切换、通道启停/删除、规则创建均记录来源 IP（支持 `SMS_LAB_TRUST_PROXY=1`）与参数，支持 `GET /api/audit-logs` 溯源 |
 | **流式零拷贝分帧与批写** | $O(N)$ 游标扫描 (`pushInto`) + `socket.cork()` / `uncork()` | 消除突发粘包下的 $O(N^2)$ Buffer 分配与高频内核写 syscall |
 | **分桶时间轮 (`DelayWheel`)** | 10ms 粗粒度时间轮，单调时钟 (`performance.now()`)，待调度上限 `250,000` 条 | 替代每条延迟响应/回执独立 `setTimeout`，空闲时自动停表零 CPU 占用 |
 | **挡板 TCP 背压与 SGIP 回调池** | 单连接写缓冲上限 `maxWriteBufferBytes`（默认 `8 MB`），SGIP 回调连接池 `1..16` 轮询 | 当慢速外部客户端导致写缓冲超限时安全丢弃并计数 `totalBackpressureDropped` (`BACKPRESSURE_DROP`)，防止 OOM |
@@ -30,7 +30,7 @@ SMS-Lab 默认同时采用 **挡板多核 Worker 隔离（`SMS_LAB_STUB_WORKERS=
 | **在途回执追踪 (`pendingReports`)** | 上限 `200,000` 条，超时 `60s~120s` 自动清理 | 支持单包多收件人按人数倒计数递减；压测结束排空后整体释放 |
 | **Mock 长短信重组与规则索引** | 下行与上行各上限 `5,000` 条未完成分片（TTL `120s`）；规则按 `(instanceId, protocol)` 预编译缓存 | 0 规则实例走 $O(1)$ 快速短路；内置 ReDoS 正则安全拦截 |
 | **客户端协议零定时器与环形抓包** | 客户端采用单连接 `500ms` 周期超时巡检 + O(1) `WaiterQueue`；`PacketCaptureBuffer` 为真 O(1) 循环队列（`500` 帧） | 消除每秒数万次 `setTimeout` 及 `unshift` 搬移；压测可设 `packetCaptureMode="off"` 或 `"sample"` |
-| **环形缓冲区集合** | MT/MO 收件箱各 `200` 条；抓包 `500` 帧；失败留样 `100` 条；挡板遥测历史 `120` 秒 | 满额自动淘汰最旧记录；WebSocket 带 `bufferedAmount < 4MB` 背压保护 |
+| **环形缓冲区集合** | MT/MO 收件箱各 `200` 条；抓包 `500` 帧；失败留样 `100` 条；**压测活跃内存快照与挡板 O(1) 遥测环均默认保留 `3,600` 秒（1 小时）**（挡板可通过 `SMS_LAB_TELEMETRY_WINDOW_SEC` 扩至 `86400` 秒） | 满额 O(1) 覆盖最旧记录，零 DB 扫描返回实时曲线；WebSocket 仅向已鉴权客户端广播且带 `bufferedAmount < 4MB` 背压保护 |
 | **SQLite 持久化** | `WAL` 日志模式，`synchronous = NORMAL` | 压测期间**每秒仅写入 1 条**聚合快照 (`run_snapshots`)；挡板规则/账号/实例配置持久化于 `stub_*` 三张表 |
 
 ---
@@ -49,7 +49,7 @@ curl -sf http://127.0.0.1:3100/api/health
 ```json
 {
   "ok": true,
-  "version": "1.3.0",
+  "version": "1.3.1",
   "mode": "full",
   "timestamp": "2026-12-01T10:00:00.000Z",
   "runningLoadTest": false,
@@ -64,7 +64,7 @@ curl -sf http://127.0.0.1:3100/api/health
 
 ### 2.2 Prometheus `/metrics` 指标说明
 
-平台原生暴露 OpenMetrics / Prometheus 文本端点 **`GET /metrics`**（`Content-Type: text/plain; version=0.0.4; charset=utf-8`），所有挡板实例指标均带唯一标签 `{id, protocol, port}` 且已做标签值安全转义：
+平台原生暴露 OpenMetrics / Prometheus 文本端点 **`GET /metrics`**（`Content-Type: text/plain; version=0.0.4; charset=utf-8`），采集路径采用零 SQLite 扫描模式（`includeSnapshots: false`）不影响高并发发压；开启 `SMS_LAB_AUTH_TOKEN` 后 `/metrics` 默认要求 Bearer Token 鉴权（可设 `SMS_LAB_METRICS_PUBLIC=1` 放行），所有挡板实例指标均带唯一标签 `{id, protocol, port}` 且已做标签值安全转义：
 
 | 指标名 | 类型 | 标签 | 说明 |
 | :--- | :--- | :--- | :--- |
@@ -93,6 +93,10 @@ scrape_configs:
   - job_name: sms-lab
     scrape_interval: 5s
     metrics_path: /metrics
+    # 若服务端启用了 SMS_LAB_AUTH_TOKEN 且未设置 SMS_LAB_METRICS_PUBLIC=1，请取消下方注释
+    # authorization:
+    #   type: Bearer
+    #   credentials: "<your-sms-lab-auth-token>"
     static_configs:
       - targets: ['127.0.0.1:3100']
 ```
@@ -240,24 +244,24 @@ $$\text{Max PDU TPS} \approx \frac{\text{通道数} \times \text{每通道连接
 # 1. 编译前后端及共享协议层
 npm run build
 
-# 2. 后端 8 套 / 55 项单测、安全、挡板、多核 Worker 及高性能发压测试
+# 2. 后端 12 套 / 74 项单测、安全、挡板、多核 Worker 及高性能发压测试
 npm test
 
-# 3. 前端 + 后端真实浏览器 E2E 冒烟测试（使用独立端口 3310、内存库与 +19000 Mock 端口偏移，不干扰 3100 线上进程）
+# 3. 前端 + 后端真实浏览器 E2E 全栈测试（2 套 / 12 项，使用独立端口 3310、内存库与 +19000 Mock 端口偏移，不干扰 3100 线上进程）
 npm run test:e2e
 
 # 4. 可选：运行真实 TCP 流水线挡板吞吐基准
 npm run bench:stub
 ```
 
-Playwright 套件（[e2e/smoke.spec.ts](../e2e/smoke.spec.ts)）覆盖以下 8 条端到端关键路径：
+Playwright 套件（[e2e/smoke.spec.ts](../e2e/smoke.spec.ts) 与 [e2e/full-workflow.spec.ts](../e2e/full-workflow.spec.ts)）覆盖以下 12 条端到端关键路径：
 1. 顶栏实时 WS 状态、运营商挡板 4/4 状态胶囊、浅色/深色/跟随系统三态主题切换（含监控框 `.scope-surface` 明暗亮度校验）与 7 页签切换；
-2. 通道管理全量握手巡检、外部通道新增/握手/删除及内置 Mock 防误删校验；
-3. 场景实验室 Emoji/生僻字/长短信无损编码校验、单条实发与 12 项全场景自动化验收；
-4. 压测编排默认零通道防误触校验、固定总量压测执行、监控大盘实时图表渲染与正常收敛；
-5. 抓包审计按压测通道过滤、关键词搜索、解码树与 Hex 详情检查及 JSON/TXT 导出；
-6. 运营商挡板 MT 收件箱核验与上行 MO 反向推送入库；
-7. 历史报告 JSON/CSV/HTML 下载校验与「以此配置复压」回填；
+2. 通道管理全量握手巡检、外部通道新增/握手/删除、50 连接配置、通道独立启停及内置 Mock 防误删校验；
+3. 场景实验室 Emoji/生僻字/长短信无损编码校验、禁用通道隔离、单条实发与 12 项全场景自动化验收；
+4. 压测编排默认零通道防误触校验、200 连接上限与权重分流校验、固定总量压测执行、监控大盘实时图表与 **`1m / 5m / 15m / 30m / 1h` 采样窗口切换**；
+5. 抓包审计按压测通道过滤、关键词搜索、解码树与 Hex 详情检查及安全鉴权 JSON/TXT 导出；
+6. 运营商挡板总览与三网监控时间窗口切换、切回本机防误断连取消守卫、MT 收件箱核验与上行 MO 反向推送入库；
+7. 历史报告安全鉴权 JSON/CSV/HTML 下载校验、双报告对比摘要带与「以此配置复压」回填；
 8. 运营商挡板工作台规则引擎 CRUD、SP 鉴权账号 CRUD 与持久化验证。
 
 ### 7.2 GitHub Actions 工作流
