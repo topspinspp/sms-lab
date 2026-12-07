@@ -7,6 +7,7 @@ import {
   type MockGatewayConfig,
   type MockInboxItem,
   type StubAccount,
+  type StubAccountRuntimeStats,
   type StubSessionInfo,
   type UdhMode,
 } from '@sms-lab/shared';
@@ -73,6 +74,21 @@ export class SgipMockServer {
   private prevReceived = 0;
   private prevReports = 0;
   private readonly errorCounts = new Map<string, number>();
+  private readonly accountCounters = new Map<
+    string,
+    {
+      received: number;
+      accepted: number;
+      failed: number;
+      throttled: number;
+      reportsSent: number;
+      prevReceived: number;
+      inboundTps: number;
+      dailyUsed: number;
+      errorCodeCounts: Record<string, number>;
+    }
+  >();
+  private heartbeatTimer: NodeJS.Timeout | null = null;
   private rateWindowStartMs = Date.now();
   private rateWindowCount = 0;
   private handler: SgipMockHandler;
@@ -110,12 +126,69 @@ export class SgipMockServer {
     return this.config.id ?? 'mock-sgip12';
   }
 
+  private getOrCreateAccCounter(account: string) {
+    const key = account || 'anonymous';
+    let c = this.accountCounters.get(key);
+    if (!c) {
+      c = {
+        received: 0,
+        accepted: 0,
+        failed: 0,
+        throttled: 0,
+        reportsSent: 0,
+        prevReceived: 0,
+        inboundTps: 0,
+        dailyUsed: 0,
+        errorCodeCounts: {},
+      };
+      this.accountCounters.set(key, c);
+    }
+    return c;
+  }
+
   getConfig(): MockGatewayConfig {
+    const accountStats: Record<string, StubAccountRuntimeStats> = {};
+    const activeByAcc = new Map<string, number>();
+    for (const s of this.sessions.values()) {
+      const k = s.account || 'anonymous';
+      activeByAcc.set(k, (activeByAcc.get(k) ?? 0) + 1);
+    }
+    for (const [acc, c] of this.accountCounters) {
+      accountStats[acc] = {
+        account: acc,
+        received: c.received,
+        accepted: c.accepted,
+        failed: c.failed,
+        throttled: c.throttled,
+        reportsSent: c.reportsSent,
+        activeSessions: activeByAcc.get(acc) ?? 0,
+        inboundTps: c.inboundTps,
+        dailyUsed: c.dailyUsed,
+        errorCodeCounts: { ...c.errorCodeCounts },
+      };
+    }
+    for (const [acc, cnt] of activeByAcc) {
+      if (!accountStats[acc]) {
+        accountStats[acc] = {
+          account: acc,
+          received: 0,
+          accepted: 0,
+          failed: 0,
+          throttled: 0,
+          reportsSent: 0,
+          activeSessions: cnt,
+          inboundTps: 0,
+          dailyUsed: 0,
+          errorCodeCounts: {},
+        };
+      }
+    }
     return {
       ...this.config,
       id: this.instanceId,
       activeSessions: this.sockets.size,
       errorCodeCounts: Object.fromEntries(this.errorCounts),
+      accountStats,
       sessions: Array.from(this.sessions.values()).map(
         ({ matchedAccount: _m, lastActiveMs, ...rest }) => ({
           ...rest,
@@ -137,6 +210,7 @@ export class SgipMockServer {
     if (hostChanged) {
       this.closeAllCallbackSockets();
     }
+    this.syncServerHeartbeatTimer();
     return this.getConfig();
   }
 
@@ -152,15 +226,92 @@ export class SgipMockServer {
     this.prevReceived = 0;
     this.prevReports = 0;
     this.errorCounts.clear();
+    this.accountCounters.clear();
     for (const s of this.sessions.values()) {
       s.receivedCount = 0;
       s.failedCount = 0;
+      s.throttledCount = 0;
+      s.reportsSentCount = 0;
     }
   }
 
-  private recordErrorCode(code: number | string): void {
+  kickSession(sessionId: string, mode: 'graceful' | 'rst' = 'graceful'): boolean {
+    for (const [sock, sess] of this.sessions) {
+      if (sess.sessionId === sessionId) {
+        this.terminateSocket(sock, mode);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  kickAccount(account: string, mode: 'graceful' | 'rst' = 'graceful'): number {
+    let count = 0;
+    for (const [sock, sess] of Array.from(this.sessions.entries())) {
+      if (sess.account === account) {
+        this.terminateSocket(sock, mode);
+        count++;
+      }
+    }
+    return count;
+  }
+
+  setSessionBlackhole(sessionId: string, enabled: boolean): boolean {
+    for (const sess of this.sessions.values()) {
+      if (sess.sessionId === sessionId) {
+        sess.blackhole = enabled;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private terminateSocket(sock: net.Socket, mode: 'graceful' | 'rst'): void {
+    if (sock.destroyed) return;
+    if (mode === 'rst') {
+      if (typeof sock.resetAndDestroy === 'function') {
+        sock.resetAndDestroy();
+      } else {
+        sock.destroy();
+      }
+    } else {
+      try {
+        this.sendFrame(sock, encodeSgipHeaderOnly(SGIP_CMD.UNBIND, this.nextSeq()));
+        sock.end();
+      } catch {
+        sock.destroy();
+      }
+    }
+  }
+
+  private syncServerHeartbeatTimer(): void {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+    if (!this.config.running || !this.config.serverHeartbeatEnabled) return;
+    const interval = Math.max(3000, this.config.serverHeartbeatIntervalMs ?? 30_000);
+    const maxIdleMs = interval * Math.max(1, this.config.serverHeartbeatMaxMissed ?? 3);
+    this.heartbeatTimer = setInterval(() => {
+      const now = Date.now();
+      for (const [sock, sess] of Array.from(this.sessions.entries())) {
+        if (!sess.authenticated || sock.destroyed) continue;
+        if (now - sess.lastActiveMs >= maxIdleMs) {
+          this.recordErrorCode('HEARTBEAT_TIMEOUT', sess.account);
+          this.terminateSocket(sock, 'graceful');
+        }
+      }
+    }, interval);
+    this.heartbeatTimer.unref?.();
+  }
+
+  private recordErrorCode(code: number | string, account?: string): void {
     const k = String(code);
     this.errorCounts.set(k, (this.errorCounts.get(k) ?? 0) + 1);
+    if (account) {
+      const c = this.getOrCreateAccCounter(account);
+      c.errorCodeCounts[k] = (c.errorCodeCounts[k] ?? 0) + 1;
+    }
   }
 
   private closeAllCallbackSockets(): void {
@@ -203,8 +354,13 @@ export class SgipMockServer {
           this.config.outboundReportTps = Math.max(0, this.config.totalReportsSent - this.prevReports);
           this.prevReceived = this.config.totalReceived;
           this.prevReports = this.config.totalReportsSent;
+          for (const c of this.accountCounters.values()) {
+            c.inboundTps = Math.max(0, c.received - c.prevReceived);
+            c.prevReceived = c.received;
+          }
         }, 1000);
         this.tpsTimer.unref();
+        this.syncServerHeartbeatTimer();
         resolve();
       });
     });
@@ -214,6 +370,10 @@ export class SgipMockServer {
     if (this.tpsTimer) {
       clearInterval(this.tpsTimer);
       this.tpsTimer = null;
+    }
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
     }
     this.config.inboundSubmitTps = 0;
     this.config.outboundReportTps = 0;
@@ -377,6 +537,10 @@ export class SgipMockServer {
       }
 
       case SGIP_CMD.SUBMIT: {
+        if (this.config.blackholeMode || session?.blackhole) {
+          this.config.totalDropped = (this.config.totalDropped ?? 0) + 1;
+          return;
+        }
         const perf = Boolean(this.config.performanceMode);
         const fullSub = perf ? null : decodeSgipSubmit(frame);
         const fastSub = fullSub ? null : decodeSgipSubmitFast(frame);
@@ -396,16 +560,26 @@ export class SgipMockServer {
               reserve: '',
             })
           );
-          this.recordErrorCode(1);
+          this.recordErrorCode(1, session?.account);
           return;
         }
 
+        const accName = session?.account ?? '';
+        const accCounter = this.getOrCreateAccCounter(accName);
         this.config.totalReceived++;
         if (session) session.receivedCount++;
+        accCounter.received++;
 
-        const throttled = !this.checkRateLimit();
+        const instanceThrottled = !this.checkRateLimit();
+        const quotaRes = this.stubEngine
+          ? this.stubEngine.checkAccountRateAndQuota(this.instanceId, 'sgip12', accName)
+          : { allowed: true, dailyUsed: accCounter.received };
+        accCounter.dailyUsed = quotaRes.dailyUsed;
+        const throttled = instanceThrottled || !quotaRes.allowed;
         if (throttled) {
           this.config.totalThrottled = (this.config.totalThrottled ?? 0) + 1;
+          if (session) session.throttledCount = (session.throttledCount ?? 0) + 1;
+          accCounter.throttled++;
         }
 
         const phones = userNumbers.length > 0 ? userNumbers : [''];
@@ -426,16 +600,33 @@ export class SgipMockServer {
             }
           : undefined;
 
+        let segIdx: number | undefined;
+        let segTotal: number | undefined;
+        if ((this.config.failSegmentIndex ?? 0) > 0 && tpUdhi === 1) {
+          const rawBytes = fullSub
+            ? new Uint8Array(fullSub.messageContent)
+            : new Uint8Array(
+                frame.subarray(fastSub!.contentOffset, fastSub!.contentOffset + fastSub!.contentLength)
+              );
+          const u = parseUdh(rawBytes);
+          if (u) {
+            segIdx = u.seq;
+            segTotal = u.total;
+          }
+        }
+
         const decision = this.stubEngine
           ? this.stubEngine.evaluateSubmit({
               instanceId: this.instanceId,
               protocol: 'sgip12',
               config: this.config,
               phones,
-              account: session?.account ?? '',
+              account: accName,
               throttled,
               defaultThrottleCode: 11,
               defaultReportErrorCode: 28,
+              segmentIndex: segIdx,
+              totalSegments: segTotal,
               getContent,
             })
           : {
@@ -452,7 +643,8 @@ export class SgipMockServer {
           this.config.totalDropped = (this.config.totalDropped ?? 0) + 1;
           this.config.totalFailed++;
           if (session) session.failedCount++;
-          this.recordErrorCode('TIMEOUT_DROP');
+          accCounter.failed++;
+          this.recordErrorCode('TIMEOUT_DROP', accName);
           return;
         }
 
@@ -470,7 +662,13 @@ export class SgipMockServer {
         if (resultCode !== 0) {
           this.config.totalFailed++;
           if (session) session.failedCount++;
-          this.recordErrorCode(resultCode);
+          accCounter.failed++;
+          this.recordErrorCode(
+            quotaRes.reason === 'account_quota' ? 'ACCOUNT_QUOTA' : resultCode,
+            accName
+          );
+        } else {
+          accCounter.accepted++;
         }
 
         const sendResp = () => {
@@ -795,18 +993,34 @@ export class SgipMockServer {
     encodingMode?: EncodingMode;
     udhMode?: UdhMode;
     account?: string;
+    targetAccount?: string;
+    targetSessionId?: string;
     callbackHost?: string;
     callbackPort?: number;
   }): Promise<number> {
     if (!this.config.running) {
       throw new Error('SGIP 1.2 Mock 网关未运行');
     }
-    const matchedAcct = params.account
-      ? this.stubEngine?.findAccount(this.instanceId, 'sgip12', params.account)
+    const targetAcc = params.targetAccount || params.account;
+    const matchedAcct = targetAcc
+      ? this.stubEngine?.findAccount(this.instanceId, 'sgip12', targetAcc)
       : undefined;
+    let sessionHost: string | undefined;
+    if (params.targetSessionId || targetAcc) {
+      for (const sess of this.sessions.values()) {
+        if (
+          (params.targetSessionId && sess.sessionId === params.targetSessionId) ||
+          (targetAcc && sess.account === targetAcc)
+        ) {
+          sessionHost = sess.remoteIp;
+          break;
+        }
+      }
+    }
     const cbHost =
       params.callbackHost ||
       matchedAcct?.sgipCallbackHost ||
+      sessionHost ||
       (this.config.sgipCallbackHost === 'auto' ? '127.0.0.1' : this.config.sgipCallbackHost) ||
       '127.0.0.1';
     const cbPort =

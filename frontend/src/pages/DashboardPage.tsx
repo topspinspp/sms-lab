@@ -33,6 +33,8 @@ type ScopeMode = 'throughput' | 'latency' | 'split';
 
 export function DashboardPage({
   activeRun,
+  activeRuns = [],
+  onSelectRun,
   latestSnapshot,
   historySeries,
   channels,
@@ -41,6 +43,8 @@ export function DashboardPage({
   onNavigateLoadTest,
 }: {
   activeRun: TestRunRecord | null;
+  activeRuns?: TestRunRecord[];
+  onSelectRun?: (runId: string) => void;
   latestSnapshot: MetricsSnapshot | null;
   historySeries: MetricsSnapshot[];
   channels: ChannelConfig[];
@@ -70,7 +74,7 @@ export function DashboardPage({
     if (activeRunId) {
       const fetchFailures = () => {
         api
-          .getActiveFailures()
+          .getActiveFailures(activeRunId)
           .then((list) => {
             if (!cancelled) setActiveFailures(list);
           })
@@ -155,7 +159,7 @@ export function DashboardPage({
   const handleStop = async () => {
     setBusy(true);
     try {
-      await api.stopLoadTest();
+      await api.stopLoadTest(activeRun?.id);
       pushToast('info', '已发送停止指令，正在回收在途回执');
     } catch (err) {
       pushToast('error', err instanceof Error ? err.message : String(err));
@@ -169,7 +173,7 @@ export function DashboardPage({
     setQpsInput(String(val));
     setBusy(true);
     try {
-      await api.updateRunningQps(val);
+      await api.updateRunningQps(val, activeRun?.id);
       pushToast('success', `目标速率已实时调整为 ${val} ${rateUnitLabel}`);
     } catch (err) {
       pushToast('error', err instanceof Error ? err.message : String(err));
@@ -233,6 +237,31 @@ export function DashboardPage({
 
   return (
     <div className="space-y-5">
+      {/* Concurrent Multi-Run Switcher Bar */}
+      {activeRuns.length > 1 && (
+        <div className="flex flex-wrap items-center gap-2 rounded-[8px] border border-line bg-panel px-4 py-2 text-xs shadow-panel">
+          <span className="font-semibold text-ink-2">并行压测任务 ({activeRuns.length})：</span>
+          {activeRuns.map((r) => (
+            <button
+              key={r.id}
+              type="button"
+              onClick={() => onSelectRun?.(r.id)}
+              className={`inline-flex items-center gap-1.5 rounded-[5px] border px-2.5 py-1 font-medium transition-colors ${
+                activeRun?.id === r.id
+                  ? 'border-brand bg-brand text-white'
+                  : 'border-line bg-bench text-ink-2 hover:border-brand hover:text-ink'
+              }`}
+            >
+              <span className="h-1.5 w-1.5 rounded-full bg-current" />
+              <span>{r.name}</span>
+              <span className="font-mono text-[10px] opacity-80">
+                ({r.config.channelIds.length} 通道)
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
+
       {/* Hero: Theme-aware Oscilloscope Viewport + Live Rate Control Bay */}
       <section className="scope-surface overflow-hidden rounded-[10px] border border-scope-line bg-scope text-scope-ink">
         {/* Oscilloscope Header Bar */}
@@ -268,6 +297,25 @@ export function DashboardPage({
                     : s.sla.breached
                       ? 'SLA 超限告警'
                       : 'SLA 达标'}
+                </span>
+              </span>
+            )}
+            {s?.probeStats && s.probeStats.total > 0 && (
+              <span
+                className={`inline-flex items-center gap-1 rounded-[4px] border px-2 py-0.5 text-[11px] font-medium tabular-nums ${
+                  s.probeStats.failed > 0
+                    ? 'border-danger/35 bg-danger/10 text-danger'
+                    : 'border-ok/35 bg-ok/10 text-ok'
+                }`}
+                title={s.probeStats.lastError || '高并发伴随正确性探针全部无损还原'}
+              >
+                {s.probeStats.failed > 0 ? (
+                  <ShieldAlert className="h-3 w-3" />
+                ) : (
+                  <ShieldCheck className="h-3 w-3" />
+                )}
+                <span>
+                  探针 {s.probeStats.passed}/{s.probeStats.total}
                 </span>
               </span>
             )}

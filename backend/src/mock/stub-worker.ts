@@ -6,8 +6,10 @@ import type {
   StubRule,
 } from '@sms-lab/shared';
 import { CmppMockServer } from '../protocols/cmpp/mock-server.js';
+import { HttpGwMockServer } from '../protocols/http-gw/mock-server.js';
 import { SgipMockServer } from '../protocols/sgip/mock-server.js';
 import { SmgpMockServer } from '../protocols/smgp/mock-server.js';
+import { SmppMockServer } from '../protocols/smpp/mock-server.js';
 import { StubEngine } from './stub-engine.js';
 
 interface WorkerInitData {
@@ -19,7 +21,15 @@ interface WorkerInitData {
 interface ParentRpcMsg {
   type: 'rpc';
   reqId: number;
-  action: 'start' | 'stop' | 'updateConfig' | 'resetStats' | 'pushMo';
+  action:
+    | 'start'
+    | 'stop'
+    | 'updateConfig'
+    | 'resetStats'
+    | 'pushMo'
+    | 'kickSession'
+    | 'kickAccount'
+    | 'setSessionBlackhole';
   payload?: unknown;
 }
 
@@ -62,6 +72,22 @@ function createServer(cfg: MockGatewayConfig) {
   }
   if (cfg.protocol === 'sgip12') {
     return new SgipMockServer(cfg, handler, stubEngine);
+  }
+  if (cfg.protocol === 'smpp34') {
+    return new SmppMockServer({
+      initialConfig: cfg,
+      stubEngine,
+      onInboxItem: handler.onInboxItem,
+      onPacket: handler.onPacket,
+    });
+  }
+  if (cfg.protocol === 'http_gw') {
+    return new HttpGwMockServer({
+      initialConfig: cfg,
+      stubEngine,
+      onInboxItem: handler.onInboxItem,
+      onPacket: handler.onPacket,
+    });
   }
   return new SmgpMockServer(cfg, handler, stubEngine);
 }
@@ -122,12 +148,31 @@ port.on('message', (msg: ParentMsg) => {
           case 'resetStats':
             server.resetStats();
             stubEngine.resetHits();
+            stubEngine.resetAccountQuotas();
             epoch++;
             result = server.getConfig();
             break;
           case 'pushMo':
             result = await server.pushMo(msg.payload as never);
             break;
+          case 'kickSession': {
+            const p = msg.payload as { sessionId: string; mode?: 'graceful' | 'rst' };
+            result = server.kickSession(p.sessionId, p.mode ?? 'graceful');
+            epoch++;
+            break;
+          }
+          case 'kickAccount': {
+            const p = msg.payload as { account: string; mode?: 'graceful' | 'rst' };
+            result = server.kickAccount(p.account, p.mode ?? 'graceful');
+            epoch++;
+            break;
+          }
+          case 'setSessionBlackhole': {
+            const p = msg.payload as { sessionId: string; enabled: boolean };
+            result = server.setSessionBlackhole(p.sessionId, p.enabled);
+            epoch++;
+            break;
+          }
         }
         port.postMessage({
           type: 'rpcResult',

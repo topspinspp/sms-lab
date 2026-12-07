@@ -4,6 +4,7 @@ import type {
   ChannelDispatchMode,
   EncodingMode,
   LoadMode,
+  LoadStage,
   LoadTestConfig,
   LoadTestPlan,
   PacketCaptureMode,
@@ -17,6 +18,7 @@ import {
   ChevronDown,
   ChevronUp,
   Play,
+  Plus,
   Sparkles,
   Trash2,
   Upload,
@@ -24,6 +26,39 @@ import {
 import { api } from '../api/client.ts';
 import { PROTOCOL_META, ProtocolBadge } from '../components/StatusBadge.tsx';
 import { useToast } from '../components/Toast.tsx';
+
+const DEFAULT_STAGES: LoadStage[] = [
+  { label: '预热爬坡', durationSec: 5, startQps: 20, endQps: 100 },
+  { label: '稳态巡航', durationSec: 10, startQps: 100, endQps: 100 },
+  { label: '峰值冲刺', durationSec: 5, startQps: 100, endQps: 250 },
+  { label: '平滑降载', durationSec: 5, startQps: 250, endQps: 20 },
+];
+
+function parseCsvDataPool(raw: string): {
+  columns: string[];
+  rows: Array<Record<string, string>>;
+} {
+  const lines = raw
+    .replace(/^\uFEFF/, '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length < 2) return { columns: [], rows: [] };
+  const splitLine = (line: string) =>
+    line.split(',').map((c) => c.trim().replace(/^"(.*)"$/, '$1'));
+  const columns = splitLine(lines[0]).filter(Boolean);
+  if (columns.length === 0) return { columns: [], rows: [] };
+  const rows: Array<Record<string, string>> = [];
+  for (let i = 1; i < lines.length; i++) {
+    const cells = splitLine(lines[i]);
+    const row: Record<string, string> = {};
+    for (let c = 0; c < columns.length; c++) {
+      row[columns[c]] = cells[c] ?? '';
+    }
+    rows.push(row);
+  }
+  return { columns, rows };
+}
 
 function LoadProfilePreviewSvg({
   loadMode,
@@ -36,6 +71,7 @@ function LoadProfilePreviewSvg({
   burstPeakQps,
   burstCycleSec,
   burstPeakSec,
+  stages,
   durationSec,
 }: {
   loadMode: LoadMode;
@@ -48,6 +84,7 @@ function LoadProfilePreviewSvg({
   burstPeakQps: number;
   burstCycleSec: number;
   burstPeakSec: number;
+  stages?: LoadStage[];
   durationSec: number;
 }) {
   const w = 280;
@@ -56,7 +93,11 @@ function LoadProfilePreviewSvg({
   const padY = 12;
   const innerW = w - padX * 2;
   const innerH = h - padY * 2;
-  const totalSec = Math.max(4, durationSec || 20);
+  const stagesTotal =
+    loadMode === 'stages' && stages && stages.length > 0
+      ? stages.reduce((acc, st) => acc + Math.max(1, st.durationSec || 1), 0)
+      : 0;
+  const totalSec = Math.max(4, stagesTotal > 0 ? stagesTotal : durationSec || 20);
 
   const sampleAt = (sec: number): number => {
     switch (loadMode) {
@@ -68,6 +109,19 @@ function LoadProfilePreviewSvg({
         const c = Math.max(2, burstCycleSec);
         const p = Math.max(1, Math.min(c, burstPeakSec));
         return sec % c < p ? burstPeakQps : burstBaseQps;
+      }
+      case 'stages': {
+        if (!stages || stages.length === 0) return Math.max(1, targetQps);
+        let acc = 0;
+        for (const st of stages) {
+          const d = Math.max(1, st.durationSec || 1);
+          if (sec <= acc + d) {
+            const ratio = Math.min(1, Math.max(0, (sec - acc) / d));
+            return Math.max(1, st.startQps + (st.endQps - st.startQps) * ratio);
+          }
+          acc += d;
+        }
+        return Math.max(1, stages[stages.length - 1].endQps);
       }
       default:
         return Math.max(1, targetQps);
@@ -136,6 +190,11 @@ export interface LoadTestDraftState {
   phoneMode: PhoneMode;
   phonePrefix: string;
   phonePoolText: string;
+  csvText?: string;
+  stages?: LoadStage[];
+  probeEnabled?: boolean;
+  probeIntervalSec?: number;
+  probeContent?: string;
   enableReportTracking: boolean;
   drainTimeoutSec: number;
   normalizeCrlf: boolean;
@@ -158,6 +217,7 @@ export function LoadTestConfigPage({
   channels,
   templates,
   isRunning,
+  occupiedChannelIds = [],
   draft,
   onDraftChange,
   prefillConfig,
@@ -168,6 +228,7 @@ export function LoadTestConfigPage({
   channels: ChannelConfig[];
   templates: SmsTemplate[];
   isRunning: boolean;
+  occupiedChannelIds?: string[];
   draft?: LoadTestDraftState | null;
   onDraftChange?: (draft: LoadTestDraftState) => void;
   prefillConfig?: LoadTestConfig | null;
@@ -218,6 +279,13 @@ export function LoadTestConfigPage({
   const [phoneMode, setPhoneMode] = useState<PhoneMode>(draft?.phoneMode ?? 'sequence');
   const [phonePrefix, setPhonePrefix] = useState(draft?.phonePrefix ?? '1380013');
   const [phonePoolText, setPhonePoolText] = useState(draft?.phonePoolText ?? '');
+  const [csvText, setCsvText] = useState(
+    draft?.csvText ?? 'phone,user,code\n13800138001,张三,849201\n13800138002,李四,739104'
+  );
+  const [stages, setStages] = useState<LoadStage[]>(draft?.stages ?? DEFAULT_STAGES);
+  const [probeEnabled, setProbeEnabled] = useState(draft?.probeEnabled ?? false);
+  const [probeIntervalSec, setProbeIntervalSec] = useState(draft?.probeIntervalSec ?? 5);
+  const [probeContent, setProbeContent] = useState(draft?.probeContent ?? '');
   const [enableReportTracking, setEnableReportTracking] = useState(
     draft?.enableReportTracking ?? true
   );
@@ -285,6 +353,11 @@ export function LoadTestConfigPage({
       phoneMode,
       phonePrefix,
       phonePoolText,
+      csvText,
+      stages,
+      probeEnabled,
+      probeIntervalSec,
+      probeContent,
       enableReportTracking,
       drainTimeoutSec,
       normalizeCrlf,
@@ -330,6 +403,11 @@ export function LoadTestConfigPage({
     phoneMode,
     phonePrefix,
     phonePoolText,
+    csvText,
+    stages,
+    probeEnabled,
+    probeIntervalSec,
+    probeContent,
     enableReportTracking,
     drainTimeoutSec,
     normalizeCrlf,
@@ -380,6 +458,23 @@ export function LoadTestConfigPage({
     setPhoneMode(cfg.phoneMode);
     setPhonePrefix(cfg.phonePrefix);
     setPhonePoolText((cfg.phonePool ?? []).join('\n'));
+    if (cfg.stages && cfg.stages.length > 0) setStages(cfg.stages);
+    if (cfg.csvDataPool && cfg.csvDataPool.length > 0) {
+      const cols = Object.keys(cfg.csvDataPool[0]);
+      setCsvText(
+        [cols.join(','), ...cfg.csvDataPool.map((r) => cols.map((c) => r[c] ?? '').join(','))].join(
+          '\n'
+        )
+      );
+    }
+    if (cfg.probeConfig) {
+      setProbeEnabled(cfg.probeConfig.enabled);
+      setProbeIntervalSec(cfg.probeConfig.intervalSec);
+      setProbeContent(cfg.probeConfig.content ?? '');
+      if (cfg.probeConfig.enabled) setAdvancedOpen(true);
+    } else {
+      setProbeEnabled(false);
+    }
     setEnableReportTracking(cfg.enableReportTracking);
     setDrainTimeoutSec(cfg.drainTimeoutSec);
     setNormalizeCrlf(cfg.normalizeCrlf);
@@ -471,6 +566,8 @@ export function LoadTestConfigPage({
     : selectedChannels.length * Math.max(1, connectionsPerChannel);
   const totalWindowSlots = totalConnections * Math.max(1, windowSize);
   const parsedPool = parsePhonePool();
+  const parsedCsv = parseCsvDataPool(csvText);
+  const overlappingSelected = selectedChannels.filter((id) => occupiedChannelIds.includes(id));
 
   const buildConfig = (): LoadTestConfig | null => {
     const scenarios = Object.entries(weights)
@@ -489,6 +586,14 @@ export function LoadTestConfigPage({
       setError('自定义号码池模式下请导入或粘贴至少一个有效手机号');
       return null;
     }
+    if (phoneMode === 'csv' && parsedCsv.rows.length === 0) {
+      setError('多列 CSV 参数化模式下请提供表头与至少 1 行数据');
+      return null;
+    }
+    if (loadMode === 'stages' && stages.length === 0) {
+      setError('多阶段曲线模式下请至少添加 1 个压测阶段');
+      return null;
+    }
 
     return {
       name,
@@ -505,8 +610,12 @@ export function LoadTestConfigPage({
       burstPeakQps,
       burstCycleSec,
       burstPeakSec,
+      stages: loadMode === 'stages' ? stages : undefined,
       totalMessages,
-      durationSec,
+      durationSec:
+        loadMode === 'stages'
+          ? stages.reduce((acc, s) => acc + Math.max(1, s.durationSec || 1), 0)
+          : durationSec,
       connectionsPerChannel,
       useChannelConnections,
       channelDispatchMode,
@@ -525,6 +634,14 @@ export function LoadTestConfigPage({
       phoneMode,
       phonePrefix,
       phonePool: parsedPool,
+      csvDataPool: phoneMode === 'csv' ? parsedCsv.rows : undefined,
+      probeConfig: probeEnabled
+        ? {
+            enabled: true,
+            intervalSec: Math.max(2, Number(probeIntervalSec) || 5),
+            content: probeContent.trim() || undefined,
+          }
+        : undefined,
       scenarios,
       enableReportTracking,
       drainTimeoutSec,
@@ -581,6 +698,16 @@ export function LoadTestConfigPage({
   const handleImportPhoneFile = async (file: File) => {
     try {
       const text = await file.text();
+      if (phoneMode === 'csv') {
+        const res = parseCsvDataPool(text);
+        if (res.rows.length === 0) {
+          pushToast('error', '未在 CSV 文件中识别到有效表头和数据行');
+          return;
+        }
+        setCsvText(text.trim());
+        pushToast('success', `已导入 ${file.name}：${res.rows.length} 行，字段 ${res.columns.join(', ')}`);
+        return;
+      }
       const cleaned = text
         .split(/[\r\n,;]+/)
         .map((s) => s.trim())
@@ -762,6 +889,11 @@ export function LoadTestConfigPage({
                             已停用
                           </span>
                         )}
+                        {isEnabled && occupiedChannelIds.includes(ch.id) && (
+                          <span className="shrink-0 rounded bg-warn/15 px-1.5 py-0.5 text-[10px] font-medium text-warn">
+                            压测占用中
+                          </span>
+                        )}
                       </div>
                       <div className="mt-0.5 flex flex-wrap gap-3 text-xs text-ink-3 tabular-nums">
                         <span className="font-mono">
@@ -827,12 +959,13 @@ export function LoadTestConfigPage({
                 <label className="mb-1.5 block text-xs font-medium text-ink-2">
                   施压模式
                 </label>
-                <div className="grid h-9 grid-cols-4 rounded-[6px] border border-line bg-well p-0.5 text-xs">
+                <div className="grid h-9 grid-cols-5 rounded-[6px] border border-line bg-well p-0.5 text-xs">
                   {(
                     [
                       { id: 'constant', label: '恒定' },
                       { id: 'step', label: '阶梯' },
                       { id: 'burst', label: '脉冲' },
+                      { id: 'stages', label: '多阶段' },
                       { id: 'fixed_count', label: '总量' },
                     ] as const
                   ).map((m) => (
@@ -852,6 +985,121 @@ export function LoadTestConfigPage({
                 </div>
               </div>
             </div>
+
+            {loadMode === 'stages' && (
+              <div className="space-y-2.5 rounded-[8px] border border-line bg-bench/80 p-3.5 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-medium text-ink">
+                    自定义多阶段爬坡/稳态/降载曲线（总时长{' '}
+                    {stages.reduce((a, s) => a + Math.max(1, s.durationSec || 1), 0)}s）
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setStages(DEFAULT_STAGES)}
+                      className="rounded border border-line bg-panel px-2 py-0.5 text-[11px] text-ink-2 hover:border-brand hover:text-brand"
+                    >
+                      经典四段预设
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setStages((prev) => [
+                          ...prev,
+                          {
+                            label: `阶段 ${prev.length + 1}`,
+                            durationSec: 10,
+                            startQps: prev[prev.length - 1]?.endQps ?? 100,
+                            endQps: prev[prev.length - 1]?.endQps ?? 100,
+                          },
+                        ])
+                      }
+                      className="inline-flex items-center gap-1 rounded border border-brand/40 bg-brand/10 px-2 py-0.5 text-[11px] font-medium text-brand hover:bg-brand/15"
+                    >
+                      <Plus className="h-3 w-3" />
+                      <span>加阶段</span>
+                    </button>
+                  </div>
+                </div>
+                <div className="space-y-1.5">
+                  {stages.map((st, idx) => (
+                    <div
+                      key={idx}
+                      className="grid grid-cols-1 items-center gap-2 rounded-[5px] border border-line bg-panel p-2 sm:grid-cols-[1fr_95px_95px_95px_auto]"
+                    >
+                      <input
+                        value={st.label ?? ''}
+                        onChange={(e) =>
+                          setStages((prev) =>
+                            prev.map((item, i) =>
+                              i === idx ? { ...item, label: e.target.value } : item
+                            )
+                          )
+                        }
+                        placeholder={`阶段 ${idx + 1}`}
+                        className="h-7 rounded border border-line-strong bg-bench px-2 text-xs text-ink"
+                      />
+                      <div className="flex items-center gap-1">
+                        <span className="text-[11px] text-ink-3">秒</span>
+                        <input
+                          type="number"
+                          min={1}
+                          value={st.durationSec}
+                          onChange={(e) =>
+                            setStages((prev) =>
+                              prev.map((item, i) =>
+                                i === idx ? { ...item, durationSec: Math.max(1, Number(e.target.value) || 1) } : item
+                              )
+                            )
+                          }
+                          className="h-7 w-full rounded border border-line-strong bg-bench px-1.5 font-mono tabular-nums"
+                        />
+                      </div>
+                      <div className="flex items-center gap-1">
+                        <span className="text-[11px] text-ink-3">起</span>
+                        <input
+                          type="number"
+                          min={1}
+                          value={st.startQps}
+                          onChange={(e) =>
+                            setStages((prev) =>
+                              prev.map((item, i) =>
+                                i === idx ? { ...item, startQps: Math.max(1, Number(e.target.value) || 1) } : item
+                              )
+                            )
+                          }
+                          className="h-7 w-full rounded border border-line-strong bg-bench px-1.5 font-mono tabular-nums"
+                        />
+                      </div>
+                      <div className="flex items-center gap-1">
+                        <span className="text-[11px] text-ink-3">止</span>
+                        <input
+                          type="number"
+                          min={1}
+                          value={st.endQps}
+                          onChange={(e) =>
+                            setStages((prev) =>
+                              prev.map((item, i) =>
+                                i === idx ? { ...item, endQps: Math.max(1, Number(e.target.value) || 1) } : item
+                              )
+                            )
+                          }
+                          className="h-7 w-full rounded border border-line-strong bg-bench px-1.5 font-mono tabular-nums"
+                        />
+                      </div>
+                      <button
+                        type="button"
+                        disabled={stages.length <= 1}
+                        onClick={() => setStages((prev) => prev.filter((_, i) => i !== idx))}
+                        className="rounded p-1 text-ink-3 hover:bg-danger/10 hover:text-danger disabled:opacity-30"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
 
             <div className="grid grid-cols-2 gap-3 rounded-[8px] bg-bench/80 p-3.5 sm:grid-cols-4">
               {loadMode === 'fixed_count' ? (
@@ -1097,9 +1345,10 @@ export function LoadTestConfigPage({
                   <option value="sequence">顺序递增号段</option>
                   <option value="random">随机号段</option>
                   <option value="pool">自定义号码池 (粘贴或导入文件)</option>
+                  <option value="csv">多列 CSV 参数化数据池 (支持 &#123;变量&#125;)</option>
                 </select>
               </div>
-              {phoneMode !== 'pool' ? (
+              {phoneMode !== 'pool' && phoneMode !== 'csv' ? (
                 <div>
                   <label className="mb-1 block text-xs text-ink-2">号段前缀 (7位)</label>
                   <input
@@ -1111,7 +1360,16 @@ export function LoadTestConfigPage({
               ) : (
                 <div className="flex items-end justify-between gap-2 pb-0.5">
                   <span className="font-mono text-xs text-ink-2 tabular-nums">
-                    已识别有效号码：<strong className="text-brand">{parsedPool.length}</strong> 个
+                    {phoneMode === 'csv' ? (
+                      <>
+                        已解析 <strong className="text-brand">{parsedCsv.rows.length}</strong> 行 · 变量{' '}
+                        {parsedCsv.columns.map((c) => `{${c}}`).join(' ')}
+                      </>
+                    ) : (
+                      <>
+                        已识别有效号码：<strong className="text-brand">{parsedPool.length}</strong> 个
+                      </>
+                    )}
                   </span>
                   <input
                     ref={fileInputRef}
@@ -1144,6 +1402,24 @@ export function LoadTestConfigPage({
                 placeholder="每行或逗号分隔输入真实测试手机号，例如：&#10;13800138001&#10;13800138002"
                 className="w-full rounded-[6px] border border-line-strong bg-bench p-2.5 font-mono text-xs text-ink focus:border-brand focus:bg-panel focus:outline-none"
               />
+            )}
+
+            {phoneMode === 'csv' && (
+              <div className="space-y-1.5">
+                <textarea
+                  rows={4}
+                  value={csvText}
+                  onChange={(e) => setCsvText(e.target.value)}
+                  placeholder="首行为列名（推荐包含 phone 列），模板中可直接引用 {user}、{code} 等任意列变量"
+                  className="w-full rounded-[6px] border border-line-strong bg-bench p-2.5 font-mono text-xs text-ink focus:border-brand focus:bg-panel focus:outline-none"
+                />
+                <p className="text-[11px] text-ink-3">
+                  发压时每条短信按行轮询取值，短信模板中可直接写{' '}
+                  <code className="text-ink">{'{user}'}</code>、
+                  <code className="text-ink">{'{code}'}</code> 等列名占位符（与{' '}
+                  <code className="text-ink">{'{seq}/{rand6}/{time}/{phone}'}</code> 兼容）
+                </p>
+              </div>
             )}
 
             {/* Multi-Channel Traffic Dispatch Strategy */}
@@ -1335,7 +1611,7 @@ export function LoadTestConfigPage({
                 onClick={() => setAdvancedOpen((v) => !v)}
                 className="inline-flex items-center gap-1 rounded-[5px] border border-line bg-bench px-2.5 py-1 text-xs font-medium text-ink-2 hover:text-ink"
               >
-                <span>SLA 熔断与 Webhook</span>
+                <span>SLA 熔断、探针与 Webhook</span>
                 {advancedOpen ? (
                   <ChevronUp className="h-3.5 w-3.5" />
                 ) : (
@@ -1403,6 +1679,44 @@ export function LoadTestConfigPage({
                     </div>
                   </div>
                 )}
+
+                <div className="border-t border-line pt-3 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="flex cursor-pointer items-center gap-2 font-medium text-ink">
+                      <input
+                        type="checkbox"
+                        checked={probeEnabled}
+                        onChange={(e) => setProbeEnabled(e.target.checked)}
+                        className="accent-brand"
+                      />
+                      <span>开启高并发伴随正确性探针（端到端抽检无损还原与回执）</span>
+                    </label>
+                    {probeEnabled && (
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-ink-2">间隔</span>
+                        <input
+                          type="number"
+                          min={2}
+                          max={300}
+                          value={probeIntervalSec}
+                          onChange={(e) =>
+                            setProbeIntervalSec(Math.max(2, Number(e.target.value) || 5))
+                          }
+                          className="h-7 w-16 rounded border border-line-strong bg-panel px-2 font-mono tabular-nums"
+                        />
+                        <span className="text-ink-2">秒</span>
+                      </div>
+                    )}
+                  </div>
+                  {probeEnabled && (
+                    <input
+                      value={probeContent}
+                      onChange={(e) => setProbeContent(e.target.value)}
+                      placeholder="可选自定义探针短信内容（留空自动携带时间戳与 Emoji 校验）"
+                      className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2.5 text-xs text-ink"
+                    />
+                  )}
+                </div>
 
                 <div>
                   <label className="mb-1 block text-ink-2">
@@ -1533,7 +1847,9 @@ export function LoadTestConfigPage({
                 ? '阶梯增压'
                 : loadMode === 'burst'
                   ? '脉冲突发'
-                  : '固定总量'}
+                  : loadMode === 'stages'
+                    ? '多阶段曲线'
+                    : '固定总量'}
           </span>
         </div>
 
@@ -1550,6 +1866,7 @@ export function LoadTestConfigPage({
             burstPeakQps={burstPeakQps}
             burstCycleSec={burstCycleSec}
             burstPeakSec={burstPeakSec}
+            stages={stages}
             durationSec={durationSec}
           />
         </div>
@@ -1613,7 +1930,7 @@ export function LoadTestConfigPage({
             onClick={handleStart}
             disabled={
               submitting ||
-              isRunning ||
+              overlappingSelected.length > 0 ||
               selectedChannels.length === 0 ||
               activeScenariosCount === 0
             }
@@ -1621,19 +1938,27 @@ export function LoadTestConfigPage({
           >
             <Play className="h-4 w-4 fill-current" />
             <span>
-              {isRunning
-                ? '压测正在运行'
+              {overlappingSelected.length > 0
+                ? '所选通道正被压测占用'
                 : submitting
                   ? '正在握手建立连接...'
-                  : '启动压测'}
+                  : isRunning
+                    ? '并行启动新压测任务'
+                    : '启动压测'}
             </span>
           </button>
 
-          {!isRunning && (selectedChannels.length === 0 || activeScenariosCount === 0) && (
+          {overlappingSelected.length === 0 &&
+            (selectedChannels.length === 0 || activeScenariosCount === 0) && (
+              <p className="text-center text-xs text-warn">
+                {selectedChannels.length === 0
+                  ? '请先在步骤 1 勾选至少 1 个目标通道'
+                  : '请先在步骤 3 勾选至少 1 套短信场景'}
+              </p>
+            )}
+          {overlappingSelected.length > 0 && (
             <p className="text-center text-xs text-warn">
-              {selectedChannels.length === 0
-                ? '请先在步骤 1 勾选至少 1 个目标通道'
-                : '请先在步骤 3 勾选至少 1 套短信场景'}
+              取消勾选已占用通道后，可在空闲通道上并行启动第二路压测任务
             </p>
           )}
         </div>

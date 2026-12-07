@@ -75,3 +75,36 @@ export async function sendRunWebhookNotification(
     console.warn('[Webhook] Failed to notify webhook:', err);
   }
 }
+
+export async function sendStubAlertWebhook(
+  webhookUrl: string,
+  title: string,
+  lines: string[],
+  meta?: Record<string, unknown>
+): Promise<{ ok: boolean; error?: string }> {
+  const url = webhookUrl.trim();
+  if (!isValidWebhookUrl(url)) {
+    return { ok: false, error: '无效的 Webhook URL（仅支持 http/https）' };
+  }
+  const content = `[SMS-Lab 挡板异常告警] ${title}\n${lines.join('\n')}`;
+  const lower = url.toLowerCase();
+  let payload: unknown;
+  if (lower.includes('oapi.dingtalk.com') || lower.includes('qyapi.weixin.qq.com')) {
+    payload = { msgtype: 'text', text: { content } };
+  } else if (lower.includes('open.feishu.cn')) {
+    payload = { msg_type: 'text', content: { text: content } };
+  } else {
+    payload = { event: 'stub_alert', title, text: content, meta: meta ?? {}, timestamp: new Date().toISOString() };
+  }
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(5000),
+    });
+    return res.ok ? { ok: true } : { ok: false, error: `HTTP ${res.status}` };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}

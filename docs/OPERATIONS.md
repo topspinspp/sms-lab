@@ -1,4 +1,4 @@
-# SMS-Lab 运维手册 (`v1.3.2`)
+# SMS-Lab 运维手册 (`v1.4.0`)
 
 本文档面向平台管理员与测试运维人员，涵盖 SMS-Lab 的多核并发架构与有界资源模型（含 **发压/挡板双侧 Worker 线程隔离**、`DelayWheel` 时间轮与客户端抓包抽样）、Prometheus `/metrics` 监控与日常巡检、SQLite 数据库备份/迁移/容灾恢复、30,000+ PDU/s 高并发调优、安全基线、三大运营商协议错误码及故障排查 SOP。
 
@@ -49,7 +49,7 @@ curl -sf http://127.0.0.1:3100/api/health
 ```json
 {
   "ok": true,
-  "version": "1.3.2",
+  "version": "1.4.0",
   "mode": "full",
   "timestamp": "2026-12-01T10:00:00.000Z",
   "runningLoadTest": false,

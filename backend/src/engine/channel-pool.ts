@@ -384,6 +384,101 @@ export class ChannelPoolManager {
   }
 
   /**
+   * Zero-disconnect borrow: hands live authenticated persistent clients directly to a
+   * single-thread LoadRunner when windowSize is compatible so remote stub sees zero drop.
+   */
+  borrowClients(
+    channelId: string,
+    maxCount: number,
+    expectedWindowSize: number
+  ): ISmsClient[] {
+    const pool = this.pools.get(channelId);
+    if (!pool || pool.suspended) return [];
+    const poolWin = pool.config.windowSize || 32;
+    if (expectedWindowSize > 0 && expectedWindowSize !== poolWin) {
+      return [];
+    }
+    const borrowed: ISmsClient[] = [];
+    const remaining: ISmsClient[] = [];
+    for (const c of pool.clients) {
+      if (borrowed.length < maxCount && c.isConnected()) {
+        borrowed.push(c);
+      } else {
+        remaining.push(c);
+      }
+    }
+    if (borrowed.length === 0) return [];
+    pool.clients = remaining;
+    pool.suspended = true;
+    pool.state = 'suspended_for_load';
+    pool.updatedAt = new Date().toISOString();
+    this.scheduleEmit(true);
+    return borrowed;
+  }
+
+  /**
+   * Returns borrowed live clients back into the persistent pool after a load test completes,
+   * restoring default heartbeat/MO/packet handlers with zero TCP reconnection.
+   */
+  async returnClients(channelId: string, clients: ISmsClient[]): Promise<void> {
+    if (this.shuttingDown) {
+      await Promise.allSettled(clients.map((c) => c.disconnect()));
+      return;
+    }
+    const fresh = this.deps.db.getChannel(channelId);
+    const pool = this.pools.get(channelId);
+    if (!fresh || fresh.enabled === false || !fresh.keepConnected || !pool) {
+      if (pool) this.pools.delete(channelId);
+      await Promise.allSettled(clients.map((c) => c.disconnect()));
+      this.stopHealthTimerIfIdle();
+      this.scheduleEmit(true);
+      return;
+    }
+
+    const target = resolveTargetConns(fresh);
+    const kept: ISmsClient[] = [];
+    const excess: ISmsClient[] = [];
+    for (const c of clients) {
+      if (c.isConnected() && pool.clients.length + kept.length < target) {
+        c.onReport = undefined;
+        c.onPacket = (pkt) => this.deps.packetCapture.record(pkt);
+        c.onDeliver = (mo) => this.deps.mockManager.recordMoMessage(mo);
+        c.onClose = (err) => {
+          if (err?.message) pool.lastError = err.message;
+          pool.updatedAt = new Date().toISOString();
+          this.scheduleEmit();
+        };
+        kept.push(c);
+      } else {
+        excess.push(c);
+      }
+    }
+    if (excess.length > 0) {
+      await Promise.allSettled(excess.map((c) => c.disconnect()));
+    }
+    pool.clients.push(...kept);
+    pool.config = { ...fresh, keepConnected: true };
+    pool.signature = buildConfigSignature(fresh);
+    pool.suspended = false;
+    const connected = pool.clients.reduce((acc, c) => acc + (c.isConnected() ? 1 : 0), 0);
+    pool.state = connected >= target ? 'connected' : connected > 0 ? 'degraded' : 'connecting';
+    pool.updatedAt = new Date().toISOString();
+    this.ensureHealthTimer();
+    this.scheduleEmit(true);
+
+    // Top up any missing slots asynchronously if some sockets closed during load test
+    if (pool.clients.length < target) {
+      const missing = target - pool.clients.length;
+      const expectedEpoch = pool.epoch;
+      const extra: ISmsClient[] = [];
+      for (let i = 0; i < missing; i++) {
+        extra.push(this.createWiredClient(pool.config, pool));
+      }
+      void this.connectClientsInBatches(pool, extra, expectedEpoch);
+    }
+  }
+
+  /**
    * Temporarily releases idle persistent connections for channels entering a load test
    * so the load runner owns 100% of gateway connection slots cleanly.
    */

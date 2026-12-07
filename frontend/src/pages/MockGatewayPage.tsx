@@ -1,19 +1,24 @@
 import { useEffect, useState } from 'react';
 import type {
+  MoBatchJobStatus,
   MoMessageItem,
   MockGatewayConfig,
   MockInboxItem,
   ProtocolType,
   StubAccount,
+  StubAlertConfig,
   StubReportAction,
   StubRule,
+  StubSegmentFaultAction,
   StubSubmitAction,
   StubTelemetrySnapshot,
 } from '@sms-lab/shared';
 import {
+  Bell,
   BookOpen,
   ChevronDown,
   ChevronRight,
+  Download,
   Globe,
   Inbox,
   KeyRound,
@@ -23,12 +28,15 @@ import {
   Save,
   Send,
   SlidersHorizontal,
+  Square,
   Trash2,
+  Upload,
   Users,
+  VolumeX,
   X,
   Zap,
 } from 'lucide-react';
-import { api } from '../api/client.ts';
+import { api, downloadAuthenticated } from '../api/client.ts';
 import { PROTOCOL_META, ProtocolBadge } from '../components/StatusBadge.tsx';
 import { StubMonitorPanel } from '../components/StubMonitorPanel.tsx';
 import { useToast } from '../components/Toast.tsx';
@@ -38,7 +46,17 @@ const GATEWAY_ROLE_NAME: Record<ProtocolType, string> = {
   cmpp3: 'CMPP 3.0 挡板服务',
   sgip12: 'SGIP 1.2 挡板服务',
   smgp3: 'SMGP 3.0 挡板服务',
+  smpp34: 'SMPP 3.4 国际挡板',
+  http_gw: 'HTTP/Webhook 网关挡板',
 };
+
+const REALISTIC_REPORT_DIST = [
+  { stat: 'DELIVRD', weight: 92 },
+  { stat: 'UNDELIV', weight: 4 },
+  { stat: 'EXPIRED', weight: 2 },
+  { stat: 'REJECTD', weight: 1 },
+  { stat: 'DROP', weight: 1 },
+];
 
 const FAULT_PRESETS = [
   {
@@ -69,6 +87,15 @@ interface MockDraft {
   reportFailPct: number; // 0..100
   maxTps: number;
   sgipCallbackPoolSize: number;
+  serverHeartbeatEnabled: boolean;
+  serverHeartbeatIntervalSec: number;
+  serverHeartbeatMaxMissed: number;
+  blackholeMode: boolean;
+  reportTailDelayPct: number; // 0..100
+  reportTailDelayMs: number;
+  failSegmentIndex: number;
+  failSegmentAction: StubSegmentFaultAction;
+  useRealisticDist: boolean;
 }
 
 function buildDraftFromMock(m: MockGatewayConfig): MockDraft {
@@ -82,6 +109,15 @@ function buildDraftFromMock(m: MockGatewayConfig): MockDraft {
     reportFailPct: Math.round((m.reportFailRate ?? 0) * 100),
     maxTps: m.maxTps ?? 0,
     sgipCallbackPoolSize: m.sgipCallbackPoolSize ?? 1,
+    serverHeartbeatEnabled: Boolean(m.serverHeartbeatEnabled),
+    serverHeartbeatIntervalSec: Math.round((m.serverHeartbeatIntervalMs ?? 30000) / 1000),
+    serverHeartbeatMaxMissed: m.serverHeartbeatMaxMissed ?? 3,
+    blackholeMode: Boolean(m.blackholeMode),
+    reportTailDelayPct: Math.round((m.reportTailDelayPct ?? 0) * 100),
+    reportTailDelayMs: m.reportTailDelayMs ?? 2000,
+    failSegmentIndex: m.failSegmentIndex ?? 0,
+    failSegmentAction: m.failSegmentAction ?? 'none',
+    useRealisticDist: Array.isArray(m.reportStatDistribution) && m.reportStatDistribution.length > 0,
   };
 }
 
@@ -106,14 +142,44 @@ export function MockGatewayPage({
   const [expandedSessionsId, setExpandedSessionsId] = useState<string | null>(null);
   const [filterProto, setFilterProto] = useState<string>('all');
   const [inboxTab, setInboxTab] = useState<'mt' | 'mo'>('mt');
-  const [workspaceTab, setWorkspaceTab] = useState<'instances' | 'rules' | 'accounts'>('instances');
+  const [workspaceTab, setWorkspaceTab] = useState<'instances' | 'rules' | 'accounts' | 'alerts'>('instances');
+  const [expandedAdvId, setExpandedAdvId] = useState<string | null>(null);
   const [savingId, setSavingId] = useState<string | null>(null);
 
   const [moProto, setMoProto] = useState<ProtocolType>('cmpp2');
   const [moSrcPhone, setMoSrcPhone] = useState('13800138888');
   const [moDestId, setMoDestId] = useState('10690001');
   const [moContent, setMoContent] = useState('TD 退订确认回复');
+  const [moTargetAccount, setMoTargetAccount] = useState('');
+  const [moTargetSessionId, setMoTargetSessionId] = useState('');
   const [moPushing, setMoPushing] = useState(false);
+
+  // Batch MO generator
+  const [moBatchOpen, setMoBatchOpen] = useState(false);
+  const [moBatchCount, setMoBatchCount] = useState(50);
+  const [moBatchRate, setMoBatchRate] = useState(10);
+  const [moBatchPrefix, setMoBatchPrefix] = useState('1380013');
+  const [moBatchStatus, setMoBatchStatus] = useState<MoBatchJobStatus | null>(null);
+
+  // Stub anomaly webhook alert config
+  const [alertCfg, setAlertCfg] = useState<StubAlertConfig>({
+    enabled: false,
+    webhookUrl: '',
+    cooldownSec: 60,
+    maxErrorRatePct: 20,
+    maxBackpressureDrops: 100,
+    maxThrottlePerMin: 500,
+    alertOnSessionDrop: true,
+  });
+  const [alertSaving, setAlertSaving] = useState(false);
+  const [alertTesting, setAlertTesting] = useState(false);
+
+  // Bulk import dialog
+  const [importModal, setImportModal] = useState<{
+    kind: 'accounts' | 'rules';
+    format: 'json' | 'csv';
+    content: string;
+  } | null>(null);
 
   // Stub rules & SP accounts
   const [rules, setRules] = useState<StubRule[]>([]);
@@ -175,6 +241,8 @@ export function MockGatewayPage({
     account: string;
     password: string;
     maxConnections: number;
+    maxTps: number;
+    dailyQuota: number;
     allowedIpsText: string;
     sgipCallbackHost: string;
     sgipCallbackPort: string;
@@ -184,6 +252,8 @@ export function MockGatewayPage({
     account: '',
     password: '',
     maxConnections: 0,
+    maxTps: 0,
+    dailyQuota: 0,
     allowedIpsText: '',
     sgipCallbackHost: '',
     sgipCallbackPort: '',
@@ -192,9 +262,16 @@ export function MockGatewayPage({
 
   const loadStubGovernance = async () => {
     try {
-      const [r, a] = await Promise.all([api.listStubRules(), api.listStubAccounts()]);
+      const [r, a, alert, batch] = await Promise.all([
+        api.listStubRules(),
+        api.listStubAccounts(),
+        api.getStubAlertConfig().catch(() => null),
+        api.getMoBatchStatus().catch(() => null),
+      ]);
       setRules(r);
       setAccounts(a);
+      if (alert) setAlertCfg(alert);
+      if (batch) setMoBatchStatus(batch);
     } catch {
       // ignore transient error
     }
@@ -203,6 +280,17 @@ export function MockGatewayPage({
   useEffect(() => {
     loadStubGovernance();
   }, []);
+
+  useEffect(() => {
+    if (!moBatchStatus?.running) return;
+    const t = window.setInterval(() => {
+      api
+        .getMoBatchStatus()
+        .then((s) => setMoBatchStatus(s))
+        .catch(() => {});
+    }, 800);
+    return () => window.clearInterval(t);
+  }, [moBatchStatus?.running]);
 
   useEffect(() => {
     setDrafts((prev) => {
@@ -269,6 +357,15 @@ export function MockGatewayPage({
           reportDelayMs: Number.isFinite(d.reportDelayMs) ? d.reportDelayMs : 60,
           reportFailRate: Math.min(1, Math.max(0, (d.reportFailPct || 0) / 100)),
           maxTps: Number.isFinite(d.maxTps) ? d.maxTps : 0,
+          serverHeartbeatEnabled: d.serverHeartbeatEnabled,
+          serverHeartbeatIntervalMs: Math.max(3000, Math.round((d.serverHeartbeatIntervalSec || 30) * 1000)),
+          serverHeartbeatMaxMissed: Math.max(1, Math.min(20, Math.round(d.serverHeartbeatMaxMissed || 3))),
+          blackholeMode: d.blackholeMode,
+          reportTailDelayPct: Math.min(1, Math.max(0, (d.reportTailDelayPct || 0) / 100)),
+          reportTailDelayMs: Math.max(0, Math.round(d.reportTailDelayMs || 0)),
+          failSegmentIndex: Math.max(0, Math.round(d.failSegmentIndex || 0)),
+          failSegmentAction: d.failSegmentAction || 'none',
+          reportStatDistribution: d.useRealisticDist ? REALISTIC_REPORT_DIST : [],
           ...(m.protocol === 'sgip12'
             ? {
                 sgipCallbackPoolSize: Math.max(
@@ -470,6 +567,8 @@ export function MockGatewayPage({
         account: accountForm.account.trim(),
         password: accountForm.password,
         maxConnections: Math.max(0, Number(accountForm.maxConnections) || 0),
+        maxTps: Math.max(0, Number(accountForm.maxTps) || 0),
+        dailyQuota: Math.max(0, Number(accountForm.dailyQuota) || 0),
         allowedIps: accountForm.allowedIpsText
           .split(/[\s,;]+/)
           .map((s) => s.trim())
@@ -519,6 +618,8 @@ export function MockGatewayPage({
         srcPhone: moSrcPhone.trim(),
         destId: moDestId.trim() || '10690000',
         content: moContent,
+        targetAccount: moTargetAccount.trim() || undefined,
+        targetSessionId: moTargetSessionId.trim() || undefined,
       });
       setInboxTab('mo');
       pushToast(
@@ -530,6 +631,85 @@ export function MockGatewayPage({
       pushToast('error', err instanceof Error ? err.message : String(err));
     } finally {
       setMoPushing(false);
+    }
+  };
+
+  const handleStartMoBatch = async () => {
+    try {
+      const status = await api.startMoBatch({
+        idOrProtocol: moProto,
+        srcPhonePrefix: moBatchPrefix.trim() || '1380013',
+        destId: moDestId.trim() || '10690000',
+        content: moContent || '批量上行测试 #{seq}',
+        count: Math.max(1, Number(moBatchCount) || 50),
+        ratePerSec: Math.max(1, Number(moBatchRate) || 10),
+        targetAccount: moTargetAccount.trim() || undefined,
+        targetSessionId: moTargetSessionId.trim() || undefined,
+      });
+      setMoBatchStatus(status);
+      pushToast('success', `已启动批量 MO 推送任务（总计 ${status.total} 条，${status.ratePerSec}/s）`);
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleStopMoBatch = async () => {
+    try {
+      const status = await api.stopMoBatch();
+      setMoBatchStatus(status);
+      pushToast('info', '已停止批量 MO 推送任务');
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleSaveAlertConfig = async () => {
+    setAlertSaving(true);
+    try {
+      const saved = await api.saveStubAlertConfig(alertCfg);
+      setAlertCfg(saved);
+      pushToast('success', '挡板异常告警配置已保存');
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setAlertSaving(false);
+    }
+  };
+
+  const handleTestAlertWebhook = async () => {
+    setAlertTesting(true);
+    try {
+      const res = await api.testStubAlertWebhook(alertCfg.webhookUrl);
+      if (res.ok) {
+        pushToast('success', '告警测试消息已成功推送到 Webhook');
+      } else {
+        pushToast('error', res.error || 'Webhook 测试发送失败');
+      }
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setAlertTesting(false);
+    }
+  };
+
+  const handleBulkImport = async () => {
+    if (!importModal || !importModal.content.trim()) {
+      pushToast('error', '请粘贴 JSON 或 CSV 内容');
+      return;
+    }
+    try {
+      const res =
+        importModal.kind === 'accounts'
+          ? await api.importStubAccounts({ format: importModal.format, content: importModal.content })
+          : await api.importStubRules({ format: importModal.format, content: importModal.content });
+      pushToast(
+        res.failed > 0 ? 'info' : 'success',
+        `导入完成：成功 ${res.imported} 条${res.failed > 0 ? `，跳过 ${res.failed} 条` : ''}`
+      );
+      setImportModal(null);
+      await loadStubGovernance();
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -696,8 +876,140 @@ export function MockGatewayPage({
             <KeyRound className="h-3.5 w-3.5" />
             <span>SP 鉴权账号 ({accounts.length})</span>
           </button>
+          <button
+            type="button"
+            onClick={() => setWorkspaceTab('alerts')}
+            className={`inline-flex items-center gap-1.5 rounded-[4px] px-3 py-1.5 font-medium transition-colors ${
+              workspaceTab === 'alerts'
+                ? 'bg-panel text-ink shadow-xs'
+                : 'text-ink-2 hover:text-ink'
+            }`}
+          >
+            <Bell className="h-3.5 w-3.5" />
+            <span>异常告警 {alertCfg.enabled ? '(ON)' : ''}</span>
+          </button>
         </div>
       </section>
+
+      {workspaceTab === 'alerts' && (
+        <section className="rounded-[10px] border border-line bg-panel p-5 shadow-panel space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold text-ink">
+                挡板异常 Webhook 告警（钉钉 / 企业微信 / 飞书 / 通用 JSON）
+              </h2>
+              <p className="text-xs text-ink-3">
+                当拒收失败率超限、TCP 写缓冲背压丢包突增、限速流控飙升或外部客户端全部断连时自动推送告警，内置冷却防风暴机制
+              </p>
+            </div>
+            <label className="inline-flex items-center gap-2 text-xs font-medium text-ink">
+              <input
+                type="checkbox"
+                checked={alertCfg.enabled}
+                onChange={(e) => setAlertCfg((p) => ({ ...p, enabled: e.target.checked }))}
+                className="rounded border-line-strong"
+              />
+              <span>启用自动告警推送</span>
+            </label>
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 rounded-[8px] border border-line bg-bench p-4 text-xs sm:grid-cols-2 lg:grid-cols-3">
+            <div className="sm:col-span-2 lg:col-span-3">
+              <label className="mb-1 block text-ink-2">Webhook 回调地址</label>
+              <input
+                value={alertCfg.webhookUrl}
+                onChange={(e) => setAlertCfg((p) => ({ ...p, webhookUrl: e.target.value }))}
+                placeholder="https://oapi.dingtalk.com/robot/send?access_token=... 或飞书/企微 Webhook"
+                className="h-9 w-full rounded-[5px] border border-line-strong bg-panel px-3 font-mono text-ink"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-ink-2">拒收/失败率告警阈值 (%)</label>
+              <input
+                type="number"
+                min={0}
+                max={100}
+                value={alertCfg.maxErrorRatePct}
+                onChange={(e) =>
+                  setAlertCfg((p) => ({ ...p, maxErrorRatePct: Number(e.target.value) || 0 }))
+                }
+                className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2.5 font-mono text-ink tabular-nums"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-ink-2">背压丢包突增阈值 (包/秒)</label>
+              <input
+                type="number"
+                min={0}
+                value={alertCfg.maxBackpressureDrops}
+                onChange={(e) =>
+                  setAlertCfg((p) => ({ ...p, maxBackpressureDrops: Number(e.target.value) || 0 }))
+                }
+                className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2.5 font-mono text-ink tabular-nums"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-ink-2">限速流控告警阈值 (次/分)</label>
+              <input
+                type="number"
+                min={0}
+                value={alertCfg.maxThrottlePerMin}
+                onChange={(e) =>
+                  setAlertCfg((p) => ({ ...p, maxThrottlePerMin: Number(e.target.value) || 0 }))
+                }
+                className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2.5 font-mono text-ink tabular-nums"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-ink-2">同类告警冷却时间 (秒)</label>
+              <input
+                type="number"
+                min={10}
+                max={3600}
+                value={alertCfg.cooldownSec}
+                onChange={(e) =>
+                  setAlertCfg((p) => ({ ...p, cooldownSec: Math.max(10, Number(e.target.value) || 60) }))
+                }
+                className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2.5 font-mono text-ink tabular-nums"
+              />
+            </div>
+            <div className="flex items-end">
+              <label className="inline-flex h-8 items-center gap-2 text-ink">
+                <input
+                  type="checkbox"
+                  checked={alertCfg.alertOnSessionDrop}
+                  onChange={(e) =>
+                    setAlertCfg((p) => ({ ...p, alertOnSessionDrop: e.target.checked }))
+                  }
+                  className="rounded border-line-strong"
+                />
+                <span>外部客户端全部断连 (N→0) 时告警</span>
+              </label>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <button
+              type="button"
+              disabled={alertTesting || !alertCfg.webhookUrl.trim()}
+              onClick={handleTestAlertWebhook}
+              className="inline-flex h-8 items-center gap-1.5 rounded-[5px] border border-line-strong bg-bench px-3 text-xs font-medium text-ink-2 hover:border-brand hover:text-brand disabled:opacity-50"
+            >
+              <Send className="h-3.5 w-3.5" />
+              <span>{alertTesting ? '测试发送中...' : '发送测试告警'}</span>
+            </button>
+            <button
+              type="button"
+              disabled={alertSaving}
+              onClick={handleSaveAlertConfig}
+              className="inline-flex h-8 items-center gap-1.5 rounded-[5px] bg-brand px-4 text-xs font-semibold text-white hover:bg-brand-hover disabled:opacity-50"
+            >
+              <Save className="h-3.5 w-3.5" />
+              <span>{alertSaving ? '保存中...' : '保存告警策略'}</span>
+            </button>
+          </div>
+        </section>
+      )}
 
       {workspaceTab === 'rules' && (
         <section className="rounded-[10px] border border-line bg-panel p-5 shadow-panel space-y-4">
@@ -739,6 +1051,34 @@ export function MockGatewayPage({
                 className="rounded-[4px] border border-line bg-bench px-2.5 py-1 text-ink-2 hover:border-brand hover:text-brand"
               >
                 静默丢弃回执
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  downloadAuthenticated('/api/stub/rules/export?format=json', 'sms-lab-stub-rules.json')
+                }
+                className="inline-flex items-center gap-1 rounded-[4px] border border-line-strong bg-panel px-2 py-1 text-ink-2 hover:border-brand hover:text-brand"
+              >
+                <Download className="h-3 w-3" />
+                <span>导出JSON</span>
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  downloadAuthenticated('/api/stub/rules/export?format=csv', 'sms-lab-stub-rules.csv')
+                }
+                className="inline-flex items-center gap-1 rounded-[4px] border border-line-strong bg-panel px-2 py-1 text-ink-2 hover:border-brand hover:text-brand"
+              >
+                <Download className="h-3 w-3" />
+                <span>CSV</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setImportModal({ kind: 'rules', format: 'json', content: '' })}
+                className="inline-flex items-center gap-1 rounded-[4px] border border-brand/40 bg-brand/10 px-2 py-1 font-medium text-brand hover:bg-brand/15"
+              >
+                <Upload className="h-3 w-3" />
+                <span>批量导入</span>
               </button>
               <button
                 type="button"
@@ -1013,16 +1353,54 @@ export function MockGatewayPage({
 
       {workspaceTab === 'accounts' && (
         <section className="rounded-[10px] border border-line bg-panel p-5 shadow-panel space-y-4">
-          <div>
-            <h2 className="text-sm font-semibold text-ink">
-              外部压测端 SP 鉴权账号、IP 白名单与 SGIP 多回调路由
-            </h2>
-            <p className="text-xs text-ink-3">
-              当网关开启「严格鉴权」时，仅允许此处已启用的账号通过 CMPP/SGIP/SMGP MD5 或密码校验，并校验来源 IP 与单账号并发连接上限
-            </p>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold text-ink">
+                外部压测端 SP 鉴权账号、IP 白名单与 SGIP 多回调路由
+              </h2>
+              <p className="text-xs text-ink-3">
+                支持单账号独立 TPS 限速、日配额限制、最大并发连接与来源 IP 白名单，同时支持 JSON/CSV 批量导入导出
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5 text-xs">
+              <button
+                type="button"
+                onClick={() =>
+                  downloadAuthenticated(
+                    '/api/stub/accounts/export?format=json',
+                    'sms-lab-stub-accounts.json'
+                  )
+                }
+                className="inline-flex items-center gap-1 rounded-[4px] border border-line-strong bg-bench px-2.5 py-1 text-ink-2 hover:border-brand hover:text-brand"
+              >
+                <Download className="h-3 w-3" />
+                <span>导出 JSON</span>
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  downloadAuthenticated(
+                    '/api/stub/accounts/export?format=csv',
+                    'sms-lab-stub-accounts.csv'
+                  )
+                }
+                className="inline-flex items-center gap-1 rounded-[4px] border border-line-strong bg-bench px-2.5 py-1 text-ink-2 hover:border-brand hover:text-brand"
+              >
+                <Download className="h-3 w-3" />
+                <span>导出 CSV</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setImportModal({ kind: 'accounts', format: 'json', content: '' })}
+                className="inline-flex items-center gap-1 rounded-[4px] border border-brand/40 bg-brand/10 px-2.5 py-1 font-medium text-brand hover:bg-brand/15"
+              >
+                <Upload className="h-3 w-3" />
+                <span>批量导入</span>
+              </button>
+            </div>
           </div>
 
-          <div className="grid grid-cols-1 gap-3 rounded-[8px] border border-line bg-bench p-4 text-xs sm:grid-cols-2 lg:grid-cols-4">
+          <div className="grid grid-cols-1 gap-3 rounded-[8px] border border-line bg-bench p-4 text-xs sm:grid-cols-2 lg:grid-cols-5">
             <div>
               <label className="mb-1 block text-ink-2">SP 登录账号</label>
               <input
@@ -1064,6 +1442,30 @@ export function MockGatewayPage({
                 value={accountForm.maxConnections}
                 onChange={(e) =>
                   setAccountForm((p) => ({ ...p, maxConnections: Number(e.target.value) }))
+                }
+                className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2.5 font-mono text-ink tabular-nums"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-ink-2">账号限速 TPS (0=不限)</label>
+              <input
+                type="number"
+                min={0}
+                value={accountForm.maxTps}
+                onChange={(e) =>
+                  setAccountForm((p) => ({ ...p, maxTps: Number(e.target.value) }))
+                }
+                className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2.5 font-mono text-ink tabular-nums"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-ink-2">账号日配额 (0=不限)</label>
+              <input
+                type="number"
+                min={0}
+                value={accountForm.dailyQuota}
+                onChange={(e) =>
+                  setAccountForm((p) => ({ ...p, dailyQuota: Number(e.target.value) }))
                 }
                 className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2.5 font-mono text-ink tabular-nums"
               />
@@ -1121,6 +1523,7 @@ export function MockGatewayPage({
                   <th className="px-2 py-2.5 font-medium">作用域</th>
                   <th className="px-2 py-2.5 font-medium">密钥</th>
                   <th className="px-2 py-2.5 font-medium">最大连接</th>
+                  <th className="px-2 py-2.5 font-medium">TPS / 日配额</th>
                   <th className="px-2 py-2.5 font-medium">IP 白名单</th>
                   <th className="px-2 py-2.5 font-medium">SGIP 回调路由</th>
                   <th className="py-2.5 pl-2 pr-4 text-right font-medium">状态 / 操作</th>
@@ -1143,6 +1546,10 @@ export function MockGatewayPage({
                       <td className="px-2 py-2.5 font-mono text-ink-2">{a.password}</td>
                       <td className="px-2 py-2.5 font-mono text-ink-2 tabular-nums">
                         {a.maxConnections > 0 ? a.maxConnections : '不限'}
+                      </td>
+                      <td className="px-2 py-2.5 font-mono text-ink-2 tabular-nums">
+                        {a.maxTps && a.maxTps > 0 ? `${a.maxTps}/s` : '不限'} /{' '}
+                        {a.dailyQuota && a.dailyQuota > 0 ? a.dailyQuota : '不限'}
                       </td>
                       <td className="px-2 py-2.5 font-mono text-ink-2">
                         {a.allowedIps.length > 0 ? a.allowedIps.join(', ') : '全部 IP'}
@@ -1326,6 +1733,27 @@ export function MockGatewayPage({
                       <Users className="h-3 w-3" />
                       <span>客户端会话 ({m.activeSessions})</span>
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => saveConfig(m, { blackholeMode: !m.blackholeMode })}
+                      className={`inline-flex items-center gap-1 rounded-[4px] border px-2 py-0.5 font-medium transition-colors ${
+                        m.blackholeMode
+                          ? 'border-warn bg-warn/20 text-warn'
+                          : 'border-line bg-bench text-ink-2 hover:border-warn hover:text-warn'
+                      }`}
+                      title="实例级黑洞静音：接收报文但不回复任何响应/回执，用于验证客户端超时重连"
+                    >
+                      <VolumeX className="h-3 w-3" />
+                      <span>{m.blackholeMode ? '黑洞静音 ON' : '黑洞静音'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setExpandedAdvId(expandedAdvId === id ? null : id)}
+                      className="inline-flex items-center gap-1 rounded-[4px] border border-line bg-bench px-2 py-0.5 font-medium text-ink-2 hover:border-brand hover:text-brand"
+                    >
+                      <SlidersHorizontal className="h-3 w-3" />
+                      <span>{expandedAdvId === id ? '收起高级混沌' : '心跳/分布/分片故障'}</span>
+                    </button>
                     <span className="ml-auto font-mono text-ink-3 tabular-nums">
                       入站 {m.inboundSubmitTps ?? 0}/s · 回执 {m.outboundReportTps ?? 0}/s
                     </span>
@@ -1490,6 +1918,131 @@ export function MockGatewayPage({
                     )}
                   </div>
 
+                  {/* Advanced Chaos, Server Heartbeat, Report Distribution & Segment Fault */}
+                  {expandedAdvId === id && (
+                    <div className="space-y-3 rounded-[6px] border border-line bg-bench/80 p-3 text-xs">
+                      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                        <label className="flex items-center gap-2 text-ink">
+                          <input
+                            type="checkbox"
+                            checked={d.serverHeartbeatEnabled}
+                            onChange={(e) =>
+                              patchDraft(m, { serverHeartbeatEnabled: e.target.checked })
+                            }
+                            className="rounded border-line-strong"
+                          />
+                          <span>开启服务端主动心跳探活</span>
+                        </label>
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-ink-2 whitespace-nowrap">心跳间隔(s)</span>
+                          <input
+                            type="number"
+                            min={3}
+                            max={300}
+                            value={d.serverHeartbeatIntervalSec}
+                            onChange={(e) =>
+                              patchDraft(m, {
+                                serverHeartbeatIntervalSec: Math.max(3, Number(e.target.value) || 30),
+                              })
+                            }
+                            className="h-7 w-20 rounded-[4px] border border-line-strong bg-panel px-2 font-mono tabular-nums"
+                          />
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-ink-2 whitespace-nowrap">失联次数踢断</span>
+                          <input
+                            type="number"
+                            min={1}
+                            max={20}
+                            value={d.serverHeartbeatMaxMissed}
+                            onChange={(e) =>
+                              patchDraft(m, {
+                                serverHeartbeatMaxMissed: Math.max(1, Number(e.target.value) || 3),
+                              })
+                            }
+                            className="h-7 w-16 rounded-[4px] border border-line-strong bg-panel px-2 font-mono tabular-nums"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 gap-2.5 border-t border-line/70 pt-2.5 sm:grid-cols-3">
+                        <label className="flex items-center gap-2 text-ink">
+                          <input
+                            type="checkbox"
+                            checked={d.useRealisticDist}
+                            onChange={(e) => patchDraft(m, { useRealisticDist: e.target.checked })}
+                            className="rounded border-line-strong"
+                          />
+                          <span>真实回执矩阵 (92% DELIVRD / 4% UNDELIV / 2% EXPIRED / 1% REJECTD / 1% 丢弃)</span>
+                        </label>
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-ink-2 whitespace-nowrap">长尾延迟占比(%)</span>
+                          <input
+                            type="number"
+                            min={0}
+                            max={100}
+                            value={d.reportTailDelayPct}
+                            onChange={(e) =>
+                              patchDraft(m, {
+                                reportTailDelayPct: Math.min(100, Math.max(0, Number(e.target.value) || 0)),
+                              })
+                            }
+                            className="h-7 w-16 rounded-[4px] border border-line-strong bg-panel px-2 font-mono tabular-nums"
+                          />
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-ink-2 whitespace-nowrap">长尾耗时(ms)</span>
+                          <input
+                            type="number"
+                            min={0}
+                            max={60000}
+                            value={d.reportTailDelayMs}
+                            onChange={(e) =>
+                              patchDraft(m, {
+                                reportTailDelayMs: Math.max(0, Number(e.target.value) || 0),
+                              })
+                            }
+                            className="h-7 w-24 rounded-[4px] border border-line-strong bg-panel px-2 font-mono tabular-nums"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-3 border-t border-line/70 pt-2.5">
+                        <span className="font-medium text-ink">长短信分片故障注入:</span>
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-ink-2">第 N 片 (0=关闭)</span>
+                          <input
+                            type="number"
+                            min={0}
+                            max={20}
+                            value={d.failSegmentIndex}
+                            onChange={(e) =>
+                              patchDraft(m, {
+                                failSegmentIndex: Math.max(0, Number(e.target.value) || 0),
+                              })
+                            }
+                            className="h-7 w-16 rounded-[4px] border border-line-strong bg-panel px-2 font-mono tabular-nums"
+                          />
+                        </div>
+                        <select
+                          value={d.failSegmentAction}
+                          onChange={(e) =>
+                            patchDraft(m, {
+                              failSegmentAction: e.target.value as StubSegmentFaultAction,
+                            })
+                          }
+                          className="h-7 rounded-[4px] border border-line-strong bg-panel px-2 text-xs text-ink"
+                        >
+                          <option value="none">无动作</option>
+                          <option value="reject">拒收该分片 (Submit Error)</option>
+                          <option value="timeout">该分片超时不回包</option>
+                          <option value="report_fail">该分片回执失败</option>
+                          <option value="report_drop">丢弃该分片回执</option>
+                        </select>
+                      </div>
+                    </div>
+                  )}
+
                   {/* Combined Footer */}
                   <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line/70 pt-3">
                     <div className="flex flex-wrap items-center gap-2">
@@ -1553,7 +2106,7 @@ export function MockGatewayPage({
           </div>
         </div>
 
-        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-[130px_160px_150px_minmax(0,1fr)_auto]">
+        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-[130px_140px_130px_140px_minmax(0,1fr)_auto]">
           <select
             value={moProto}
             onChange={(e) => setMoProto(e.target.value as ProtocolType)}
@@ -1563,6 +2116,8 @@ export function MockGatewayPage({
             <option value="cmpp3">CMPP 3.0</option>
             <option value="sgip12">SGIP 1.2</option>
             <option value="smgp3">SMGP 3.0</option>
+            <option value="smpp34">SMPP 3.4</option>
+            <option value="http_gw">HTTP 网关</option>
           </select>
           <input
             value={moSrcPhone}
@@ -1577,21 +2132,106 @@ export function MockGatewayPage({
             className="h-9 rounded-[6px] border border-line-strong bg-panel px-2.5 font-mono text-xs text-ink tabular-nums"
           />
           <input
+            value={moTargetAccount}
+            onChange={(e) => setMoTargetAccount(e.target.value)}
+            placeholder="定向 SP 账号(可选)"
+            className="h-9 rounded-[6px] border border-line-strong bg-panel px-2.5 font-mono text-xs text-ink"
+          />
+          <input
             value={moContent}
             onChange={(e) => setMoContent(e.target.value)}
             placeholder="输入上行回复内容..."
             className="h-9 rounded-[6px] border border-line-strong bg-panel px-3 text-xs text-ink"
           />
-          <button
-            type="button"
-            onClick={handlePushMo}
-            disabled={moPushing}
-            className="inline-flex h-9 items-center justify-center gap-1.5 rounded-[6px] bg-brand px-4 text-xs font-semibold text-white hover:bg-brand-hover disabled:opacity-50"
-          >
-            <Send className="h-3.5 w-3.5" />
-            <span>{moPushing ? '推送中...' : '推送上行 MO'}</span>
-          </button>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={handlePushMo}
+              disabled={moPushing}
+              className="inline-flex h-9 items-center justify-center gap-1.5 rounded-[6px] bg-brand px-3.5 text-xs font-semibold text-white hover:bg-brand-hover disabled:opacity-50"
+            >
+              <Send className="h-3.5 w-3.5" />
+              <span>{moPushing ? '推送中...' : '推送上行 MO'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setMoBatchOpen((v) => !v)}
+              className={`h-9 rounded-[6px] border px-2.5 text-xs font-medium ${
+                moBatchOpen || moBatchStatus?.running
+                  ? 'border-brand bg-brand/10 text-brand'
+                  : 'border-line-strong bg-bench text-ink-2 hover:text-ink'
+              }`}
+            >
+              批量压测
+            </button>
+          </div>
         </div>
+
+        {(moBatchOpen || moBatchStatus?.running) && (
+          <div className="flex flex-wrap items-center gap-2.5 rounded-[6px] border border-line bg-bench p-3 text-xs">
+            <span className="font-medium text-ink">批量 MO 发生器:</span>
+            <div className="flex items-center gap-1">
+              <span className="text-ink-2">前缀</span>
+              <input
+                value={moBatchPrefix}
+                onChange={(e) => setMoBatchPrefix(e.target.value)}
+                className="h-7 w-24 rounded border border-line-strong bg-panel px-2 font-mono"
+              />
+            </div>
+            <div className="flex items-center gap-1">
+              <span className="text-ink-2">总条数</span>
+              <input
+                type="number"
+                min={1}
+                max={50000}
+                value={moBatchCount}
+                onChange={(e) => setMoBatchCount(Number(e.target.value))}
+                className="h-7 w-20 rounded border border-line-strong bg-panel px-2 font-mono tabular-nums"
+              />
+            </div>
+            <div className="flex items-center gap-1">
+              <span className="text-ink-2">速率/s</span>
+              <input
+                type="number"
+                min={1}
+                max={2000}
+                value={moBatchRate}
+                onChange={(e) => setMoBatchRate(Number(e.target.value))}
+                className="h-7 w-16 rounded border border-line-strong bg-panel px-2 font-mono tabular-nums"
+              />
+            </div>
+            <input
+              value={moTargetSessionId}
+              onChange={(e) => setMoTargetSessionId(e.target.value)}
+              placeholder="定向 SessionId(可选)"
+              className="h-7 w-36 rounded border border-line-strong bg-panel px-2 font-mono"
+            />
+            {moBatchStatus?.running ? (
+              <button
+                type="button"
+                onClick={handleStopMoBatch}
+                className="inline-flex h-7 items-center gap-1 rounded bg-danger px-3 font-medium text-white hover:opacity-90"
+              >
+                <Square className="h-3 w-3" />
+                <span>停止 ({moBatchStatus.sent}/{moBatchStatus.total})</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={handleStartMoBatch}
+                className="inline-flex h-7 items-center gap-1 rounded bg-brand px-3 font-medium text-white hover:bg-brand-hover"
+              >
+                <Send className="h-3 w-3" />
+                <span>启动批量推送</span>
+              </button>
+            )}
+            {moBatchStatus && !moBatchStatus.running && moBatchStatus.total > 0 && (
+              <span className="font-mono text-[11px] text-ink-3">
+                最近完成: 成功 {moBatchStatus.sent} / 失败 {moBatchStatus.failed}
+              </span>
+            )}
+          </div>
+        )}
       </section>
 
       {/* Mock Inbox (MT + MO Tabs) */}
@@ -1636,6 +2276,8 @@ export function MockGatewayPage({
               <option value="cmpp3">CMPP 3.0</option>
               <option value="sgip12">SGIP 1.2</option>
               <option value="smgp3">SMGP 3.0</option>
+              <option value="smpp34">SMPP 3.4</option>
+              <option value="http_gw">HTTP 网关</option>
             </select>
             <button
               onClick={async () => {
@@ -1802,6 +2444,37 @@ export function MockGatewayPage({
               </button>
             </div>
             <div className="space-y-3 p-5 text-xs">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-ink-3">快速预设：</span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setNewInstForm((p) => ({
+                      ...p,
+                      protocol: 'smpp34',
+                      name: '国际 SMPP 3.4 挡板',
+                      port: 2775,
+                    }))
+                  }
+                  className="rounded border border-line bg-bench px-2 py-0.5 text-[11px] text-ink-2 hover:border-brand hover:text-brand"
+                >
+                  SMPP 3.4 (:2775)
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setNewInstForm((p) => ({
+                      ...p,
+                      protocol: 'http_gw',
+                      name: 'HTTP/HTTPS 短信网关挡板',
+                      port: 8088,
+                    }))
+                  }
+                  className="rounded border border-line bg-bench px-2 py-0.5 text-[11px] text-ink-2 hover:border-brand hover:text-brand"
+                >
+                  HTTP 网关 (:8088)
+                </button>
+              </div>
               <div>
                 <label className="mb-1 block text-ink-2">挡板名称</label>
                 <input
@@ -1827,6 +2500,8 @@ export function MockGatewayPage({
                     <option value="cmpp3">CMPP 3.0</option>
                     <option value="sgip12">SGIP 1.2</option>
                     <option value="smgp3">SMGP 3.0</option>
+                    <option value="smpp34">SMPP 3.4 (国际)</option>
+                    <option value="http_gw">HTTP 网关 (JSON API)</option>
                   </select>
                 </div>
                 <div>
@@ -1921,6 +2596,76 @@ export function MockGatewayPage({
                 className="h-8 rounded-[5px] bg-brand px-4 text-xs font-semibold text-white hover:bg-brand-hover"
               >
                 创建并启动
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Bulk JSON/CSV Import Modal */}
+      {importModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[1px]">
+          <div className="w-full max-w-lg rounded-[10px] border border-line bg-panel shadow-2xl">
+            <div className="flex items-center justify-between border-b border-line px-5 py-3.5">
+              <h2 className="text-sm font-semibold text-ink">
+                批量导入{importModal.kind === 'accounts' ? ' SP 鉴权账号' : '挡板响应规则'}
+              </h2>
+              <button
+                type="button"
+                onClick={() => setImportModal(null)}
+                className="rounded-[5px] p-1 text-ink-3 hover:bg-well hover:text-ink"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="space-y-3 p-5 text-xs">
+              <div className="flex items-center gap-2">
+                <span className="text-ink-2">格式：</span>
+                {(['json', 'csv'] as const).map((fmt) => (
+                  <button
+                    key={fmt}
+                    type="button"
+                    onClick={() => setImportModal((p) => (p ? { ...p, format: fmt } : null))}
+                    className={`rounded border px-2.5 py-1 font-mono uppercase ${
+                      importModal.format === fmt
+                        ? 'border-brand bg-brand text-white'
+                        : 'border-line bg-bench text-ink-2'
+                    }`}
+                  >
+                    {fmt}
+                  </button>
+                ))}
+              </div>
+              <textarea
+                rows={8}
+                value={importModal.content}
+                onChange={(e) =>
+                  setImportModal((p) => (p ? { ...p, content: e.target.value } : null))
+                }
+                placeholder={
+                  importModal.format === 'json'
+                    ? '粘贴导出的 JSON 数组...'
+                    : importModal.kind === 'accounts'
+                      ? 'instanceId,account,password,maxConnections,maxTps,dailyQuota,enabled\n*,sp_01,secret1,10,500,100000,true'
+                      : 'name,instanceId,priority,enabled,phonePattern,submitAction,reportAction\n黑名单,*,10,true,13800002*,accept,fail'
+                }
+                className="w-full rounded-[6px] border border-line-strong bg-bench p-3 font-mono text-[11px] text-ink"
+              />
+            </div>
+            <div className="flex justify-end gap-2 border-t border-line bg-bench px-5 py-3">
+              <button
+                type="button"
+                onClick={() => setImportModal(null)}
+                className="h-8 rounded-[5px] border border-line-strong bg-panel px-3 text-xs text-ink-2"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={handleBulkImport}
+                className="h-8 rounded-[5px] bg-brand px-4 text-xs font-semibold text-white hover:bg-brand-hover"
+              >
+                执行批量导入
               </button>
             </div>
           </div>

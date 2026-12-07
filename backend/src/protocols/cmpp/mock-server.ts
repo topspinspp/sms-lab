@@ -7,6 +7,7 @@ import {
   type MockGatewayConfig,
   type MockInboxItem,
   type StubAccount,
+  type StubAccountRuntimeStats,
   type StubSessionInfo,
   type UdhMode,
 } from '@sms-lab/shared';
@@ -47,6 +48,20 @@ export interface MockInboxHandler {
 interface InternalSessionMeta extends Omit<StubSessionInfo, 'lastActiveAt'> {
   lastActiveMs: number;
   matchedAccount?: StubAccount;
+  blackhole?: boolean;
+  missedHeartbeats?: number;
+}
+
+interface AccountCounter {
+  received: number;
+  accepted: number;
+  failed: number;
+  throttled: number;
+  reportsSent: number;
+  prevReceived: number;
+  inboundTps: number;
+  dailyUsed: number;
+  errorCodeCounts: Record<string, number>;
 }
 
 export class CmppMockServer {
@@ -59,9 +74,11 @@ export class CmppMockServer {
   private readonly seqGen = new SequenceGenerator();
   private readonly wheel = new DelayWheel(10, 4096, 250_000);
   private tpsTimer: NodeJS.Timeout | null = null;
+  private heartbeatTimer: NodeJS.Timeout | null = null;
   private prevReceived = 0;
   private prevReports = 0;
   private readonly errorCounts = new Map<string, number>();
+  private readonly accountCounters = new Map<string, AccountCounter>();
   private rateWindowStartMs = Date.now();
   private rateWindowCount = 0;
   private handler: MockInboxHandler;
@@ -97,12 +114,69 @@ export class CmppMockServer {
     return this.config.id ?? `mock-${this.version}`;
   }
 
+  private getOrCreateAccCounter(account: string): AccountCounter {
+    const key = account || 'anonymous';
+    let c = this.accountCounters.get(key);
+    if (!c) {
+      c = {
+        received: 0,
+        accepted: 0,
+        failed: 0,
+        throttled: 0,
+        reportsSent: 0,
+        prevReceived: 0,
+        inboundTps: 0,
+        dailyUsed: 0,
+        errorCodeCounts: {},
+      };
+      this.accountCounters.set(key, c);
+    }
+    return c;
+  }
+
   getConfig(): MockGatewayConfig {
+    const accountStats: Record<string, StubAccountRuntimeStats> = {};
+    const activeByAcc = new Map<string, number>();
+    for (const s of this.sessions.values()) {
+      const k = s.account || 'anonymous';
+      activeByAcc.set(k, (activeByAcc.get(k) ?? 0) + 1);
+    }
+    for (const [acc, c] of this.accountCounters) {
+      accountStats[acc] = {
+        account: acc,
+        received: c.received,
+        accepted: c.accepted,
+        failed: c.failed,
+        throttled: c.throttled,
+        reportsSent: c.reportsSent,
+        activeSessions: activeByAcc.get(acc) ?? 0,
+        inboundTps: c.inboundTps,
+        dailyUsed: c.dailyUsed,
+        errorCodeCounts: { ...c.errorCodeCounts },
+      };
+    }
+    for (const [acc, cnt] of activeByAcc) {
+      if (!accountStats[acc]) {
+        accountStats[acc] = {
+          account: acc,
+          received: 0,
+          accepted: 0,
+          failed: 0,
+          throttled: 0,
+          reportsSent: 0,
+          activeSessions: cnt,
+          inboundTps: 0,
+          dailyUsed: 0,
+          errorCodeCounts: {},
+        };
+      }
+    }
     return {
       ...this.config,
       id: this.instanceId,
       activeSessions: this.sockets.size,
       errorCodeCounts: Object.fromEntries(this.errorCounts),
+      accountStats,
       sessions: Array.from(this.sessions.values()).map(
         ({ matchedAccount: _m, lastActiveMs, ...rest }) => ({
           ...rest,
@@ -114,6 +188,7 @@ export class CmppMockServer {
 
   updateConfig(patch: Partial<MockGatewayConfig>): MockGatewayConfig {
     this.config = { ...this.config, ...patch };
+    this.syncServerHeartbeatTimer();
     return this.getConfig();
   }
 
@@ -129,15 +204,95 @@ export class CmppMockServer {
     this.prevReceived = 0;
     this.prevReports = 0;
     this.errorCounts.clear();
+    this.accountCounters.clear();
     for (const s of this.sessions.values()) {
       s.receivedCount = 0;
       s.failedCount = 0;
+      s.throttledCount = 0;
+      s.reportsSentCount = 0;
     }
   }
 
-  private recordErrorCode(code: number | string): void {
+  kickSession(sessionId: string, mode: 'graceful' | 'rst' = 'graceful'): boolean {
+    for (const [sock, sess] of this.sessions) {
+      if (sess.sessionId === sessionId) {
+        this.terminateSocket(sock, mode);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  kickAccount(account: string, mode: 'graceful' | 'rst' = 'graceful'): number {
+    let count = 0;
+    for (const [sock, sess] of Array.from(this.sessions.entries())) {
+      if (sess.account === account) {
+        this.terminateSocket(sock, mode);
+        count++;
+      }
+    }
+    return count;
+  }
+
+  setSessionBlackhole(sessionId: string, enabled: boolean): boolean {
+    for (const sess of this.sessions.values()) {
+      if (sess.sessionId === sessionId) {
+        sess.blackhole = enabled;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private terminateSocket(sock: net.Socket, mode: 'graceful' | 'rst'): void {
+    if (sock.destroyed) return;
+    if (mode === 'rst') {
+      if (typeof sock.resetAndDestroy === 'function') {
+        sock.resetAndDestroy();
+      } else {
+        sock.destroy();
+      }
+    } else {
+      try {
+        this.sendFrame(sock, encodeCmppEmptyBody(CMPP_CMD.TERMINATE, this.seqGen.next()));
+        sock.end();
+      } catch {
+        sock.destroy();
+      }
+    }
+  }
+
+  private syncServerHeartbeatTimer(): void {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+    if (!this.config.running || !this.config.serverHeartbeatEnabled) return;
+    const interval = Math.max(3000, this.config.serverHeartbeatIntervalMs ?? 30_000);
+    const maxMissed = Math.max(1, this.config.serverHeartbeatMaxMissed ?? 3);
+    this.heartbeatTimer = setInterval(() => {
+      for (const [sock, sess] of Array.from(this.sessions.entries())) {
+        if (!sess.authenticated || sock.destroyed) continue;
+        const missed = sess.missedHeartbeats ?? 0;
+        if (missed >= maxMissed) {
+          this.recordErrorCode('HEARTBEAT_TIMEOUT', sess.account);
+          this.terminateSocket(sock, 'graceful');
+          continue;
+        }
+        sess.missedHeartbeats = missed + 1;
+        this.sendFrame(sock, encodeCmppEmptyBody(CMPP_CMD.ACTIVE_TEST, this.seqGen.next()));
+      }
+    }, interval);
+    this.heartbeatTimer.unref?.();
+  }
+
+  private recordErrorCode(code: number | string, account?: string): void {
     const k = String(code);
     this.errorCounts.set(k, (this.errorCounts.get(k) ?? 0) + 1);
+    if (account) {
+      const c = this.getOrCreateAccCounter(account);
+      c.errorCodeCounts[k] = (c.errorCodeCounts[k] ?? 0) + 1;
+    }
   }
 
   async start(): Promise<void> {
@@ -165,8 +320,13 @@ export class CmppMockServer {
           this.config.outboundReportTps = Math.max(0, this.config.totalReportsSent - this.prevReports);
           this.prevReceived = this.config.totalReceived;
           this.prevReports = this.config.totalReportsSent;
+          for (const c of this.accountCounters.values()) {
+            c.inboundTps = Math.max(0, c.received - c.prevReceived);
+            c.prevReceived = c.received;
+          }
         }, 1000);
         this.tpsTimer.unref();
+        this.syncServerHeartbeatTimer();
         resolve();
       });
     });
@@ -176,6 +336,10 @@ export class CmppMockServer {
     if (this.tpsTimer) {
       clearInterval(this.tpsTimer);
       this.tpsTimer = null;
+    }
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
     }
     this.config.inboundSubmitTps = 0;
     this.config.outboundReportTps = 0;
@@ -346,6 +510,10 @@ export class CmppMockServer {
       }
 
       case CMPP_CMD.SUBMIT: {
+        if (this.config.blackholeMode || session?.blackhole) {
+          this.config.totalDropped = (this.config.totalDropped ?? 0) + 1;
+          return;
+        }
         const perf = Boolean(this.config.performanceMode);
         const fullSub = perf ? null : decodeCmppSubmit(frame, this.version);
         const fastSub = fullSub ? null : decodeCmppSubmitFast(frame, this.version);
@@ -369,16 +537,26 @@ export class CmppMockServer {
             this.version
           );
           this.sendFrame(socket, rejectResp);
-          this.recordErrorCode(10);
+          this.recordErrorCode(10, session?.account);
           return;
         }
 
+        const accName = session?.account ?? '';
+        const accCounter = this.getOrCreateAccCounter(accName);
         this.config.totalReceived++;
         if (session) session.receivedCount++;
+        accCounter.received++;
 
-        const throttled = !this.checkRateLimit();
+        const instanceThrottled = !this.checkRateLimit();
+        const quotaRes = this.stubEngine
+          ? this.stubEngine.checkAccountRateAndQuota(this.instanceId, this.version, accName)
+          : { allowed: true, dailyUsed: accCounter.received };
+        accCounter.dailyUsed = quotaRes.dailyUsed;
+        const throttled = instanceThrottled || !quotaRes.allowed;
         if (throttled) {
           this.config.totalThrottled = (this.config.totalThrottled ?? 0) + 1;
+          if (session) session.throttledCount = (session.throttledCount ?? 0) + 1;
+          accCounter.throttled++;
         }
 
         const phones = destTerminalIds.length > 0 ? destTerminalIds : [''];
@@ -399,16 +577,31 @@ export class CmppMockServer {
             }
           : undefined;
 
+        let segIdx: number | undefined = fullSub?.pkNumber;
+        let segTotal: number | undefined = fullSub?.pkTotal;
+        if ((this.config.failSegmentIndex ?? 0) > 0 && tpUdhi === 1 && !segIdx) {
+          const rawBytes = new Uint8Array(
+            frame.subarray(fastSub!.contentOffset, fastSub!.contentOffset + fastSub!.contentLength)
+          );
+          const u = parseUdh(rawBytes);
+          if (u) {
+            segIdx = u.seq;
+            segTotal = u.total;
+          }
+        }
+
         const decision = this.stubEngine
           ? this.stubEngine.evaluateSubmit({
               instanceId: this.instanceId,
               protocol: this.version,
               config: this.config,
               phones,
-              account: session?.account ?? '',
+              account: accName,
               throttled,
               defaultThrottleCode: 8,
               defaultReportErrorCode: 5,
+              segmentIndex: segIdx,
+              totalSegments: segTotal,
               getContent,
             })
           : {
@@ -425,7 +618,8 @@ export class CmppMockServer {
           this.config.totalDropped = (this.config.totalDropped ?? 0) + 1;
           this.config.totalFailed++;
           if (session) session.failedCount++;
-          this.recordErrorCode('TIMEOUT_DROP');
+          accCounter.failed++;
+          this.recordErrorCode('TIMEOUT_DROP', accName);
           return;
         }
 
@@ -443,7 +637,13 @@ export class CmppMockServer {
         if (resultCode !== 0) {
           this.config.totalFailed++;
           if (session) session.failedCount++;
-          this.recordErrorCode(resultCode);
+          accCounter.failed++;
+          this.recordErrorCode(
+            quotaRes.reason === 'account_quota' ? 'ACCOUNT_QUOTA' : resultCode,
+            accName
+          );
+        } else {
+          accCounter.accepted++;
         }
 
         const msgId = generateCmppMsgId(this.version === 'cmpp3' ? 3 : 2);
@@ -527,6 +727,8 @@ export class CmppMockServer {
                   );
                   if (this.tryWriteFrame(socket, deliver)) {
                     this.config.totalReportsSent++;
+                    if (session) session.reportsSentCount = (session.reportsSentCount ?? 0) + 1;
+                    accCounter.reportsSent++;
                   }
                 },
                 rptDelay,
@@ -542,7 +744,13 @@ export class CmppMockServer {
       }
 
       case CMPP_CMD.ACTIVE_TEST: {
+        if (this.config.blackholeMode || session?.blackhole) return;
         this.sendFrame(socket, encodeCmppActiveTestResp(header.sequenceId, 0));
+        break;
+      }
+
+      case CMPP_CMD.ACTIVE_TEST_RESP: {
+        if (session) session.missedHeartbeats = 0;
         break;
       }
 
@@ -567,10 +775,26 @@ export class CmppMockServer {
     content: string;
     encodingMode?: EncodingMode;
     udhMode?: UdhMode;
+    targetAccount?: string;
+    targetSessionId?: string;
   }): number {
-    const targetSocket = Array.from(this.sockets).find((s) => !s.destroyed);
+    let targetSocket: net.Socket | undefined;
+    for (const [sock, sess] of this.sessions) {
+      if (sock.destroyed) continue;
+      if (params.targetSessionId && sess.sessionId === params.targetSessionId) {
+        targetSocket = sock;
+        break;
+      }
+      if (params.targetAccount && sess.account === params.targetAccount) {
+        targetSocket = sock;
+        break;
+      }
+    }
+    if (!targetSocket && !params.targetAccount && !params.targetSessionId) {
+      targetSocket = Array.from(this.sockets).find((s) => !s.destroyed);
+    }
     if (!targetSocket) {
-      throw new Error(`${this.version.toUpperCase()} Mock 网关当前无活动客户端连接`);
+      throw new Error(`${this.version.toUpperCase()} Mock 网关未找到匹配的活动客户端连接`);
     }
     const refNum = Math.floor(1 + Math.random() * 250);
     const split = prepareSmsSegments(params.content, {

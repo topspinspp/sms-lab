@@ -20,9 +20,68 @@ import {
   exportRunAsJson,
 } from './report-exporter.js';
 
-const ProtocolSchema = z.enum(['cmpp2', 'cmpp3', 'sgip12', 'smgp3']);
+const ProtocolSchema = z.enum(['cmpp2', 'cmpp3', 'sgip12', 'smgp3', 'smpp34', 'http_gw']);
 const EncodingSchema = z.enum(['auto', 'ucs2', 'gbk', 'gb18030', 'ascii']);
 const UdhSchema = z.enum(['6byte', '7byte']);
+
+function neutralizeCsvCell(val: unknown): string {
+  const s = val === undefined || val === null ? '' : String(val);
+  const safe = /^[=+\-@\t\r]/.test(s) ? `'${s}` : s;
+  if (/[",\r\n]/.test(safe)) {
+    return `"${safe.replace(/"/g, '""')}"`;
+  }
+  return safe;
+}
+
+function parseCsvText(raw: string): Array<Record<string, string>> {
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let field = '';
+  let inQuotes = false;
+  const text = raw.replace(/^\uFEFF/, '');
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') {
+          field += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        field += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ',') {
+      row.push(field.trim());
+      field = '';
+    } else if (ch === '\r') {
+      continue;
+    } else if (ch === '\n') {
+      row.push(field.trim());
+      if (row.some((cell) => cell.length > 0)) rows.push(row);
+      row = [];
+      field = '';
+    } else {
+      field += ch;
+    }
+  }
+  row.push(field.trim());
+  if (row.some((cell) => cell.length > 0)) rows.push(row);
+  if (rows.length < 2) return [];
+  const headers = rows[0].map((h) => h.trim());
+  const out: Array<Record<string, string>> = [];
+  for (let r = 1; r < rows.length; r++) {
+    const obj: Record<string, string> = {};
+    for (let c = 0; c < headers.length; c++) {
+      if (headers[c]) obj[headers[c]] = rows[r][c] ?? '';
+    }
+    out.push(obj);
+  }
+  return out;
+}
 
 const ChannelSchema = z.object({
   id: z.string().min(1).optional(),
@@ -37,6 +96,9 @@ const ChannelSchema = z.object({
   nodeId: z.number().int().nonnegative().default(3000000001),
   sgipCallbackHost: z.string().default('127.0.0.1'),
   sgipCallbackPort: z.number().int().min(0).max(65535).default(8802),
+  smppSystemType: z.string().max(16).optional(),
+  httpSendPath: z.string().max(200).optional(),
+  httpCallbackUrl: z.string().max(500).optional(),
   windowSize: z.number().int().min(1).max(2048).default(32),
   connections: z.number().int().min(1).max(200).default(2),
   enabled: z.boolean().default(true),
@@ -72,7 +134,7 @@ const LoadTestSchema = z.object({
     .array(z.string().min(1))
     .min(1)
     .transform((arr) => Array.from(new Set(arr))),
-  loadMode: z.enum(['constant', 'step', 'burst', 'fixed_count']).default('constant'),
+  loadMode: z.enum(['constant', 'step', 'burst', 'fixed_count', 'stages']).default('constant'),
   targetQps: z.number().min(1).max(100000).default(50),
   stepStartQps: z.number().min(1).default(10),
   stepIncrementQps: z.number().min(1).default(20),
@@ -82,6 +144,17 @@ const LoadTestSchema = z.object({
   burstPeakQps: z.number().min(1).default(200),
   burstCycleSec: z.number().min(2).default(20),
   burstPeakSec: z.number().min(1).default(5),
+  stages: z
+    .array(
+      z.object({
+        durationSec: z.number().min(1).max(86400),
+        startQps: z.number().min(1).max(100000),
+        endQps: z.number().min(1).max(100000),
+        label: z.string().max(60).optional(),
+      })
+    )
+    .max(50)
+    .optional(),
   totalMessages: z.number().int().min(1).default(1000),
   durationSec: z.number().int().min(1).max(86400).default(20),
   connectionsPerChannel: z.number().int().min(1).max(200).default(2),
@@ -91,9 +164,18 @@ const LoadTestSchema = z.object({
   windowSize: z.number().int().min(1).max(2048).default(64),
   encodingMode: EncodingSchema.default('auto'),
   udhMode: UdhSchema.default('6byte'),
-  phoneMode: z.enum(['sequence', 'random', 'pool']).default('sequence'),
+  phoneMode: z.enum(['sequence', 'random', 'pool', 'csv']).default('sequence'),
   phonePrefix: z.string().default('1380013'),
   phonePool: z.array(z.string()).default([]),
+  csvDataPool: z.array(z.record(z.string(), z.string())).max(50000).optional(),
+  probeConfig: z
+    .object({
+      enabled: z.boolean().default(false),
+      intervalSec: z.number().min(2).max(600).default(5),
+      phone: z.string().max(32).optional(),
+      content: z.string().max(1000).optional(),
+    })
+    .optional(),
   scenarios: z
     .array(
       z.object({
@@ -633,12 +715,14 @@ export function createApiRouter(deps: {
   });
 
   // Load Tests Control
-  router.get('/load-tests/active', (_req, res) => {
-    res.json(deps.loadRunner.getActiveState());
+  router.get('/load-tests/active', (req, res) => {
+    const runId = typeof req.query.runId === 'string' && req.query.runId ? req.query.runId : undefined;
+    res.json(deps.loadRunner.getActiveState({ runId }));
   });
 
-  router.get('/load-tests/active/failures', (_req, res) => {
-    res.json(deps.loadRunner.getActiveFailures());
+  router.get('/load-tests/active/failures', (req, res) => {
+    const runId = typeof req.query.runId === 'string' && req.query.runId ? req.query.runId : undefined;
+    res.json(deps.loadRunner.getActiveFailures(runId));
   });
 
   router.post('/load-tests/start', async (req, res) => {
@@ -655,20 +739,27 @@ export function createApiRouter(deps: {
     }
   });
 
-  router.post('/load-tests/stop', async (_req, res) => {
-    await deps.loadRunner.stopRun();
+  router.post('/load-tests/stop', async (req, res) => {
+    const runId =
+      typeof req.body?.runId === 'string' && req.body.runId.trim()
+        ? req.body.runId.trim()
+        : undefined;
+    await deps.loadRunner.stopRun(runId);
     res.json({ ok: true });
   });
 
   router.post('/load-tests/qps', (req, res) => {
-    const schema = z.object({ targetQps: z.number().min(1).max(100000) });
+    const schema = z.object({
+      targetQps: z.number().min(1).max(100000),
+      runId: z.string().min(1).optional(),
+    });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.flatten() });
       return;
     }
     try {
-      res.json(deps.loadRunner.updateRunningQps(parsed.data.targetQps));
+      res.json(deps.loadRunner.updateRunningQps(parsed.data.targetQps, parsed.data.runId));
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
     }
@@ -756,6 +847,20 @@ export function createApiRouter(deps: {
     res.json(cfg);
   });
 
+  const ReportDistributionItemSchema = z.object({
+    stat: z.string().min(1).max(10),
+    weight: z.number().min(0).max(10000),
+    errCode: z.number().int().min(0).max(255).optional(),
+  });
+
+  const SegmentFaultActionSchema = z.enum([
+    'none',
+    'reject',
+    'timeout',
+    'report_fail',
+    'report_drop',
+  ]);
+
   const StubInstancePatchSchema = z.object({
     name: z.string().min(1).optional(),
     host: z.string().min(1).optional(),
@@ -777,6 +882,15 @@ export function createApiRouter(deps: {
     sgipCallbackPort: z.number().int().min(0).max(65535).optional(),
     sgipCallbackPoolSize: z.number().int().min(1).max(16).optional(),
     maxWriteBufferBytes: z.number().int().min(0).max(134217728).optional(),
+    serverHeartbeatEnabled: z.boolean().optional(),
+    serverHeartbeatIntervalMs: z.number().int().min(3000).max(300000).optional(),
+    serverHeartbeatMaxMissed: z.number().int().min(1).max(20).optional(),
+    blackholeMode: z.boolean().optional(),
+    reportStatDistribution: z.array(ReportDistributionItemSchema).max(20).optional(),
+    reportTailDelayPct: z.number().min(0).max(1).optional(),
+    reportTailDelayMs: z.number().int().min(0).max(60000).optional(),
+    failSegmentIndex: z.number().int().min(0).max(100).optional(),
+    failSegmentAction: SegmentFaultActionSchema.optional(),
   });
 
   router.put('/mock/:protocol', async (req, res) => {
@@ -828,6 +942,15 @@ export function createApiRouter(deps: {
       sgipCallbackPort: z.number().int().min(0).max(65535).optional(),
       sgipCallbackPoolSize: z.number().int().min(1).max(16).optional(),
       maxWriteBufferBytes: z.number().int().min(0).max(134217728).optional(),
+      serverHeartbeatEnabled: z.boolean().optional(),
+      serverHeartbeatIntervalMs: z.number().int().min(3000).max(300000).optional(),
+      serverHeartbeatMaxMissed: z.number().int().min(1).max(20).optional(),
+      blackholeMode: z.boolean().optional(),
+      reportStatDistribution: z.array(ReportDistributionItemSchema).max(20).optional(),
+      reportTailDelayPct: z.number().min(0).max(1).optional(),
+      reportTailDelayMs: z.number().int().min(0).max(60000).optional(),
+      failSegmentIndex: z.number().int().min(0).max(100).optional(),
+      failSegmentAction: SegmentFaultActionSchema.optional(),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
@@ -891,6 +1014,58 @@ export function createApiRouter(deps: {
     res.json({ ok: true });
   });
 
+  // Session-level Ops & Chaos Injection
+  router.post('/stub/instances/:id/sessions/:sessionId/kick', async (req, res) => {
+    const mode = req.body?.mode === 'rst' ? 'rst' : 'graceful';
+    try {
+      const ok = await deps.mockManager.kickSession(req.params.id, req.params.sessionId, mode);
+      recordAudit(req, 'stub.session.kick', `${req.params.id}/${req.params.sessionId}`, { mode, ok });
+      res.json({ ok });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  router.post('/stub/instances/:id/sessions/:sessionId/blackhole', async (req, res) => {
+    const parsed = z.object({ enabled: z.boolean() }).safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.flatten() });
+      return;
+    }
+    try {
+      const ok = await deps.mockManager.setSessionBlackhole(
+        req.params.id,
+        req.params.sessionId,
+        parsed.data.enabled
+      );
+      recordAudit(req, 'stub.session.blackhole', `${req.params.id}/${req.params.sessionId}`, {
+        enabled: parsed.data.enabled,
+        ok,
+      });
+      res.json({ ok, enabled: parsed.data.enabled });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  router.post('/stub/instances/:id/accounts/:account/kick', async (req, res) => {
+    const mode = req.body?.mode === 'rst' ? 'rst' : 'graceful';
+    try {
+      const kickedCount = await deps.mockManager.kickAccount(
+        req.params.id,
+        req.params.account,
+        mode
+      );
+      recordAudit(req, 'stub.account.kick', `${req.params.id}/${req.params.account}`, {
+        mode,
+        kickedCount,
+      });
+      res.json({ ok: true, kickedCount });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
   router.post('/stub/reset-stats', (_req, res) => {
     deps.mockManager.resetStats();
     res.json({ ok: true });
@@ -929,6 +1104,104 @@ export function createApiRouter(deps: {
     res.json(deps.mockManager.getTelemetry(windowSec));
   });
 
+  router.get('/stub/telemetry/history', (req, res) => {
+    const range = String(req.query.range ?? '').toLowerCase();
+    let hours = 24;
+    if (range === '6h') hours = 6;
+    else if (range === '24h') hours = 24;
+    else if (range === '7d') hours = 168;
+    else if (req.query.hours !== undefined) {
+      const h = Number(req.query.hours);
+      if (Number.isFinite(h) && h > 0) hours = Math.min(168, h);
+    }
+    res.json(deps.mockManager.getTelemetryHistory(hours));
+  });
+
+  const StubAlertConfigSchema = z.object({
+    enabled: z.boolean().default(false),
+    webhookUrl: z
+      .string()
+      .max(1000)
+      .default('')
+      .refine(
+        (v) => {
+          if (!v || !v.trim()) return true;
+          try {
+            const p = new URL(v.trim());
+            return p.protocol === 'http:' || p.protocol === 'https:';
+          } catch {
+            return false;
+          }
+        },
+        { message: 'Webhook 地址必须是合法的 http:// 或 https:// URL' }
+      ),
+    cooldownSec: z.number().int().min(10).max(3600).default(60),
+    maxErrorRatePct: z.number().min(0).max(100).default(20),
+    maxBackpressureDrops: z.number().int().min(0).max(1000000).default(100),
+    maxThrottlePerMin: z.number().int().min(0).max(10000000).default(500),
+    alertOnSessionDrop: z.boolean().default(true),
+  });
+
+  router.get('/stub/alert-config', (_req, res) => {
+    res.json(deps.mockManager.getAlertConfig());
+  });
+
+  router.put('/stub/alert-config', (req, res) => {
+    const parsed = StubAlertConfigSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.flatten() });
+      return;
+    }
+    const saved = deps.mockManager.saveAlertConfig(parsed.data);
+    recordAudit(req, 'stub.alert_config.update', 'global', { enabled: saved.enabled });
+    res.json(saved);
+  });
+
+  router.post('/stub/alert-config/test', async (req, res) => {
+    const url = typeof req.body?.webhookUrl === 'string' ? req.body.webhookUrl : undefined;
+    const result = await deps.mockManager.testAlertWebhook(url);
+    res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  // Batch MO Generator
+  router.get('/stub/mo-batch/status', (_req, res) => {
+    res.json(deps.mockManager.getMoBatchStatus());
+  });
+
+  router.post('/stub/mo-batch/start', (req, res) => {
+    const schema = z.object({
+      idOrProtocol: z.string().min(1),
+      srcPhonePrefix: z.string().default('1380013'),
+      destId: z.string().min(1).default('10690000'),
+      content: z.string().min(1).max(16000),
+      count: z.number().int().min(1).max(50000).default(50),
+      ratePerSec: z.number().int().min(1).max(2000).default(10),
+      targetAccount: z.string().max(64).optional(),
+      targetSessionId: z.string().max(128).optional(),
+      encodingMode: EncodingSchema.default('auto'),
+      udhMode: UdhSchema.default('6byte'),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.flatten() });
+      return;
+    }
+    try {
+      const status = deps.mockManager.startMoBatch(parsed.data);
+      recordAudit(req, 'stub.mo_batch.start', parsed.data.idOrProtocol, {
+        count: parsed.data.count,
+        ratePerSec: parsed.data.ratePerSec,
+      });
+      res.status(201).json(status);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  router.post('/stub/mo-batch/stop', (_req, res) => {
+    res.json(deps.mockManager.stopMoBatch());
+  });
+
   const StubAccountSchema = z.object({
     id: z.string().min(1).optional(),
     instanceId: z.string().min(1).default('*'),
@@ -936,6 +1209,8 @@ export function createApiRouter(deps: {
     password: z.string().max(64).default(''),
     spId: z.string().max(32).optional(),
     maxConnections: z.number().int().min(0).max(512).default(0),
+    maxTps: z.number().int().min(0).max(1000000).default(0),
+    dailyQuota: z.number().int().min(0).max(1000000000).default(0),
     allowedIps: z.array(z.string().min(1)).default([]),
     sgipCallbackHost: z.string().optional(),
     sgipCallbackPort: z.number().int().min(0).max(65535).optional(),
@@ -945,6 +1220,111 @@ export function createApiRouter(deps: {
 
   router.get('/stub/accounts', (_req, res) => {
     res.json(deps.mockManager.listAccounts());
+  });
+
+  router.get('/stub/accounts/export', (req, res) => {
+    const format = String(req.query.format ?? 'json').toLowerCase() === 'csv' ? 'csv' : 'json';
+    const list = deps.mockManager.listAccounts();
+    if (format === 'csv') {
+      const header = [
+        'instanceId',
+        'account',
+        'password',
+        'spId',
+        'maxConnections',
+        'maxTps',
+        'dailyQuota',
+        'allowedIps',
+        'sgipCallbackHost',
+        'sgipCallbackPort',
+        'enabled',
+        'description',
+      ];
+      const lines = [
+        header.join(','),
+        ...list.map((a) =>
+          [
+            a.instanceId,
+            a.account,
+            a.password,
+            a.spId ?? '',
+            a.maxConnections ?? 0,
+            a.maxTps ?? 0,
+            a.dailyQuota ?? 0,
+            (a.allowedIps ?? []).join(';'),
+            a.sgipCallbackHost ?? '',
+            a.sgipCallbackPort ?? '',
+            a.enabled ? 'true' : 'false',
+            a.description ?? '',
+          ]
+            .map(neutralizeCsvCell)
+            .join(',')
+        ),
+      ];
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="sms-lab-stub-accounts.csv"');
+      res.send('\uFEFF' + lines.join('\r\n'));
+      return;
+    }
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="sms-lab-stub-accounts.json"');
+    res.send(JSON.stringify(list, null, 2));
+  });
+
+  router.post('/stub/accounts/import', (req, res) => {
+    let rawItems: unknown[] = [];
+    if (Array.isArray(req.body?.items)) {
+      rawItems = req.body.items;
+    } else if (typeof req.body?.content === 'string') {
+      const fmt = String(req.body.format ?? 'json').toLowerCase();
+      if (fmt === 'csv') {
+        rawItems = parseCsvText(req.body.content).map((r) => ({
+          instanceId: r.instanceId || '*',
+          account: r.account || '',
+          password: r.password || '',
+          spId: r.spId || undefined,
+          maxConnections: Number(r.maxConnections || 0) || 0,
+          maxTps: Number(r.maxTps || 0) || 0,
+          dailyQuota: Number(r.dailyQuota || 0) || 0,
+          allowedIps: r.allowedIps
+            ? r.allowedIps
+                .split(/[;|]/)
+                .map((s) => s.trim())
+                .filter(Boolean)
+            : [],
+          sgipCallbackHost: r.sgipCallbackHost || undefined,
+          sgipCallbackPort: r.sgipCallbackPort ? Number(r.sgipCallbackPort) : undefined,
+          enabled: r.enabled !== 'false' && r.enabled !== '0',
+          description: r.description || undefined,
+        }));
+      } else {
+        try {
+          const parsedJson = JSON.parse(req.body.content);
+          rawItems = Array.isArray(parsedJson) ? parsedJson : [];
+        } catch {
+          res.status(400).json({ error: '导入 JSON 格式无效' });
+          return;
+        }
+      }
+    } else {
+      res.status(400).json({ error: '请提供 items 数组或 content 字符串' });
+      return;
+    }
+
+    let imported = 0;
+    const errors: string[] = [];
+    for (let i = 0; i < rawItems.length; i++) {
+      const check = StubAccountSchema.safeParse(rawItems[i]);
+      if (!check.success) {
+        errors.push(`第 ${i + 1} 条: 字段校验失败`);
+        continue;
+      }
+      const id = check.data.id ?? `acc-${crypto.randomBytes(4).toString('hex')}`;
+      deps.mockManager.upsertAccount({ ...check.data, id } as StubAccount);
+      imported++;
+    }
+    recordAudit(req, 'stub.accounts.import', 'bulk', { imported, failed: errors.length });
+    res.json({ ok: true, imported, failed: errors.length, errors: errors.slice(0, 20) });
   });
 
   router.post('/stub/accounts', (req, res) => {
@@ -1011,6 +1391,115 @@ export function createApiRouter(deps: {
 
   router.get('/stub/rules', (_req, res) => {
     res.json(deps.mockManager.listRules());
+  });
+
+  router.get('/stub/rules/export', (req, res) => {
+    const format = String(req.query.format ?? 'json').toLowerCase() === 'csv' ? 'csv' : 'json';
+    const list = deps.mockManager.listRules();
+    if (format === 'csv') {
+      const header = [
+        'name',
+        'instanceId',
+        'priority',
+        'enabled',
+        'phonePattern',
+        'contentKeyword',
+        'accountPattern',
+        'submitAction',
+        'submitErrorCode',
+        'submitDelayMs',
+        'reportAction',
+        'reportStat',
+        'reportErrorCode',
+        'reportDelayMs',
+        'description',
+      ];
+      const lines = [
+        header.join(','),
+        ...list.map((r) =>
+          [
+            r.name,
+            r.instanceId,
+            r.priority,
+            r.enabled ? 'true' : 'false',
+            r.phonePattern ?? '',
+            r.contentKeyword ?? '',
+            r.accountPattern ?? '',
+            r.submitAction,
+            r.submitErrorCode ?? '',
+            r.submitDelayMs ?? '',
+            r.reportAction,
+            r.reportStat ?? '',
+            r.reportErrorCode ?? '',
+            r.reportDelayMs ?? '',
+            r.description ?? '',
+          ]
+            .map(neutralizeCsvCell)
+            .join(',')
+        ),
+      ];
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="sms-lab-stub-rules.csv"');
+      res.send('\uFEFF' + lines.join('\r\n'));
+      return;
+    }
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="sms-lab-stub-rules.json"');
+    res.send(JSON.stringify(list, null, 2));
+  });
+
+  router.post('/stub/rules/import', (req, res) => {
+    let rawItems: unknown[] = [];
+    if (Array.isArray(req.body?.items)) {
+      rawItems = req.body.items;
+    } else if (typeof req.body?.content === 'string') {
+      const fmt = String(req.body.format ?? 'json').toLowerCase();
+      if (fmt === 'csv') {
+        rawItems = parseCsvText(req.body.content).map((r) => ({
+          name: r.name || '导入规则',
+          instanceId: r.instanceId || '*',
+          priority: Number(r.priority || 100) || 100,
+          enabled: r.enabled !== 'false' && r.enabled !== '0',
+          phonePattern: r.phonePattern || undefined,
+          contentKeyword: r.contentKeyword || undefined,
+          accountPattern: r.accountPattern || undefined,
+          submitAction: (r.submitAction || 'accept') as 'accept' | 'reject' | 'timeout',
+          submitErrorCode: r.submitErrorCode ? Number(r.submitErrorCode) : undefined,
+          submitDelayMs: r.submitDelayMs ? Number(r.submitDelayMs) : undefined,
+          reportAction: (r.reportAction || 'deliver') as 'deliver' | 'fail' | 'drop',
+          reportStat: r.reportStat || undefined,
+          reportErrorCode: r.reportErrorCode ? Number(r.reportErrorCode) : undefined,
+          reportDelayMs: r.reportDelayMs ? Number(r.reportDelayMs) : undefined,
+          description: r.description || undefined,
+        }));
+      } else {
+        try {
+          const parsedJson = JSON.parse(req.body.content);
+          rawItems = Array.isArray(parsedJson) ? parsedJson : [];
+        } catch {
+          res.status(400).json({ error: '导入 JSON 格式无效' });
+          return;
+        }
+      }
+    } else {
+      res.status(400).json({ error: '请提供 items 数组或 content 字符串' });
+      return;
+    }
+
+    let imported = 0;
+    const errors: string[] = [];
+    for (let i = 0; i < rawItems.length; i++) {
+      const check = StubRuleSchema.safeParse(rawItems[i]);
+      if (!check.success) {
+        errors.push(`第 ${i + 1} 条: 规则字段或正则校验失败`);
+        continue;
+      }
+      const id = check.data.id ?? `rule-${crypto.randomBytes(4).toString('hex')}`;
+      deps.mockManager.upsertRule({ ...check.data, id } as StubRule);
+      imported++;
+    }
+    recordAudit(req, 'stub.rules.import', 'bulk', { imported, failed: errors.length });
+    res.json({ ok: true, imported, failed: errors.length, errors: errors.slice(0, 20) });
   });
 
   router.post('/stub/rules', (req, res) => {
@@ -1095,6 +1584,9 @@ export function createApiRouter(deps: {
       content: z.string().min(1).max(16000),
       encodingMode: EncodingSchema.default('auto'),
       udhMode: UdhSchema.default('6byte'),
+      targetAccount: z.string().max(64).optional(),
+      targetSessionId: z.string().max(128).optional(),
+      instanceId: z.string().max(64).optional(),
     });
     const parsed = bodySchema.safeParse(req.body);
     if (!parsed.success) {

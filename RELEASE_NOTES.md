@@ -1,23 +1,24 @@
-# SMS-Lab v1.3.2 正式发布说明 (Release Notes)
+# SMS-Lab v1.4.0 正式发布说明 (Release Notes)
 
-**发布版本**：`v1.3.2`  
+**发布版本**：`v1.4.0`  
 **运行要求**：Node.js `v22.13+` / `v24+`（推荐使用 Node.js v24 LTS，零原生 C++ 编译依赖；完整兼容 RHEL 8/9 及基于 Docker/`glibc-217` 的 RHEL 7）  
 **构建入口**：`backend/dist/index.js`（已内嵌 Vite 分包前端产物 `frontend/dist`、Worker 线程模块 `backend/dist/mock/stub-worker.js` / `backend/dist/engine/load-worker.js` 与共享编码库 `shared/dist`）
 
 ---
 
-## 1. v1.3.2 核心升级亮点与能力矩阵
+## 1. v1.4.0 核心升级亮点与能力矩阵
 
-`v1.3.2` 在 `v1.3.1` 1 小时采样窗口与 16 项全栈安全并发加固基础上，正式推出 **通道空闲常驻 TCP 连接池、协议心跳保活与免压测上行 MO 直收** 能力，完整覆盖真实 SP 客户端常驻在线联调与高并发压测双场景：
+`v1.4.0` 是一次覆盖 **运营商挡板治理与混沌工程、压测引擎高阶编排、国际/HTTP 协议扩展、长周期趋势与异常告警** 的里程碑版本，一次性交付 **12 项企业级核心能力**：
 
-| 能力域 | v1.3.2 交付能力 |
+| 能力域 | v1.4.0 交付能力 |
 | :--- | :--- |
-| **通道空闲常驻连接池与 MO 直收（新增）** | 通道支持一键 **「常驻建连 / 断开常驻」** 及持久化 `keepConnected` 开关；未启动压测时也可按通道连接数（`1..200`）常驻保持长连接、心跳保活（`ACTIVE_TEST` + KeepAlive 30s）并直收网关主动下发的上行 MO；压测期间自动让渡防撞网关 `maxConnections` 上限，压测结束自动恢复常驻 |
-| **1 小时采样窗口与多档切换** | 监控大盘、运营商挡板（总览与三网下钻）及历史报告回放统一支持 **`1m / 5m / 15m / 30m / 1h`**（报告含 `全部`）窗口点选；后端 O(1) 3,600 秒环形缓冲（`SMS_LAB_TELEMETRY_WINDOW_SEC` 最高 86,400 秒），前端无断崖保峰降采样与 `mm:ss` 时间轴 |
-| **全链路鉴权闭环与零 DB 指标抓取** | `/metrics` 默认受 `SMS_LAB_AUTH_TOKEN` 保护（可配 `SMS_LAB_METRICS_PUBLIC=1` 放行）且 Prometheus 抓取零 SQLite 扫描；报告与抓包导出改用 `Authorization: Bearer` 安全 Blob 下载；前端三态鉴权门控 + WS `4401` 自动终止重连并锁屏 |
-| **多核精准分流与 200 连接并发建连/断连** | 多核 `loadWorkers >= 2` 精确按全局权重分流；全协议客户端与 SGIP 回调升级持久 `socket.on('error')` 与建连总超时；200 连接停用/停压并发释放，压测全周期耗时缩短至 ~800ms |
-| **数据库事务与审计安全加固** | SQLite 启用 `PRAGMA busy_timeout = 5000`，`pruneOldTestRuns()` 事务保护并改为非阻塞 `PASSIVE` checkpoint；`X-Forwarded-For` 仅在 `SMS_LAB_TRUST_PROXY=1` 时信任并防 CRLF 注入；通道常驻建连/断连、启停与规则变更全程记入 `audit_logs` |
-| **全栈测试防线与最新图文手册** | 后端扩展至 **13 套 / 77 项测试**（新增常驻连接池、MO 直收、压测让渡恢复与停用释放集成测试）；Playwright **2 套 / 12 项全栈 E2E** 全部通过；同步更新全套 Markdown 文档与 `v1.3.2` 图文版 PDF/Word 操作手册 |
+| **SP 账号独立流控/配额与下钻监控** | SP 账号新增 `maxTps` 与 `dailyQuota` 独立配额限制；挡板监控面板新增「按 SP 账号」实时 TPS、受理率、今日用量与流控明细表及一键踢断，同步导出 Prometheus `sms_lab_stub_account_*` 指标 |
+| **定向 MO 推送与批量 MO 发生器** | 上行 MO 推送支持指定 `targetAccount` / `targetSessionId` / `instanceId`；新增后台批量 MO 压测发生器（支持 `{seq}/{phone}` 变量、速率控频与实时进度停止） |
+| **会话混沌注入与可选服务端主动心跳** | 支持对单个活跃会话执行优雅踢断 (`FIN`)、链路闪断 (`TCP RST`)、会话/实例级 **黑洞静音**；支持可选开启服务端主动心跳探活 (`ACTIVE_TEST`/`ENQUIRE_LINK`)，默认关闭不影响客户纯连接保活测试 |
+| **回执矩阵、长尾延迟与分片故障注入** | 支持真实多状态回执权重分布矩阵（含静默丢弃 `DROP`）、长尾延迟乱序回执，以及长短信第 N 分片精准拒收/超时/回执失败注入；支持 SP 账号与挡板规则 JSON/CSV 批量导入导出 |
+| **多阶段曲线、多列 CSV 与并行多任务** | 压测编排新增自定义 **多阶段线性爬坡/稳态/降载曲线 (`stages`)**、**多列 CSV 参数化数据池 (`{colName}`)**、**高并发伴随正确性探针 (`probeConfig`)**，以及不相交通道并行多任务与常驻空闲连接零断连借用 |
+| **SMPP 3.4 & HTTP 网关 + 7 天趋势与告警** | 新增国际 **SMPP 3.4 (`:2775`)** 与 **HTTP/HTTPS 短信网关 (`:8088`)** 全栈协议支持；新增 SQLite 1 分钟持久化聚合（`6h / 24h / 7d` 趋势查询）与挡板异常 Webhook 告警（钉钉/企微/飞书/通用 JSON） |
+| **全栈测试防线与最新图文手册** | 后端扩展至 **14 套 / 82 项测试**（新增 `enterprise-v140.test.ts` 全功能回归）；Playwright **2 套 / 12 项全栈 E2E** 全部通过；同步更新全套 Markdown 文档与 `v1.4.0` 图文版 PDF/Word 操作手册 |
 
 ---
 
@@ -54,8 +55,8 @@
 
 | 文件名 | 用途说明 |
 | :--- | :--- |
-| `sms-lab-v1.3.2.tar.gz` | Linux / RHEL / macOS 离线独立部署包（内置 `start.sh`、`start-high-perf.sh` 及完整 `docs/` 文档与 `v1.3.2` 图文手册） |
-| `sms-lab-v1.3.2.zip` | Windows 服务器离线独立部署包（解压后支持 `start.bat` / `start.ps1` 透传启动参数） |
+| `sms-lab-v1.4.0.tar.gz` | Linux / RHEL / macOS 离线独立部署包（内置 `start.sh`、`start-high-perf.sh` 及完整 `docs/` 文档与 `v1.4.0` 图文手册） |
+| `sms-lab-v1.4.0.zip` | Windows 服务器离线独立部署包（解压后支持 `start.bat` / `start.ps1` 透传启动参数） |
 | `SHA256SUMS.txt` | 两个发布压缩包的 SHA-256 完整性校验摘要 |
 
 ### 完整性校验方法
@@ -67,7 +68,7 @@ sha256sum -c SHA256SUMS.txt
 
 **Windows PowerShell：**
 ```powershell
-Get-FileHash sms-lab-v1.3.2.zip -Algorithm SHA256
+Get-FileHash sms-lab-v1.4.0.zip -Algorithm SHA256
 Get-Content SHA256SUMS.txt
 ```
 
@@ -75,4 +76,4 @@ Get-Content SHA256SUMS.txt
 
 ## 4. 升级与兼容性
 
-从 `v1.0.0` ~ `v1.3.1` 升级至 `v1.3.2` 时数据库自动完成 `channels.keep_connected` 等列幂等迁移，无需人工介入；新增能力、环境变量与升级步骤详见 [升级指南 (docs/UPGRADE.md)](docs/UPGRADE.md) 与 [部署文档 (docs/DEPLOYMENT.md)](docs/DEPLOYMENT.md)。
+从 `v1.0.0` ~ `v1.3.2` 升级至 `v1.4.0` 时数据库自动完成 `channels.extra_json`、`stub_accounts.max_tps` / `daily_quota` 以及 `stub_telemetry_rollups` / `kv_settings` 等表结构幂等迁移，无需人工介入；新增能力、环境变量与升级步骤详见 [升级指南 (docs/UPGRADE.md)](docs/UPGRADE.md) 与 [部署文档 (docs/DEPLOYMENT.md)](docs/DEPLOYMENT.md)。

@@ -153,6 +153,8 @@ export function PacketInspectorPage({
                 { id: 'cmpp3', label: 'CMPP3' },
                 { id: 'sgip12', label: 'SGIP1.2' },
                 { id: 'smgp3', label: 'SMGP3' },
+                { id: 'smpp34', label: 'SMPP3.4' },
+                { id: 'http_gw', label: 'HTTP' },
               ].map((item) => (
                 <button
                   key={item.id}

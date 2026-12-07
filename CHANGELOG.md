@@ -4,6 +4,31 @@
 
 ---
 
+## [1.4.0] - 2026-12-07 (全场景企业级压测与挡板混沌工程 Release)
+
+### 新增 (Added)
+- **运营商挡板 6 项企业级治理与混沌工程能力**：
+  1. **按 SP 账号独立流控/日配额与多维监控下钻**：SP 账号新增 `maxTps` 与 `dailyQuota` 独立配额限制（SQLite `stub_accounts` 自动幂等迁移）；挡板遥测新增 `byAccount` 账号级实时入站 TPS、受理率、今日用量、流控统计及 Prometheus `sms_lab_stub_account_*` 指标，监控面板支持按 SP 账号查看明细并一键踢断。
+  2. **定向 MO 推送与批量 MO 压测发生器**：`POST /api/mock/:protocol/push-mo` 支持按 `targetAccount` / `targetSessionId` / `instanceId` 定向推送上行短信；新增后台批量 MO 压测发生器（`POST /api/stub/mo-batch/start`、`stop`、`GET /status`），支持 `{seq}/{phone}` 模板变量、自定义速率与实时进度监控。
+  3. **会话级运维与混沌注入**：支持对任意活跃外部 TCP 会话执行优雅踢断 (`FIN`)、链路闪断 (`TCP RST`)、按账号批量踢断，以及会话级/实例级 **黑洞静音 (`blackholeMode`)**（只收不回包，用于压测客户端超时与重连逻辑）。
+  4. **可选服务端主动心跳探活**：挡板实例支持配置 `serverHeartbeatEnabled`、`serverHeartbeatIntervalMs` 与 `serverHeartbeatMaxMissed`（默认关闭，不主动断开纯连接测试客户），开启后自动按协议发送 `ACTIVE_TEST` / `ENQUIRE_LINK` 并在连续失联超阈值后主动清理僵死会话。
+  5. **真实多状态回执分布矩阵、长尾延迟与长短信分片故障注入**：支持自定义权重回执状态矩阵（如 92% `DELIVRD` / 4% `UNDELIV` / 2% `EXPIRED` / 1% `REJECTD` / 1% 静默丢弃 `DROP`）、长尾延迟乱序回执（`reportTailDelayPct` / `reportTailDelayMs`），以及针对长短信第 N 片（`failSegmentIndex` / `failSegmentAction`）的精准拒收、超时或回执失败注入。
+  6. **SP 账号与挡板规则 JSON/CSV 批量导入导出**：新增 `/api/stub/accounts/export|import` 与 `/api/stub/rules/export|import`，内置 CSV 公式注入中和与 Zod/ReDoS 安全校验。
+- **压测引擎 4 项高阶编排与零断连能力**：
+  7. **多列 CSV 参数化数据池 (`phoneMode: 'csv'`)**：支持粘贴或上传多列 CSV，发压时按行轮询并在单核与多核 Worker 中自动展开任意 `{colName}` 模板占位符。
+  8. **自定义多阶段曲线 (`loadMode: 'stages'`) 与不相交通道并行多任务**：支持可视化编排「预热爬坡 → 稳态巡航 → 峰值冲刺 → 平滑降载」线性分段曲线；压测引擎升级为通道级原子锁协调器，允许在不重叠的通道上同时运行多个压测任务（大盘自动提供任务切换条，重叠通道保持 400 互斥拦截）。
+  9. **空闲常驻连接零断连借用 (`ChannelPoolManager.borrowClients` / `returnClients`)**：单线程压测且滑动窗口兼容时直接借用通道已有空闲常驻 TCP 连接发压并在结束后无感归还，对端挡板连接数全程不归零。
+  10. **高并发伴随端到端正确性探针 (`probeConfig`)**：压测期间按周期发送带标识校验探针短信并验证无损还原与 `DELIVRD` 回执，实时在大盘与报告中输出 `probeStats` 通过率。
+- **国际与互联网协议扩展及长周期可观测性**：
+  11. **SMPP 3.4 (`smpp34`, `:2775`) 与 HTTP/HTTPS 短信网关 (`http_gw`, `:8088`) 全栈支持**：完整实现客户端、挡板服务端（含异步 Webhook 回执回调与 MO 推送）、抓包解码与通道/挡板一键预设创建（内置四大国内运营商挡板默认保持不变）。
+  12. **SQLite 持久化 1 分钟聚合长周期趋势 (`6h / 24h / 7d`) 与挡板异常 Webhook 告警**：新增 `stub_telemetry_rollups` 7 天持久化聚合表（`GET /api/stub/telemetry/history?range=6h|24h|7d`）与 `stub_alert_config`（支持拒收率超限、背压丢包突增、限速飙升、客户端全部断连自动推送钉钉/企微/飞书/通用 Webhook 并带冷却去重）。
+
+### 验证 (Verified)
+- 新增全功能回归测试套件 `backend/src/__tests__/enterprise-v140.test.ts`，后端扩展至 **14 套 / 82 项测试全部通过**；Playwright **2 套 / 12 项全栈 E2E 全部通过**（明暗双主题零控制台错误与零水平溢出）。
+- 同步更新全套 Markdown 文档与 `v1.4.0` 图文版 PDF/Word 操作手册。
+
+---
+
 ## [1.3.2] - 2026-12-04 (通道空闲常驻连接池与 MO 直收 Release)
 
 ### 新增 (Added)

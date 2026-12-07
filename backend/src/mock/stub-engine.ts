@@ -113,9 +113,70 @@ function authRejectedCode(protocol: ProtocolType, kind: 'bad_account' | 'bad_aut
   if (protocol === 'sgip12') {
     return kind === 'max_conn' ? 3 : 1;
   }
+  if (protocol === 'smpp34') {
+    if (kind === 'bad_account') return 0x0000000f; // ESME_RINVSYSID
+    if (kind === 'bad_auth') return 0x0000000e; // ESME_RINVPASWD
+    return 0x0000000d; // ESME_RBINDFAIL
+  }
+  if (protocol === 'http_gw') {
+    if (kind === 'max_conn') return 429;
+    return 401;
+  }
   // smgp3
   if (kind === 'max_conn') return 2;
   return 21;
+}
+
+function computeReportDelayWithTail(baseMs: number, config: MockGatewayConfig, jitterMs = 0): number {
+  let delay = computeDelay(baseMs, jitterMs, 0, 0);
+  const tailPct = config.reportTailDelayPct ?? 0;
+  const tailMs = config.reportTailDelayMs ?? 0;
+  if (tailPct > 0 && tailMs > 0 && Math.random() * 100 < tailPct) {
+    delay += Math.round(tailMs * (0.5 + Math.random()));
+  }
+  return delay;
+}
+
+function pickReportOutcome(
+  config: MockGatewayConfig,
+  defaultReportErrorCode: number
+): { reportAction: StubReportAction; reportStat: string; reportErrorCode: number } {
+  const dist = config.reportStatDistribution;
+  if (Array.isArray(dist) && dist.length > 0) {
+    let totalW = 0;
+    for (let i = 0; i < dist.length; i++) {
+      if (dist[i].weight > 0) totalW += dist[i].weight;
+    }
+    if (totalW > 0) {
+      let r = Math.random() * totalW;
+      for (let i = 0; i < dist.length; i++) {
+        const item = dist[i];
+        if (item.weight <= 0) continue;
+        r -= item.weight;
+        if (r <= 0) {
+          const stat = (item.stat || 'DELIVRD').slice(0, 7).toUpperCase();
+          if (stat === 'DROP') {
+            return { reportAction: 'drop', reportStat: 'DROP', reportErrorCode: 0 };
+          }
+          const ok = stat === 'DELIVRD';
+          return {
+            reportAction: ok ? 'deliver' : 'fail',
+            reportStat: stat,
+            reportErrorCode: ok ? 0 : defaultReportErrorCode,
+          };
+        }
+      }
+    }
+  }
+  const failReport =
+    config.reportFailRate > 0 && Math.random() < config.reportFailRate;
+  return {
+    reportAction: failReport ? 'fail' : 'deliver',
+    reportStat: failReport
+      ? (config.reportErrorStat || 'UNDELIV').slice(0, 7)
+      : 'DELIVRD',
+    reportErrorCode: failReport ? defaultReportErrorCode : 0,
+  };
 }
 
 export class StubEngine {
@@ -126,6 +187,48 @@ export class StubEngine {
   private readonly ruleHits = new Map<string, number>();
   private readonly externalRuleHits = new Map<string, Record<string, number>>();
   private readonly regexCache = new Map<string, RegExp | null>();
+  private readonly accountRateBuckets = new Map<
+    string,
+    { sec: number; secCount: number; dayKey: string; dayCount: number }
+  >();
+
+  checkAccountRateAndQuota(
+    instanceId: string,
+    protocol: ProtocolType,
+    accountName: string,
+    nowMs = Date.now()
+  ): { allowed: boolean; reason?: 'account_tps' | 'account_quota'; dailyUsed: number } {
+    const acc = this.findAccount(instanceId, protocol, accountName);
+    const key = `${instanceId}\0${accountName}`;
+    const sec = Math.floor(nowMs / 1000);
+    const dayKey = new Date(nowMs).toISOString().slice(0, 10);
+    let bucket = this.accountRateBuckets.get(key);
+    if (!bucket) {
+      bucket = { sec, secCount: 0, dayKey, dayCount: 0 };
+      this.accountRateBuckets.set(key, bucket);
+    }
+    if (bucket.sec !== sec) {
+      bucket.sec = sec;
+      bucket.secCount = 0;
+    }
+    if (bucket.dayKey !== dayKey) {
+      bucket.dayKey = dayKey;
+      bucket.dayCount = 0;
+    }
+    if (acc && acc.dailyQuota && acc.dailyQuota > 0 && bucket.dayCount >= acc.dailyQuota) {
+      return { allowed: false, reason: 'account_quota', dailyUsed: bucket.dayCount };
+    }
+    if (acc && acc.maxTps && acc.maxTps > 0 && bucket.secCount >= acc.maxTps) {
+      return { allowed: false, reason: 'account_tps', dailyUsed: bucket.dayCount };
+    }
+    bucket.secCount++;
+    bucket.dayCount++;
+    return { allowed: true, dailyUsed: bucket.dayCount };
+  }
+
+  resetAccountQuotas(): void {
+    this.accountRateBuckets.clear();
+  }
 
   setAccounts(accounts: StubAccount[]): void {
     this.accounts = accounts.map((a) => ({
@@ -469,9 +572,11 @@ export class StubEngine {
     throttled: boolean;
     defaultThrottleCode: number;
     defaultReportErrorCode: number;
+    segmentIndex?: number;
+    totalSegments?: number;
     getContent?: () => string;
   }): StubDecision {
-    // Enforce instance maxTps throttling before evaluating custom rules so rate limits cannot be bypassed
+    // Enforce instance/account maxTps & quota throttling before evaluating custom rules
     if (params.throttled) {
       return {
         submitAction: 'reject',
@@ -486,6 +591,53 @@ export class StubEngine {
         reportStat: 'DELIVRD',
         reportErrorCode: 0,
         reportDelayMs: 0,
+      };
+    }
+
+    // Long-SMS specific segment fault injection (e.g., fail segment 2 of 3)
+    const failSegIdx = params.config.failSegmentIndex ?? 0;
+    if (
+      failSegIdx > 0 &&
+      (params.totalSegments ?? 1) > 1 &&
+      params.segmentIndex === failSegIdx
+    ) {
+      const action = params.config.failSegmentAction ?? 'reject';
+      const baseDelay = computeDelay(
+        params.config.submitDelayMs,
+        params.config.submitDelayJitterMs ?? 0,
+        0,
+        0
+      );
+      if (action === 'timeout') {
+        return {
+          submitAction: 'timeout',
+          submitErrorCode: 0,
+          submitDelayMs: 0,
+          reportAction: 'drop',
+          reportStat: 'DELIVRD',
+          reportErrorCode: 0,
+          reportDelayMs: 0,
+        };
+      }
+      if (action === 'reject') {
+        return {
+          submitAction: 'reject',
+          submitErrorCode: params.config.submitErrorCode || params.defaultThrottleCode,
+          submitDelayMs: baseDelay,
+          reportAction: 'drop',
+          reportStat: 'DELIVRD',
+          reportErrorCode: 0,
+          reportDelayMs: 0,
+        };
+      }
+      return {
+        submitAction: 'accept',
+        submitErrorCode: 0,
+        submitDelayMs: baseDelay,
+        reportAction: 'fail',
+        reportStat: (params.config.reportErrorStat || 'SEGFAIL').slice(0, 7),
+        reportErrorCode: params.defaultReportErrorCode,
+        reportDelayMs: computeReportDelayWithTail(params.config.reportDelayMs, params.config),
       };
     }
 
@@ -574,19 +726,16 @@ export class StubEngine {
       };
     }
 
-    const failReport =
-      params.config.reportFailRate > 0 && Math.random() < params.config.reportFailRate;
+    const outcome = pickReportOutcome(params.config, params.defaultReportErrorCode);
 
     return {
       submitAction: 'accept',
       submitErrorCode: 0,
       submitDelayMs,
-      reportAction: failReport ? 'fail' : 'deliver',
-      reportStat: failReport
-        ? (params.config.reportErrorStat || 'UNDELIV').slice(0, 7)
-        : 'DELIVRD',
-      reportErrorCode: failReport ? params.defaultReportErrorCode : 0,
-      reportDelayMs: Math.max(0, params.config.reportDelayMs),
+      reportAction: outcome.reportAction,
+      reportStat: outcome.reportStat,
+      reportErrorCode: outcome.reportErrorCode,
+      reportDelayMs: computeReportDelayWithTail(params.config.reportDelayMs, params.config),
     };
   }
 
@@ -629,15 +778,12 @@ export class StubEngine {
       };
     }
 
-    const failReport =
-      params.config.reportFailRate > 0 && Math.random() < params.config.reportFailRate;
+    const outcome = pickReportOutcome(params.config, params.defaultReportErrorCode);
     return {
-      reportAction: failReport ? 'fail' : 'deliver',
-      reportStat: failReport
-        ? (params.config.reportErrorStat || 'UNDELIV').slice(0, 7)
-        : 'DELIVRD',
-      reportErrorCode: failReport ? params.defaultReportErrorCode : 0,
-      reportDelayMs: Math.max(0, params.config.reportDelayMs),
+      reportAction: outcome.reportAction,
+      reportStat: outcome.reportStat,
+      reportErrorCode: outcome.reportErrorCode,
+      reportDelayMs: computeReportDelayWithTail(params.config.reportDelayMs, params.config),
     };
   }
 }

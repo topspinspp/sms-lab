@@ -163,7 +163,15 @@ export class WorkerStubProxy {
   }
 
   private callRpc<T>(
-    action: 'start' | 'stop' | 'updateConfig' | 'resetStats' | 'pushMo',
+    action:
+      | 'start'
+      | 'stop'
+      | 'updateConfig'
+      | 'resetStats'
+      | 'pushMo'
+      | 'kickSession'
+      | 'kickAccount'
+      | 'setSessionBlackhole',
     payload?: unknown,
     isMutation = false
   ): Promise<T> {
@@ -263,10 +271,24 @@ export class WorkerStubProxy {
     encodingMode?: EncodingMode;
     udhMode?: UdhMode;
     account?: string;
+    targetAccount?: string;
+    targetSessionId?: string;
     callbackHost?: string;
     callbackPort?: number;
   }): Promise<number> {
     return await this.callRpc<number>('pushMo', params);
+  }
+
+  async kickSession(sessionId: string, mode: 'graceful' | 'rst' = 'graceful'): Promise<boolean> {
+    return await this.callRpc<boolean>('kickSession', { sessionId, mode }, true);
+  }
+
+  async kickAccount(account: string, mode: 'graceful' | 'rst' = 'graceful'): Promise<number> {
+    return await this.callRpc<number>('kickAccount', { account, mode }, true);
+  }
+
+  async setSessionBlackhole(sessionId: string, enabled: boolean): Promise<boolean> {
+    return await this.callRpc<boolean>('setSessionBlackhole', { sessionId, enabled }, true);
   }
 
   async dispose(): Promise<void> {

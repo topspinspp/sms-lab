@@ -1,4 +1,13 @@
-import type { LoadTestConfig } from '@sms-lab/shared';
+import type { LoadStage, LoadTestConfig } from '@sms-lab/shared';
+
+export function getStagesTotalDurationSec(stages?: LoadStage[]): number {
+  if (!Array.isArray(stages) || stages.length === 0) return 0;
+  let total = 0;
+  for (const st of stages) {
+    total += Math.max(1, Math.round(st.durationSec || 0));
+  }
+  return total;
+}
 
 export class DynamicRateLimiter {
   private readonly config: LoadTestConfig;
@@ -37,6 +46,25 @@ export class DynamicRateLimiter {
         return pos < peak
           ? Math.max(1, this.config.burstPeakQps || 200)
           : Math.max(1, this.config.burstBaseQps || 20);
+      }
+      case 'stages': {
+        const stages = this.config.stages;
+        if (!Array.isArray(stages) || stages.length === 0) {
+          return Math.max(1, this.config.targetQps || 50);
+        }
+        let cursor = 0;
+        for (let i = 0; i < stages.length; i++) {
+          const st = stages[i];
+          const dur = Math.max(1, st.durationSec || 1);
+          if (elapsedSec <= cursor + dur || i === stages.length - 1) {
+            const ratio = Math.max(0, Math.min(1, (elapsedSec - cursor) / dur));
+            const startQ = Math.max(1, st.startQps || 1);
+            const endQ = Math.max(1, st.endQps || startQ);
+            return Math.max(1, Math.round(startQ + (endQ - startQ) * ratio));
+          }
+          cursor += dur;
+        }
+        return Math.max(1, stages[stages.length - 1].endQps || 50);
       }
       case 'fixed_count':
       case 'constant':

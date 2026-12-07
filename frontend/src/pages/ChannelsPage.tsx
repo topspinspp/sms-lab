@@ -541,15 +541,30 @@ export function ChannelsPage({
                   <label className="mb-1 block font-medium text-ink-2">运营商协议</label>
                   <select
                     value={form.protocol ?? 'cmpp2'}
-                    onChange={(e) =>
-                      setForm((p) => ({ ...p, protocol: e.target.value as ProtocolType }))
-                    }
+                    onChange={(e) => {
+                      const nextProto = e.target.value as ProtocolType;
+                      const defaultPorts: Record<ProtocolType, number> = {
+                        cmpp2: 7890,
+                        cmpp3: 7891,
+                        sgip12: 8801,
+                        smgp3: 8890,
+                        smpp34: 2775,
+                        http_gw: 8088,
+                      };
+                      setForm((p) => ({
+                        ...p,
+                        protocol: nextProto,
+                        port: editingId ? p.port : defaultPorts[nextProto],
+                      }));
+                    }}
                     className="w-full rounded-[6px] border border-line-strong bg-panel px-3 py-2 text-sm text-ink"
                   >
                     <option value="cmpp2">中国移动 CMPP 2.0</option>
                     <option value="cmpp3">中国移动 CMPP 3.0</option>
                     <option value="sgip12">中国联通 SGIP 1.2</option>
                     <option value="smgp3">中国电信 SMGP 3.0</option>
+                    <option value="smpp34">国际通道 SMPP 3.4</option>
+                    <option value="http_gw">HTTP/HTTPS 短信网关</option>
                   </select>
                 </div>
 
@@ -723,6 +738,53 @@ export function ChannelsPage({
                     <span>远端闪断自动指数退避重连</span>
                   </label>
                 </div>
+
+                {form.protocol === 'smpp34' && (
+                  <div className="col-span-2">
+                    <label className="mb-1 block font-medium text-ink-2">
+                      SMPP System Type (可选)
+                    </label>
+                    <input
+                      value={form.smppSystemType ?? ''}
+                      onChange={(e) =>
+                        setForm((p) => ({ ...p, smppSystemType: e.target.value }))
+                      }
+                      placeholder="例如：EXT_SMS 或留空"
+                      className="w-full rounded-[6px] border border-line-strong bg-panel px-3 py-2 font-mono text-sm"
+                    />
+                  </div>
+                )}
+
+                {form.protocol === 'http_gw' && (
+                  <>
+                    <div>
+                      <label className="mb-1 block font-medium text-ink-2">
+                        HTTP 发送接口路径
+                      </label>
+                      <input
+                        value={form.httpSendPath ?? '/api/sms/send'}
+                        onChange={(e) =>
+                          setForm((p) => ({ ...p, httpSendPath: e.target.value }))
+                        }
+                        placeholder="/api/sms/send"
+                        className="w-full rounded-[6px] border border-line-strong bg-panel px-3 py-2 font-mono text-sm"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block font-medium text-ink-2">
+                        HTTP 回执回调 URL (留空自动)
+                      </label>
+                      <input
+                        value={form.httpCallbackUrl ?? ''}
+                        onChange={(e) =>
+                          setForm((p) => ({ ...p, httpCallbackUrl: e.target.value }))
+                        }
+                        placeholder="留空自动启用本地回调端口"
+                        className="w-full rounded-[6px] border border-line-strong bg-panel px-3 py-2 font-mono text-sm"
+                      />
+                    </div>
+                  </>
+                )}
 
                 {form.protocol === 'sgip12' && (
                   <>

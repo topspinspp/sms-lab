@@ -33,6 +33,18 @@ export const PROTOCOL_META: Record<
     color: '#059669',
     tintCls: 'border-[#059669]/30 bg-[#059669]/10 text-[#059669]',
   },
+  smpp34: {
+    label: 'SMPP 3.4',
+    carrier: '国际通道',
+    color: '#7C3AED',
+    tintCls: 'border-[#7C3AED]/30 bg-[#7C3AED]/10 text-[#7C3AED]',
+  },
+  http_gw: {
+    label: 'HTTP 网关',
+    carrier: 'HTTP API',
+    color: '#D97706',
+    tintCls: 'border-[#D97706]/30 bg-[#D97706]/10 text-[#D97706]',
+  },
 };
 
 export function ProtocolBadge({

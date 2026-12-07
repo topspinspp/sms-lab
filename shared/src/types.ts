@@ -1,4 +1,4 @@
-export type ProtocolType = 'cmpp2' | 'cmpp3' | 'sgip12' | 'smgp3';
+export type ProtocolType = 'cmpp2' | 'cmpp3' | 'sgip12' | 'smgp3' | 'smpp34' | 'http_gw';
 
 export type EncodingMode = 'auto' | 'ucs2' | 'gbk' | 'gb18030' | 'ascii';
 
@@ -13,9 +13,24 @@ export type TemplateCategory =
   | 'boundary'
   | 'mixed';
 
-export type LoadMode = 'constant' | 'step' | 'burst' | 'fixed_count';
+export type LoadMode = 'constant' | 'step' | 'burst' | 'fixed_count' | 'stages';
 
-export type PhoneMode = 'sequence' | 'random' | 'pool';
+export type PhoneMode = 'sequence' | 'random' | 'pool' | 'csv';
+
+export interface LoadStage {
+  name?: string;
+  label?: string;
+  durationSec: number;
+  startQps: number;
+  endQps: number;
+}
+
+export interface ProbeConfig {
+  enabled: boolean;
+  intervalSec: number;
+  phone?: string;
+  content?: string;
+}
 
 export type PacketCaptureMode = 'all' | 'sample' | 'off';
 
@@ -43,6 +58,9 @@ export interface ChannelConfig {
   isBuiltinMock: boolean;
   autoPrefix86?: boolean;
   extCode?: string;
+  smppSystemType?: string; // Optional SMPP 3.4 system_type
+  httpSendPath?: string; // Optional HTTP GW send endpoint path (default /sms/send)
+  httpCallbackUrl?: string; // Optional HTTP GW delivery report callback URL
   createdAt?: string;
   updatedAt?: string;
 }
@@ -139,6 +157,8 @@ export interface LoadTestConfig {
   phoneMode: PhoneMode;
   phonePrefix: string;
   phonePool: string[];
+  csvDataPool?: Array<Record<string, string>>; // Multi-column CSV rows ({ phone, user, code, ... })
+  stages?: LoadStage[]; // Custom multi-stage ramp/plateau curve when loadMode='stages'
   scenarios: ScenarioWeight[];
   enableReportTracking: boolean;
   drainTimeoutSec: number;
@@ -146,6 +166,7 @@ export interface LoadTestConfig {
   packetCaptureMode?: PacketCaptureMode;
   packetSampleRate?: number; // Capture 1 of every N frames when packetCaptureMode='sample'
   loadWorkers?: number; // 0=auto, 1=single-thread, 2..16=multi-core worker_threads
+  probeConfig?: ProbeConfig; // Low-rate end-to-end correctness probe during high-QPS load test
   sla?: SlaConfig;
   webhookUrl?: string;
 }
@@ -229,6 +250,13 @@ export interface MetricsSnapshot {
   channelMetrics: ChannelMetrics[];
   sla?: SlaEvaluation;
   failedSamplesCount?: number;
+  probeStats?: {
+    total: number;
+    passed: number;
+    failed: number;
+    lastCheckedAt?: string;
+    lastError?: string;
+  };
 }
 
 export interface PacketField {
@@ -272,6 +300,10 @@ export interface StubSessionInfo {
   lastActiveAt: string;
   receivedCount: number;
   failedCount: number;
+  throttledCount?: number;
+  reportsSentCount?: number;
+  blackhole?: boolean;
+  missedHeartbeats?: number;
 }
 
 export interface StubAccount {
@@ -281,6 +313,8 @@ export interface StubAccount {
   password: string;
   spId?: string;
   maxConnections: number; // 0 = unlimited
+  maxTps?: number; // 0 = unlimited per-account TPS cap
+  dailyQuota?: number; // 0 = unlimited daily submit quota
   allowedIps: string[]; // empty = any IP allowed
   sgipCallbackHost?: string;
   sgipCallbackPort?: number;
@@ -288,6 +322,33 @@ export interface StubAccount {
   description?: string;
   createdAt?: string;
   updatedAt?: string;
+}
+
+export interface StubReportDistributionItem {
+  stat: string;
+  weight: number;
+}
+
+export type StubSegmentFaultAction = 'none' | 'reject' | 'timeout' | 'report_fail' | 'report_drop';
+
+export interface StubAccountRuntimeStats {
+  account: string;
+  received: number;
+  accepted: number;
+  failed: number;
+  throttled: number;
+  reportsSent: number;
+  activeSessions: number;
+  inboundTps: number;
+  dailyUsed: number;
+  errorCodeCounts: Record<string, number>;
+}
+
+export interface StubAccountTelemetry extends StubAccountRuntimeStats {
+  maxTps: number;
+  dailyQuota: number;
+  acceptRatePct: number;
+  instances: string[];
 }
 
 export interface StubRule {
@@ -336,6 +397,15 @@ export interface MockGatewayConfig {
   reportFailRate: number; // 0..1
   reportErrorStat: string;
   maxTps: number; // 0 = unlimited
+  serverHeartbeatEnabled?: boolean; // Server-initiated ACTIVE_TEST / ENQUIRE_LINK polling
+  serverHeartbeatIntervalMs?: number; // Default 30000ms
+  serverHeartbeatMaxMissed?: number; // Kick after N missed responses (default 3)
+  blackholeMode?: boolean; // Drop all incoming frames silently (chaos test)
+  reportStatDistribution?: StubReportDistributionItem[]; // Multi-status weighted report matrix
+  reportTailDelayPct?: number; // 0..100 % of reports receiving long-tail out-of-order delay
+  reportTailDelayMs?: number; // Additional long-tail delay in ms
+  failSegmentIndex?: number; // 0 = off; 1..N injects fault on the k-th segment of long SMS
+  failSegmentAction?: StubSegmentFaultAction; // 'reject' | 'timeout' | 'report_fail'
   sgipCallbackHost?: string;
   sgipCallbackPort?: number;
   sgipCallbackPoolSize?: number;
@@ -351,6 +421,7 @@ export interface MockGatewayConfig {
   outboundReportTps?: number;
   workerIsolated?: boolean;
   errorCodeCounts?: Record<string, number>;
+  accountStats?: Record<string, StubAccountRuntimeStats>;
   sessions?: StubSessionInfo[];
   lastError?: string;
 }
@@ -505,7 +576,7 @@ export interface SingleSendResult {
   error?: string;
 }
 
-export type CarrierKey = 'cmcc' | 'cucc' | 'ctcc';
+export type CarrierKey = 'cmcc' | 'cucc' | 'ctcc' | 'intl' | 'http';
 
 export interface StubCarrierSummary {
   carrier: CarrierKey;
@@ -536,9 +607,13 @@ export interface StubTelemetryPoint {
   cmccInboundTps: number;
   cuccInboundTps: number;
   ctccInboundTps: number;
+  intlInboundTps?: number;
+  httpInboundTps?: number;
   cmccReportTps: number;
   cuccReportTps: number;
   ctccReportTps: number;
+  intlReportTps?: number;
+  httpReportTps?: number;
   perProtocol: Record<
     ProtocolType,
     { inboundTps: number; reportTps: number; sessions: number }
@@ -569,6 +644,49 @@ export interface StubTelemetrySnapshot {
   accountsCount: number;
   errorCodeCounts: Record<string, number>;
   carriers: StubCarrierSummary[];
+  byAccount?: StubAccountTelemetry[];
   instances: MockGatewayConfig[];
   history: StubTelemetryPoint[];
+}
+
+export interface StubTelemetryRollupPoint {
+  tsMinute: number;
+  timestamp: string;
+  timeLabel: string;
+  totalReceived: number;
+  totalFailed: number;
+  totalThrottled: number;
+  totalDropped: number;
+  totalBackpressure: number;
+  peakInboundTps: number;
+  avgInboundTps: number;
+  avgReportTps: number;
+  activeSessions: number;
+  byCarrier: Record<string, { inboundTps: number; reportTps: number; sessions: number }>;
+  byAccount: Record<string, { received: number; failed: number; throttled: number; inboundTps: number }>;
+}
+
+export interface StubAlertConfig {
+  enabled: boolean;
+  webhookUrl: string;
+  cooldownSec: number;
+  maxErrorRatePct: number;
+  maxBackpressureDrops: number;
+  maxThrottlePerMin: number;
+  alertOnSessionDrop: boolean;
+}
+
+export interface MoBatchJobStatus {
+  running: boolean;
+  id?: string;
+  protocol?: ProtocolType;
+  instanceId?: string;
+  targetAccount?: string;
+  total: number;
+  sent: number;
+  failed: number;
+  ratePerSec: number;
+  startedAt?: string;
+  finishedAt?: string;
+  lastError?: string;
 }

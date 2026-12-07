@@ -75,6 +75,28 @@ export function formatPrometheusMetrics(deps: {
   lines.push('# TYPE sms_lab_loadtest_running gauge');
   lines.push(`sms_lab_loadtest_running ${active.running ? 1 : 0}`);
 
+  lines.push('# HELP sms_lab_loadtest_active_runs Number of concurrently running load test jobs');
+  lines.push('# TYPE sms_lab_loadtest_active_runs gauge');
+  lines.push(`sms_lab_loadtest_active_runs ${active.runs.length}`);
+
+  const telemetry = deps.mockManager.getTelemetry(1);
+  if (telemetry.byAccount && telemetry.byAccount.length > 0) {
+    lines.push('# HELP sms_lab_stub_account_inbound_tps Inbound SUBMIT TPS per SP account');
+    lines.push('# TYPE sms_lab_stub_account_inbound_tps gauge');
+    for (const acc of telemetry.byAccount) {
+      lines.push(
+        `sms_lab_stub_account_inbound_tps{account="${escapeLabelValue(acc.account)}"} ${acc.inboundTps}`
+      );
+    }
+    lines.push('# HELP sms_lab_stub_account_received_total Total MT PDUs received per SP account');
+    lines.push('# TYPE sms_lab_stub_account_received_total counter');
+    for (const acc of telemetry.byAccount) {
+      lines.push(
+        `sms_lab_stub_account_received_total{account="${escapeLabelValue(acc.account)}"} ${acc.received}`
+      );
+    }
+  }
+
   const s = active.latestSnapshot;
   if (s) {
     lines.push('# HELP sms_lab_active_pdu_tps Current PDU submit rate per second');

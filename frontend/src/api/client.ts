@@ -10,6 +10,7 @@ import type {
   LoadTestConfig,
   LoadTestPlan,
   MetricsSnapshot,
+  MoBatchJobStatus,
   MoMessageItem,
   MockGatewayConfig,
   MockInboxItem,
@@ -18,7 +19,9 @@ import type {
   SingleSendResult,
   SmsTemplate,
   StubAccount,
+  StubAlertConfig,
   StubRule,
+  StubTelemetryRollupPoint,
   StubTelemetrySnapshot,
   TestRunRecord,
   UdhMode,
@@ -242,24 +245,34 @@ export const api = {
     }),
 
   // Load Tests
-  getActiveLoadTest: () =>
+  getActiveLoadTest: (runId?: string) =>
     request<{
       running: boolean;
       run: TestRunRecord | null;
+      runs?: Array<{ run: TestRunRecord; latestSnapshot: MetricsSnapshot | null }>;
       latestSnapshot: MetricsSnapshot | null;
       snapshots?: MetricsSnapshot[];
-    }>('/api/load-tests/active'),
-  getActiveFailures: () => request<FailedSample[]>('/api/load-tests/active/failures'),
+    }>(runId ? `/api/load-tests/active?runId=${encodeURIComponent(runId)}` : '/api/load-tests/active'),
+  getActiveFailures: (runId?: string) =>
+    request<FailedSample[]>(
+      runId
+        ? `/api/load-tests/active/failures?runId=${encodeURIComponent(runId)}`
+        : '/api/load-tests/active/failures'
+    ),
   startLoadTest: (config: LoadTestConfig) =>
     request<TestRunRecord>('/api/load-tests/start', {
       method: 'POST',
       body: JSON.stringify(config),
     }),
-  stopLoadTest: () => request<{ ok: boolean }>('/api/load-tests/stop', { method: 'POST' }),
-  updateRunningQps: (targetQps: number) =>
+  stopLoadTest: (runId?: string) =>
+    request<{ ok: boolean }>('/api/load-tests/stop', {
+      method: 'POST',
+      body: JSON.stringify(runId ? { runId } : {}),
+    }),
+  updateRunningQps: (targetQps: number, runId?: string) =>
     request<{ ok: boolean; targetQps: number }>('/api/load-tests/qps', {
       method: 'POST',
-      body: JSON.stringify({ targetQps }),
+      body: JSON.stringify(runId ? { targetQps, runId } : { targetQps }),
     }),
   listRuns: () => request<TestRunRecord[]>('/api/load-tests'),
   getRunDetail: (id: string) =>
@@ -295,6 +308,9 @@ export const api = {
       content: string;
       encodingMode?: EncodingMode;
       udhMode?: UdhMode;
+      targetAccount?: string;
+      targetSessionId?: string;
+      instanceId?: string;
     }
   ) =>
     request<{ ok: boolean; pushedSegments: number }>(`/api/mock/${protocol}/push-mo`, {
@@ -371,6 +387,62 @@ export const api = {
   getStubTelemetry: (windowSec?: number) =>
     request<StubTelemetrySnapshot>(
       windowSec ? `/api/stub/telemetry?windowSec=${encodeURIComponent(windowSec)}` : '/api/stub/telemetry'
+    ),
+  getStubTelemetryHistory: (range: '6h' | '24h' | '7d') =>
+    request<StubTelemetryRollupPoint[]>(`/api/stub/telemetry/history?range=${range}`),
+  kickStubSession: (instanceId: string, sessionId: string, mode: 'graceful' | 'rst' = 'graceful') =>
+    request<{ ok: boolean }>(
+      `/api/stub/instances/${encodeURIComponent(instanceId)}/sessions/${encodeURIComponent(sessionId)}/kick`,
+      { method: 'POST', body: JSON.stringify({ mode }) }
+    ),
+  setStubSessionBlackhole: (instanceId: string, sessionId: string, enabled: boolean) =>
+    request<{ ok: boolean; enabled: boolean }>(
+      `/api/stub/instances/${encodeURIComponent(instanceId)}/sessions/${encodeURIComponent(sessionId)}/blackhole`,
+      { method: 'POST', body: JSON.stringify({ enabled }) }
+    ),
+  kickStubAccount: (instanceId: string, account: string, mode: 'graceful' | 'rst' = 'graceful') =>
+    request<{ ok: boolean; kickedCount: number }>(
+      `/api/stub/instances/${encodeURIComponent(instanceId)}/accounts/${encodeURIComponent(account)}/kick`,
+      { method: 'POST', body: JSON.stringify({ mode }) }
+    ),
+  getStubAlertConfig: () => request<StubAlertConfig>('/api/stub/alert-config'),
+  saveStubAlertConfig: (cfg: StubAlertConfig) =>
+    request<StubAlertConfig>('/api/stub/alert-config', {
+      method: 'PUT',
+      body: JSON.stringify(cfg),
+    }),
+  testStubAlertWebhook: (webhookUrl?: string) =>
+    request<{ ok: boolean; error?: string }>('/api/stub/alert-config/test', {
+      method: 'POST',
+      body: JSON.stringify(webhookUrl ? { webhookUrl } : {}),
+    }),
+  getMoBatchStatus: () => request<MoBatchJobStatus>('/api/stub/mo-batch/status'),
+  startMoBatch: (body: {
+    idOrProtocol: string;
+    srcPhonePrefix: string;
+    destId: string;
+    content: string;
+    count: number;
+    ratePerSec: number;
+    targetAccount?: string;
+    targetSessionId?: string;
+    encodingMode?: EncodingMode;
+    udhMode?: UdhMode;
+  }) =>
+    request<MoBatchJobStatus>('/api/stub/mo-batch/start', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  stopMoBatch: () => request<MoBatchJobStatus>('/api/stub/mo-batch/stop', { method: 'POST' }),
+  importStubAccounts: (body: { format?: 'json' | 'csv'; content?: string; items?: unknown[] }) =>
+    request<{ ok: boolean; imported: number; failed: number; errors: string[] }>(
+      '/api/stub/accounts/import',
+      { method: 'POST', body: JSON.stringify(body) }
+    ),
+  importStubRules: (body: { format?: 'json' | 'csv'; content?: string; items?: unknown[] }) =>
+    request<{ ok: boolean; imported: number; failed: number; errors: string[] }>(
+      '/api/stub/rules/import',
+      { method: 'POST', body: JSON.stringify(body) }
     ),
   searchStubInbox: (params?: {
     protocol?: ProtocolType;

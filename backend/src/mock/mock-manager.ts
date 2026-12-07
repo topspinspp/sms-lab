@@ -4,23 +4,30 @@ import {
   parseUdh,
   type CarrierKey,
   type EncodingMode,
+  type MoBatchJobStatus,
   type MoMessageItem,
   type MockGatewayConfig,
   type MockInboxItem,
   type ProtocolType,
   type StubAccount,
+  type StubAccountTelemetry,
+  type StubAlertConfig,
   type StubCarrierSummary,
   type StubRule,
   type StubTelemetryPoint,
+  type StubTelemetryRollupPoint,
   type StubTelemetrySnapshot,
   type UdhMode,
 } from '@sms-lab/shared';
 import type { SmsLabDatabase } from '../db/database.js';
+import { sendStubAlertWebhook } from '../engine/webhook.js';
 import { CmppMockServer } from '../protocols/cmpp/mock-server.js';
 import { decodeSmsBody } from '../protocols/codec-helper.js';
 import type { MoDeliverEvent, RawPacketEvent } from '../protocols/common.js';
+import { HttpGwMockServer } from '../protocols/http-gw/mock-server.js';
 import { SgipMockServer } from '../protocols/sgip/mock-server.js';
 import { SmgpMockServer } from '../protocols/smgp/mock-server.js';
+import { SmppMockServer } from '../protocols/smpp/mock-server.js';
 import { StubEngine } from './stub-engine.js';
 import { WorkerStubProxy } from './worker-stub-proxy.js';
 
@@ -28,6 +35,8 @@ export type MockServerInstance =
   | CmppMockServer
   | SgipMockServer
   | SmgpMockServer
+  | SmppMockServer
+  | HttpGwMockServer
   | WorkerStubProxy;
 
 export interface MockManagerOptions {
@@ -42,7 +51,7 @@ export interface MockManagerOptions {
   onStubTelemetry?: (snapshot: StubTelemetrySnapshot) => void;
 }
 
-const BUILTIN_IDS: Record<ProtocolType, string> = {
+const BUILTIN_IDS: Partial<Record<ProtocolType, string>> = {
   cmpp2: 'mock-cmpp2',
   cmpp3: 'mock-cmpp3',
   sgip12: 'mock-sgip12',
@@ -53,15 +62,20 @@ const CARRIER_META: Array<{
   carrier: CarrierKey;
   label: string;
   protocols: ProtocolType[];
+  alwaysShow: boolean;
 }> = [
-  { carrier: 'cmcc', label: '中国移动 (CMPP)', protocols: ['cmpp2', 'cmpp3'] },
-  { carrier: 'cucc', label: '中国联通 (SGIP)', protocols: ['sgip12'] },
-  { carrier: 'ctcc', label: '中国电信 (SMGP)', protocols: ['smgp3'] },
+  { carrier: 'cmcc', label: '中国移动 (CMPP)', protocols: ['cmpp2', 'cmpp3'], alwaysShow: true },
+  { carrier: 'cucc', label: '中国联通 (SGIP)', protocols: ['sgip12'], alwaysShow: true },
+  { carrier: 'ctcc', label: '中国电信 (SMGP)', protocols: ['smgp3'], alwaysShow: true },
+  { carrier: 'intl', label: '国际短信 (SMPP)', protocols: ['smpp34'], alwaysShow: false },
+  { carrier: 'http', label: 'HTTP 网关', protocols: ['http_gw'], alwaysShow: false },
 ];
 
 function protocolToCarrier(proto: ProtocolType): CarrierKey {
   if (proto === 'sgip12') return 'cucc';
   if (proto === 'smgp3') return 'ctcc';
+  if (proto === 'smpp34') return 'intl';
+  if (proto === 'http_gw') return 'http';
   return 'cmcc';
 }
 
@@ -95,8 +109,27 @@ export class MockManager {
     cmcc: 0,
     cucc: 0,
     ctcc: 0,
+    intl: 0,
+    http: 0,
   };
   private telemetryTimer: NodeJS.Timeout | null = null;
+  private currentRollupMinute = -1;
+  private rollupTicks = 0;
+  private rollupInboundSum = 0;
+  private rollupReportSum = 0;
+  private rollupPeakInbound = 0;
+  private lastAlertSessions = 0;
+  private lastAlertBackpressure = 0;
+  private lastAlertThrottled = 0;
+  private readonly alertCooldowns = new Map<string, number>();
+  private moBatchTimer: NodeJS.Timeout | null = null;
+  private moBatchStatus: MoBatchJobStatus = {
+    running: false,
+    total: 0,
+    sent: 0,
+    failed: 0,
+    ratePerSec: 10,
+  };
   private readonly onPacket?: (event: RawPacketEvent) => void;
   private readonly onInboxUpdate?: (item: MockInboxItem) => void;
   private readonly onMoMessage?: (item: MoMessageItem) => void;
@@ -128,8 +161,8 @@ export class MockManager {
       this.stubEngine.setRules(this.db.listStubRules());
     }
 
-    const baseDefaults = (proto: ProtocolType): MockGatewayConfig => {
-      const defaults: Record<ProtocolType, Partial<MockGatewayConfig>> = {
+    const baseDefaults = (proto: 'cmpp2' | 'cmpp3' | 'sgip12' | 'smgp3'): MockGatewayConfig => {
+      const defaults: Record<'cmpp2' | 'cmpp3' | 'sgip12' | 'smgp3', Partial<MockGatewayConfig>> = {
         cmpp2: { name: '中国移动 CMPP 2.0 运营商挡板', port: 7890 + off, submitErrorCode: 8 },
         cmpp3: { name: '中国移动 CMPP 3.0 运营商挡板', port: 7891 + off, submitErrorCode: 8 },
         sgip12: {
@@ -141,7 +174,7 @@ export class MockManager {
         },
         smgp3: { name: '中国电信 SMGP 3.0 运营商挡板', port: 8890 + off, submitErrorCode: 1 },
       };
-      const id = BUILTIN_IDS[proto];
+      const id = BUILTIN_IDS[proto]!;
       const saved = savedMap.get(id);
       return {
         id,
@@ -180,7 +213,7 @@ export class MockManager {
       };
     };
 
-    for (const proto of ['cmpp2', 'cmpp3', 'sgip12', 'smgp3'] as ProtocolType[]) {
+    for (const proto of ['cmpp2', 'cmpp3', 'sgip12', 'smgp3'] as const) {
       const cfg = baseDefaults(proto);
       this.registerServer(cfg);
     }
@@ -241,6 +274,22 @@ export class MockManager {
     if (cfg.protocol === 'sgip12') {
       return new SgipMockServer(cfg, handler, this.stubEngine);
     }
+    if (cfg.protocol === 'smpp34') {
+      return new SmppMockServer({
+        initialConfig: cfg,
+        stubEngine: this.stubEngine,
+        onInboxItem: handler.onInboxItem,
+        onPacket: handler.onPacket,
+      });
+    }
+    if (cfg.protocol === 'http_gw') {
+      return new HttpGwMockServer({
+        initialConfig: cfg,
+        stubEngine: this.stubEngine,
+        onInboxItem: handler.onInboxItem,
+        onPacket: handler.onPacket,
+      });
+    }
     return new SmgpMockServer(cfg, handler, this.stubEngine);
   }
 
@@ -265,7 +314,10 @@ export class MockManager {
   }
 
   private registerServer(cfg: MockGatewayConfig): MockServerInstance {
-    const id = cfg.id ?? BUILTIN_IDS[cfg.protocol];
+    const id =
+      cfg.id ??
+      BUILTIN_IDS[cfg.protocol] ??
+      `mock-${cfg.protocol}-${crypto.randomBytes(3).toString('hex')}`;
     const srv = this.createServerInstance({ ...cfg, id });
     this.servers.set(id, srv);
     return srv;
@@ -274,8 +326,9 @@ export class MockManager {
   private resolveServer(idOrProtocol: string): MockServerInstance | undefined {
     const direct = this.servers.get(idOrProtocol);
     if (direct) return direct;
-    if (idOrProtocol in BUILTIN_IDS) {
-      return this.servers.get(BUILTIN_IDS[idOrProtocol as ProtocolType]);
+    const builtinId = BUILTIN_IDS[idOrProtocol as ProtocolType];
+    if (builtinId) {
+      return this.servers.get(builtinId);
     }
     for (const srv of this.servers.values()) {
       if (srv.getConfig().protocol === idOrProtocol) return srv;
@@ -316,6 +369,7 @@ export class MockManager {
   }
 
   async stopAll(): Promise<void> {
+    this.stopMoBatch();
     if (this.telemetryTimer) {
       clearInterval(this.telemetryTimer);
       this.telemetryTimer = null;
@@ -537,10 +591,11 @@ export class MockManager {
       srv.resetStats();
     }
     this.stubEngine.resetHits();
+    this.stubEngine.resetAccountQuotas();
     this.prevInstanceCounters.clear();
     this.latestInstanceRates.clear();
     this.peakInboundTps = 0;
-    this.carrierPeakInboundTps = { cmcc: 0, cucc: 0, ctcc: 0 };
+    this.carrierPeakInboundTps = { cmcc: 0, cucc: 0, ctcc: 0, intl: 0, http: 0 };
     this.telemetryRing.fill(undefined);
     this.telemetryWriteIdx = 0;
     this.telemetryCount = 0;
@@ -621,6 +676,8 @@ export class MockManager {
       cmpp3: { inboundTps: 0, reportTps: 0, sessions: 0 },
       sgip12: { inboundTps: 0, reportTps: 0, sessions: 0 },
       smgp3: { inboundTps: 0, reportTps: 0, sessions: 0 },
+      smpp34: { inboundTps: 0, reportTps: 0, sessions: 0 },
+      http_gw: { inboundTps: 0, reportTps: 0, sessions: 0 },
     };
     const perInstance: StubTelemetryPoint['perInstance'] = {};
 
@@ -630,9 +687,13 @@ export class MockManager {
     let cmccInboundTps = 0;
     let cuccInboundTps = 0;
     let ctccInboundTps = 0;
+    let intlInboundTps = 0;
+    let httpInboundTps = 0;
     let cmccReportTps = 0;
     let cuccReportTps = 0;
     let ctccReportTps = 0;
+    let intlReportTps = 0;
+    let httpReportTps = 0;
 
     for (const inst of instances) {
       const id = inst.id ?? inst.protocol;
@@ -667,22 +728,24 @@ export class MockManager {
       } else if (carrier === 'cucc') {
         cuccInboundTps += inTps;
         cuccReportTps += rptTps;
-      } else {
+      } else if (carrier === 'ctcc') {
         ctccInboundTps += inTps;
         ctccReportTps += rptTps;
+      } else if (carrier === 'intl') {
+        intlInboundTps += inTps;
+        intlReportTps += rptTps;
+      } else {
+        httpInboundTps += inTps;
+        httpReportTps += rptTps;
       }
     }
 
     if (totalInboundTps > this.peakInboundTps) this.peakInboundTps = totalInboundTps;
-    if (cmccInboundTps > this.carrierPeakInboundTps.cmcc) {
-      this.carrierPeakInboundTps.cmcc = cmccInboundTps;
-    }
-    if (cuccInboundTps > this.carrierPeakInboundTps.cucc) {
-      this.carrierPeakInboundTps.cucc = cuccInboundTps;
-    }
-    if (ctccInboundTps > this.carrierPeakInboundTps.ctcc) {
-      this.carrierPeakInboundTps.ctcc = ctccInboundTps;
-    }
+    if (cmccInboundTps > this.carrierPeakInboundTps.cmcc) this.carrierPeakInboundTps.cmcc = cmccInboundTps;
+    if (cuccInboundTps > this.carrierPeakInboundTps.cucc) this.carrierPeakInboundTps.cucc = cuccInboundTps;
+    if (ctccInboundTps > this.carrierPeakInboundTps.ctcc) this.carrierPeakInboundTps.ctcc = ctccInboundTps;
+    if (intlInboundTps > this.carrierPeakInboundTps.intl) this.carrierPeakInboundTps.intl = intlInboundTps;
+    if (httpInboundTps > this.carrierPeakInboundTps.http) this.carrierPeakInboundTps.http = httpInboundTps;
 
     const pt: StubTelemetryPoint = {
       timestamp,
@@ -693,9 +756,13 @@ export class MockManager {
       cmccInboundTps,
       cuccInboundTps,
       ctccInboundTps,
+      intlInboundTps,
+      httpInboundTps,
       cmccReportTps,
       cuccReportTps,
       ctccReportTps,
+      intlReportTps,
+      httpReportTps,
       perProtocol,
       perInstance,
     };
@@ -706,8 +773,137 @@ export class MockManager {
       this.telemetryCount++;
     }
 
+    const snap = this.buildTelemetrySnapshot(1);
+    this.updateMinuteRollup(now, snap);
+    this.evaluateStubAlerts(snap);
+
     if (broadcast && this.onStubTelemetry) {
-      this.onStubTelemetry(this.buildTelemetrySnapshot(1));
+      this.onStubTelemetry(snap);
+    }
+  }
+
+  private updateMinuteRollup(now: Date, snap: StubTelemetrySnapshot): void {
+    if (!this.db) return;
+    const tsMinute = Math.floor(now.getTime() / 60_000);
+    if (this.currentRollupMinute !== tsMinute) {
+      this.currentRollupMinute = tsMinute;
+      this.rollupTicks = 0;
+      this.rollupInboundSum = 0;
+      this.rollupReportSum = 0;
+      this.rollupPeakInbound = 0;
+    }
+    this.rollupTicks++;
+    this.rollupInboundSum += snap.totalInboundTps;
+    this.rollupReportSum += snap.totalOutboundReportTps;
+    if (snap.totalInboundTps > this.rollupPeakInbound) {
+      this.rollupPeakInbound = snap.totalInboundTps;
+    }
+    // Persist once per minute (at tick 1 and every 15s thereafter for freshness without write amplification)
+    if (this.rollupTicks === 1 || this.rollupTicks % 15 === 0) {
+      const totalBp = snap.instances.reduce(
+        (sum, i) => sum + (i.totalBackpressureDropped ?? 0),
+        0
+      );
+      const byCarrier: StubTelemetryRollupPoint['byCarrier'] = {};
+      for (const c of snap.carriers) {
+        byCarrier[c.carrier] = {
+          inboundTps: c.inboundSubmitTps,
+          reportTps: c.outboundReportTps,
+          sessions: c.activeSessions,
+        };
+      }
+      const byAccount: StubTelemetryRollupPoint['byAccount'] = {};
+      for (const a of snap.byAccount ?? []) {
+        byAccount[a.account] = {
+          received: a.received,
+          failed: a.failed,
+          throttled: a.throttled,
+          inboundTps: a.inboundTps,
+        };
+      }
+      try {
+        this.db.upsertStubTelemetryRollup({
+          tsMinute,
+          timestamp: new Date(tsMinute * 60_000).toISOString(),
+          timeLabel: now.toLocaleTimeString('zh-CN', { hour12: false }).slice(0, 5),
+          totalReceived: snap.totalReceived,
+          totalFailed: snap.totalFailed,
+          totalThrottled: snap.totalThrottled,
+          totalDropped: snap.totalDropped,
+          totalBackpressure: totalBp,
+          peakInboundTps: this.rollupPeakInbound,
+          avgInboundTps: Number((this.rollupInboundSum / this.rollupTicks).toFixed(2)),
+          avgReportTps: Number((this.rollupReportSum / this.rollupTicks).toFixed(2)),
+          activeSessions: snap.totalSessions,
+          byCarrier,
+          byAccount,
+        });
+      } catch {
+        // ignore transient sqlite write errors during shutdown
+      }
+    }
+  }
+
+  private evaluateStubAlerts(snap: StubTelemetrySnapshot): void {
+    if (!this.db) return;
+    const cfg = this.db.getStubAlertConfig();
+    if (!cfg.enabled || !cfg.webhookUrl.trim()) {
+      this.lastAlertSessions = snap.totalSessions;
+      return;
+    }
+    const now = Date.now();
+    const cooldownMs = Math.max(10, cfg.cooldownSec || 60) * 1000;
+    const canFire = (key: string) => {
+      const last = this.alertCooldowns.get(key) ?? 0;
+      if (now - last < cooldownMs) return false;
+      this.alertCooldowns.set(key, now);
+      return true;
+    };
+
+    const totalBp = snap.instances.reduce(
+      (sum, i) => sum + (i.totalBackpressureDropped ?? 0),
+      0
+    );
+    const bpDelta = Math.max(0, totalBp - this.lastAlertBackpressure);
+    this.lastAlertBackpressure = totalBp;
+
+    const throttleDelta = Math.max(0, snap.totalThrottled - this.lastAlertThrottled);
+    this.lastAlertThrottled = snap.totalThrottled;
+
+    if (cfg.alertOnSessionDrop && this.lastAlertSessions > 0 && snap.totalSessions === 0) {
+      if (canFire('session_drop')) {
+        void sendStubAlertWebhook(cfg.webhookUrl, '所有外部客户端连接已断开', [
+          `上一秒在线会话: ${this.lastAlertSessions} → 当前在线: 0`,
+          `时间: ${snap.timestamp}`,
+        ]);
+      }
+    }
+    this.lastAlertSessions = snap.totalSessions;
+
+    const errRate = snap.totalReceived >= 20 ? 100 - snap.acceptRatePct : 0;
+    if (cfg.maxErrorRatePct > 0 && errRate >= cfg.maxErrorRatePct) {
+      if (canFire('error_rate')) {
+        void sendStubAlertWebhook(cfg.webhookUrl, `拒收/失败率超限 (${errRate.toFixed(1)}%)`, [
+          `累计接收: ${snap.totalReceived} | 失败: ${snap.totalFailed} | 受理率: ${snap.acceptRatePct}%`,
+          `阈值: >= ${cfg.maxErrorRatePct}%`,
+        ]);
+      }
+    }
+
+    if (cfg.maxBackpressureDrops > 0 && bpDelta >= cfg.maxBackpressureDrops) {
+      if (canFire('backpressure')) {
+        void sendStubAlertWebhook(cfg.webhookUrl, `TCP 写缓冲背压丢包突增 (+${bpDelta})`, [
+          `累计背压丢包: ${totalBp} | 在线会话: ${snap.totalSessions}`,
+        ]);
+      }
+    }
+
+    if (cfg.maxThrottlePerMin > 0 && throttleDelta * 60 >= cfg.maxThrottlePerMin) {
+      if (canFire('throttle')) {
+        void sendStubAlertWebhook(cfg.webhookUrl, `流控拒收速率突增 (+${throttleDelta}/s)`, [
+          `累计流控: ${snap.totalThrottled} | 实时入站 TPS: ${snap.totalInboundTps}`,
+        ]);
+      }
     }
   }
 
@@ -739,6 +935,8 @@ export class MockManager {
       cmcc: [],
       cucc: [],
       ctcc: [],
+      intl: [],
+      http: [],
     };
 
     let runningInstances = 0;
@@ -772,7 +970,9 @@ export class MockManager {
     const acceptRatePct =
       totalReceived > 0 ? Number(((totalAccepted / totalReceived) * 100).toFixed(2)) : 100;
 
-    const carriers: StubCarrierSummary[] = CARRIER_META.map((meta) => {
+    const carriers: StubCarrierSummary[] = CARRIER_META.filter(
+      (meta) => meta.alwaysShow || carrierBuckets[meta.carrier].length > 0
+    ).map((meta) => {
       const list = carrierBuckets[meta.carrier];
       const errMap: Record<string, number> = {};
       let running = 0;
@@ -825,6 +1025,57 @@ export class MockManager {
 
     const rules = this.stubEngine.getRulesWithHits();
     const totalRuleHits = rules.reduce((sum, r) => sum + (r.hitCount ?? 0), 0);
+    const configuredAccounts = this.stubEngine.getAccounts();
+    const accountCfgMap = new Map<string, StubAccount>();
+    for (const a of configuredAccounts) {
+      if (!accountCfgMap.has(a.account)) accountCfgMap.set(a.account, a);
+    }
+    const accAgg = new Map<string, StubAccountTelemetry>();
+    for (const inst of instances) {
+      const instLabel = `${inst.name} (${inst.port})`;
+      for (const [accName, st] of Object.entries(inst.accountStats ?? {})) {
+        const cfg = accountCfgMap.get(accName);
+        let entry = accAgg.get(accName);
+        if (!entry) {
+          entry = {
+            account: accName,
+            received: 0,
+            accepted: 0,
+            failed: 0,
+            throttled: 0,
+            reportsSent: 0,
+            activeSessions: 0,
+            inboundTps: 0,
+            dailyUsed: 0,
+            maxTps: cfg?.maxTps ?? 0,
+            dailyQuota: cfg?.dailyQuota ?? 0,
+            acceptRatePct: 100,
+            errorCodeCounts: {},
+            instances: [],
+          };
+          accAgg.set(accName, entry);
+        }
+        entry.received += st.received;
+        entry.accepted += st.accepted;
+        entry.failed += st.failed;
+        entry.throttled += st.throttled;
+        entry.reportsSent += st.reportsSent;
+        entry.activeSessions += st.activeSessions;
+        entry.inboundTps += st.inboundTps;
+        entry.dailyUsed += st.dailyUsed;
+        if (!entry.instances.includes(instLabel)) entry.instances.push(instLabel);
+        for (const [code, cnt] of Object.entries(st.errorCodeCounts ?? {})) {
+          entry.errorCodeCounts[code] = (entry.errorCodeCounts[code] ?? 0) + cnt;
+        }
+      }
+    }
+    const byAccount: StubAccountTelemetry[] = Array.from(accAgg.values())
+      .map((a) => ({
+        ...a,
+        acceptRatePct:
+          a.received > 0 ? Number(((a.accepted / a.received) * 100).toFixed(2)) : 100,
+      }))
+      .sort((a, b) => b.inboundTps - a.inboundTps || b.received - a.received);
 
     return {
       timestamp: new Date().toISOString(),
@@ -843,9 +1094,10 @@ export class MockManager {
       acceptRatePct,
       rulesCount: rules.filter((r) => r.enabled).length,
       totalRuleHits,
-      accountsCount: this.stubEngine.getAccounts().filter((a) => a.enabled).length,
+      accountsCount: configuredAccounts.filter((a) => a.enabled).length,
       errorCodeCounts,
       carriers,
+      byAccount,
       instances,
       history: this.readTelemetryTail(historyLimit),
     };
@@ -909,6 +1161,8 @@ export class MockManager {
       encodingMode?: EncodingMode;
       udhMode?: UdhMode;
       account?: string;
+      targetAccount?: string;
+      targetSessionId?: string;
       callbackHost?: string;
       callbackPort?: number;
     }
@@ -916,6 +1170,164 @@ export class MockManager {
     const srv = this.resolveServer(idOrProtocol);
     if (!srv) throw new Error(`Unknown stub instance: ${idOrProtocol}`);
     return await srv.pushMo(params);
+  }
+
+  async kickSession(
+    idOrProtocol: string,
+    sessionId: string,
+    mode: 'graceful' | 'rst' = 'graceful'
+  ): Promise<boolean> {
+    const srv = this.resolveServer(idOrProtocol);
+    if (!srv) throw new Error(`Unknown stub instance: ${idOrProtocol}`);
+    return await srv.kickSession(sessionId, mode);
+  }
+
+  async kickAccount(
+    idOrProtocol: string,
+    account: string,
+    mode: 'graceful' | 'rst' = 'graceful'
+  ): Promise<number> {
+    const srv = this.resolveServer(idOrProtocol);
+    if (!srv) throw new Error(`Unknown stub instance: ${idOrProtocol}`);
+    return await srv.kickAccount(account, mode);
+  }
+
+  async setSessionBlackhole(
+    idOrProtocol: string,
+    sessionId: string,
+    enabled: boolean
+  ): Promise<boolean> {
+    const srv = this.resolveServer(idOrProtocol);
+    if (!srv) throw new Error(`Unknown stub instance: ${idOrProtocol}`);
+    return await srv.setSessionBlackhole(sessionId, enabled);
+  }
+
+  getTelemetryHistory(rangeHours: number): StubTelemetryRollupPoint[] {
+    if (!this.db) return [];
+    return this.db.queryStubTelemetryRollups(rangeHours);
+  }
+
+  getAlertConfig(): StubAlertConfig {
+    if (!this.db) {
+      return {
+        enabled: false,
+        webhookUrl: '',
+        cooldownSec: 60,
+        maxErrorRatePct: 20,
+        maxBackpressureDrops: 100,
+        maxThrottlePerMin: 500,
+        alertOnSessionDrop: true,
+      };
+    }
+    return this.db.getStubAlertConfig();
+  }
+
+  saveAlertConfig(cfg: StubAlertConfig): StubAlertConfig {
+    if (!this.db) return cfg;
+    return this.db.saveStubAlertConfig(cfg);
+  }
+
+  async testAlertWebhook(webhookUrl?: string): Promise<{ ok: boolean; error?: string }> {
+    const url = webhookUrl?.trim() || this.getAlertConfig().webhookUrl;
+    return sendStubAlertWebhook(url, '告警通道自检测试', [
+      '这是一条来自 SMS-Lab 运营商挡板工作台的测试告警消息。',
+      `当前时间: ${new Date().toLocaleString('zh-CN', { hour12: false })}`,
+    ]);
+  }
+
+  getMoBatchStatus(): MoBatchJobStatus {
+    return { ...this.moBatchStatus };
+  }
+
+  stopMoBatch(): MoBatchJobStatus {
+    if (this.moBatchTimer) {
+      clearInterval(this.moBatchTimer);
+      this.moBatchTimer = null;
+    }
+    if (this.moBatchStatus.running) {
+      this.moBatchStatus.running = false;
+      this.moBatchStatus.finishedAt = new Date().toISOString();
+    }
+    return this.getMoBatchStatus();
+  }
+
+  startMoBatch(params: {
+    idOrProtocol: string;
+    srcPhonePrefix: string;
+    destId: string;
+    content: string;
+    count: number;
+    ratePerSec: number;
+    targetAccount?: string;
+    targetSessionId?: string;
+    encodingMode?: EncodingMode;
+    udhMode?: UdhMode;
+  }): MoBatchJobStatus {
+    this.stopMoBatch();
+    const srv = this.resolveServer(params.idOrProtocol);
+    if (!srv) throw new Error(`Unknown stub instance: ${params.idOrProtocol}`);
+    const cfg = srv.getConfig();
+    const total = Math.max(1, Math.min(50000, Math.floor(params.count || 10)));
+    const rate = Math.max(1, Math.min(2000, Math.floor(params.ratePerSec || 10)));
+    const prefix = (params.srcPhonePrefix || '1380013').replace(/\D/g, '').slice(0, 7) || '1380013';
+
+    this.moBatchStatus = {
+      running: true,
+      id: `mobatch-${crypto.randomBytes(4).toString('hex')}`,
+      protocol: cfg.protocol,
+      instanceId: cfg.id,
+      targetAccount: params.targetAccount,
+      total,
+      sent: 0,
+      failed: 0,
+      ratePerSec: rate,
+      startedAt: new Date().toISOString(),
+    };
+
+    const tickMs = 100;
+    let carry = 0;
+    let seq = 0;
+    this.moBatchTimer = setInterval(() => {
+      if (!this.moBatchStatus.running) return;
+      carry += rate / (1000 / tickMs);
+      const batch = Math.floor(carry);
+      carry -= batch;
+      for (let i = 0; i < batch; i++) {
+        if (seq >= total) {
+          this.stopMoBatch();
+          return;
+        }
+        seq++;
+        const suffix = String(seq % 10000).padStart(4, '0');
+        const phone = `${prefix}${suffix}`;
+        const content = params.content
+          .replace(/\{seq\}/g, String(seq))
+          .replace(/\{phone\}/g, phone);
+        void Promise.resolve(
+          srv.pushMo({
+            srcPhone: phone,
+            destId: params.destId,
+            content,
+            encodingMode: params.encodingMode,
+            udhMode: params.udhMode,
+            targetAccount: params.targetAccount,
+            targetSessionId: params.targetSessionId,
+          })
+        )
+          .then(() => {
+            this.moBatchStatus.sent++;
+          })
+          .catch((err: unknown) => {
+            this.moBatchStatus.failed++;
+            this.moBatchStatus.lastError = err instanceof Error ? err.message : String(err);
+          });
+      }
+      if (seq >= total) {
+        this.stopMoBatch();
+      }
+    }, tickMs);
+    this.moBatchTimer.unref?.();
+    return this.getMoBatchStatus();
   }
 
   recordMoMessage(event: MoDeliverEvent): void {

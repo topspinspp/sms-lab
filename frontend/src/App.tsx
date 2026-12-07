@@ -85,6 +85,9 @@ export default function App() {
   const [packetsPaused, setPacketsPaused] = useState(false);
 
   const [activeRun, setActiveRun] = useState<TestRunRecord | null>(null);
+  const [activeRuns, setActiveRuns] = useState<TestRunRecord[]>([]);
+  const activeRunIdRef = useRef<string | null>(null);
+  activeRunIdRef.current = activeRun?.id ?? null;
   const [latestSnapshot, setLatestSnapshot] = useState<MetricsSnapshot | null>(null);
   const [historySeries, setHistorySeries] = useState<MetricsSnapshot[]>([]);
   const [latestHistoryRun, setLatestHistoryRun] = useState<TestRunRecord | null>(null);
@@ -159,6 +162,7 @@ export default function App() {
       api.getActiveLoadTest().catch(() => ({
         running: false,
         run: null,
+        runs: [] as Array<{ run: TestRunRecord; latestSnapshot: MetricsSnapshot | null }>,
         latestSnapshot: null,
         snapshots: undefined as MetricsSnapshot[] | undefined,
       })),
@@ -183,6 +187,7 @@ export default function App() {
       setPackets(pkts);
     }
     setActiveRun(act.run);
+    setActiveRuns((act.runs ?? []).map((item) => item.run));
     setLatestHistoryRun(runs[0] ?? null);
 
     if (act.snapshots && act.snapshots.length > 0) {
@@ -321,6 +326,9 @@ export default function App() {
           const msg = JSON.parse(evt.data);
           if (msg.type === 'metrics_tick') {
             const snap = msg.payload as MetricsSnapshot;
+            if (activeRunIdRef.current && snap.runId !== activeRunIdRef.current) {
+              return;
+            }
             setLatestSnapshot(snap);
             setHistorySeries((prev) => {
               if (prev.length > 0 && prev[0].runId !== snap.runId) {
@@ -338,16 +346,31 @@ export default function App() {
           } else if (msg.type === 'run_state') {
             const run = msg.payload as TestRunRecord;
             if (run.status === 'running' || run.status === 'draining') {
+              setActiveRuns((prev) => {
+                const exists = prev.some((r) => r.id === run.id);
+                return exists ? prev.map((r) => (r.id === run.id ? run : r)) : [...prev, run];
+              });
               setActiveRun((prevRun) => {
-                if (prevRun?.id !== run.id && run.status === 'running') {
-                  setHistorySeries([]);
+                if (!prevRun || prevRun.id === run.id) {
+                  if (prevRun?.id !== run.id && run.status === 'running') {
+                    setHistorySeries([]);
+                  }
+                  return run;
                 }
-                return run;
+                return prevRun;
               });
             } else {
-              setActiveRun(null);
+              setActiveRuns((prev) => {
+                const remaining = prev.filter((r) => r.id !== run.id);
+                if (activeRunIdRef.current === run.id) {
+                  setActiveRun(remaining[0] ?? null);
+                }
+                return remaining;
+              });
               setLatestHistoryRun(run);
-              if (run.summary) setLatestSnapshot(run.summary);
+              if (activeRunIdRef.current === run.id && run.summary) {
+                setLatestSnapshot(run.summary);
+              }
             }
           } else if (msg.type === 'mock_inbox') {
             const item = msg.payload as MockInboxItem;
@@ -431,6 +454,17 @@ export default function App() {
         {activeTab === 'dashboard' && (
           <DashboardPage
             activeRun={activeRun}
+            activeRuns={activeRuns}
+            onSelectRun={(runId) => {
+              const found = activeRuns.find((r) => r.id === runId);
+              if (found) {
+                setActiveRun(found);
+                void api.getActiveLoadTest(runId).then((res) => {
+                  if (res.snapshots) setHistorySeries(res.snapshots);
+                  if (res.latestSnapshot) setLatestSnapshot(res.latestSnapshot);
+                });
+              }
+            }}
             latestSnapshot={latestSnapshot}
             historySeries={historySeries}
             channels={channels}
@@ -443,14 +477,17 @@ export default function App() {
           <LoadTestConfigPage
             channels={channels}
             templates={templates}
-            isRunning={activeRun !== null}
+            isRunning={activeRuns.length > 0 || activeRun !== null}
+            occupiedChannelIds={Array.from(
+              new Set(activeRuns.flatMap((r) => r.config.channelIds))
+            )}
             draft={loadTestDraftRef.current}
             onDraftChange={handleLoadTestDraftChange}
             prefillConfig={prefillConfig}
             onConsumePrefill={() => setPrefillConfig(null)}
             onSelectedChannelsChange={setLoadTestChannelIds}
             onStarted={() => {
-              setHistorySeries([]);
+              void refreshStatic();
               setActiveTab('dashboard');
             }}
           />

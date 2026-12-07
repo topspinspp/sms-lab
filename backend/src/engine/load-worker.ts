@@ -13,7 +13,7 @@ import {
 } from '../protocols/codec-helper.js';
 import type { ISmsClient, MoDeliverEvent, RawPacketEvent } from '../protocols/common.js';
 import { createSmsClient } from '../protocols/inspector.js';
-import { DynamicRateLimiter } from './rate-limiter.js';
+import { DynamicRateLimiter, getStagesTotalDurationSec } from './rate-limiter.js';
 
 export interface LoadWorkerChannelShard {
   channel: ChannelConfig;
@@ -82,7 +82,7 @@ interface ActivePool {
   rrIndex: number;
 }
 
-const PLACEHOLDER_RE = /\{(seq|rand6|time|phone)\}/;
+const PLACEHOLDER_RE = /\{([a-zA-Z0-9_]+)\}/;
 const WORKER_CONNECT_BATCH_SIZE = 20;
 
 function gcd(a: number, b: number): number {
@@ -489,10 +489,14 @@ async function main() {
 
   const refNumGen = new RefNumGenerator();
   const startMs = performance.now();
+  const stagesTotalSec =
+    config.loadMode === 'stages' ? getStagesTotalDurationSec(config.stages) : 0;
   const maxDurationMs =
     config.loadMode === 'fixed_count'
       ? Math.max(60_000, (config.durationSec || 300) * 1000)
-      : Math.max(1000, (config.durationSec || 30) * 1000);
+      : config.loadMode === 'stages' && stagesTotalSec > 0
+        ? stagesTotalSec * 1000
+        : Math.max(1000, (config.durationSec || 30) * 1000);
   const targetTotalMsgs =
     config.loadMode === 'fixed_count'
       ? Math.max(1, config.totalMessages || 1000)
@@ -501,7 +505,16 @@ async function main() {
   const phonePrefix =
     (config.phonePrefix || '1380013').replace(/\D/g, '').slice(0, 7) || '1380013';
   const phonePool = config.phonePool ?? [];
-  const nextPhone = (seq: number): string => {
+  const csvDataPool = config.csvDataPool ?? [];
+  const getCsvRow = (seq: number): Record<string, string> | undefined => {
+    if (csvDataPool.length === 0) return undefined;
+    return csvDataPool[seq % csvDataPool.length];
+  };
+  const nextPhone = (seq: number, row?: Record<string, string>): string => {
+    if (config.phoneMode === 'csv' && row) {
+      const candidate = row.phone || row.mobile || row.tel || Object.values(row)[0];
+      if (candidate) return candidate.trim();
+    }
     if (config.phoneMode === 'pool' && phonePool.length > 0) {
       return phonePool[seq % phonePool.length];
     }
@@ -524,13 +537,21 @@ async function main() {
     return cachedTimeStr;
   };
 
-  const expandTemplate = (tpl: string, seq: number, phone: string): string => {
+  const expandTemplate = (
+    tpl: string,
+    seq: number,
+    phone: string,
+    csvRow?: Record<string, string>
+  ): string => {
     const rand6 = String(Math.floor(100000 + Math.random() * 900000));
-    return tpl
-      .replace(/\{seq\}/g, String(seq))
-      .replace(/\{rand6\}/g, rand6)
-      .replace(/\{time\}/g, getTimeStr())
-      .replace(/\{phone\}/g, phone);
+    return tpl.replace(/\{([a-zA-Z0-9_]+)\}/g, (full, key: string) => {
+      if (key === 'seq') return String(seq);
+      if (key === 'rand6') return rand6;
+      if (key === 'time') return getTimeStr();
+      if (key === 'phone') return phone;
+      if (csvRow && csvRow[key] !== undefined) return csvRow[key];
+      return full;
+    });
   };
 
   const allClients: ISmsClient[] = [];
@@ -605,7 +626,8 @@ async function main() {
           const client = pool.clients[pool.rrIndex++ % pool.clients.length];
 
           const batchSize = Math.max(1, Math.min(100, config.batchPhonesPerSubmit ?? 1));
-          const primaryPhone = nextPhone(globalSeq * batchSize);
+          const csvRow = config.phoneMode === 'csv' ? getCsvRow(globalSeq) : undefined;
+          const primaryPhone = nextPhone(globalSeq * batchSize, csvRow);
           let phones: string[] | undefined;
           if (batchSize > 1) {
             phones = [primaryPhone];
@@ -623,7 +645,7 @@ async function main() {
               chunks = materializePreparedSms(scenario.precompiled, refNum);
             } else {
               const rawText = scenario.hasPlaceholders
-                ? expandTemplate(scenario.content, globalSeq, primaryPhone)
+                ? expandTemplate(scenario.content, globalSeq, primaryPhone, csvRow)
                 : scenario.content;
               chunks = prepareSmsSegmentsFast(rawText, {
                 encodingMode: config.encodingMode,

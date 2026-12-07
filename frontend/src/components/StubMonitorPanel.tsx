@@ -1,9 +1,10 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type {
   CarrierKey,
   MockGatewayConfig,
   StubCarrierSummary,
   StubTelemetryPoint,
+  StubTelemetryRollupPoint,
   StubTelemetrySnapshot,
 } from '@sms-lab/shared';
 import {
@@ -12,9 +13,13 @@ import {
   ArrowRight,
   ChevronDown,
   ChevronUp,
+  History,
   Layers,
   ShieldCheck,
+  UserCheck,
   Users,
+  VolumeX,
+  ZapOff,
 } from 'lucide-react';
 import {
   Area,
@@ -29,6 +34,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
+import { api } from '../api/client.ts';
 import { ProtocolBadge } from './StatusBadge.tsx';
 import {
   downsampleSeries,
@@ -39,6 +45,7 @@ import {
 
 type MonitorScope = 'all' | CarrierKey;
 type AllChartMode = 'total' | 'carriers' | 'split';
+type LongTermRange = null | '6h' | '24h' | '7d';
 
 const CARRIER_UI: Record<
   CarrierKey,
@@ -67,11 +74,25 @@ const CARRIER_UI: Record<
     scopeLineColor: 'var(--scope-ctcc)',
     protocolText: 'SMGP 3.0',
   },
+  intl: {
+    shortLabel: '国际 SMPP',
+    color: '#7C3AED',
+    scopeLineColor: '#A78BFA',
+    protocolText: 'SMPP 3.4',
+  },
+  http: {
+    shortLabel: 'HTTP 网关',
+    color: '#D97706',
+    scopeLineColor: '#FBBF24',
+    protocolText: 'HTTP / Webhook',
+  },
 };
 
 function protocolCarrier(proto: MockGatewayConfig['protocol']): CarrierKey {
   if (proto === 'sgip12') return 'cucc';
   if (proto === 'smgp3') return 'ctcc';
+  if (proto === 'smpp34') return 'intl';
+  if (proto === 'http_gw') return 'http';
   return 'cmcc';
 }
 
@@ -80,7 +101,13 @@ function buildFallbackTelemetry(
   rulesCount: number,
   accountsCount: number
 ): StubTelemetrySnapshot {
-  const buckets: Record<CarrierKey, MockGatewayConfig[]> = { cmcc: [], cucc: [], ctcc: [] };
+  const buckets: Record<CarrierKey, MockGatewayConfig[]> = {
+    cmcc: [],
+    cucc: [],
+    ctcc: [],
+    intl: [],
+    http: [],
+  };
   const errMap: Record<string, number> = {};
   let totalSessions = 0;
   let runningInstances = 0;
@@ -168,11 +195,16 @@ function buildFallbackTelemetry(
     cmpp3: { inboundTps: 0, reportTps: 0, sessions: 0 },
     sgip12: { inboundTps: 0, reportTps: 0, sessions: 0 },
     smgp3: { inboundTps: 0, reportTps: 0, sessions: 0 },
+    smpp34: { inboundTps: 0, reportTps: 0, sessions: 0 },
+    http_gw: { inboundTps: 0, reportTps: 0, sessions: 0 },
   };
   for (const m of mocks) {
-    perProtocol[m.protocol].inboundTps += m.inboundSubmitTps ?? 0;
-    perProtocol[m.protocol].reportTps += m.outboundReportTps ?? 0;
-    perProtocol[m.protocol].sessions += m.activeSessions;
+    const slot = perProtocol[m.protocol];
+    if (slot) {
+      slot.inboundTps += m.inboundSubmitTps ?? 0;
+      slot.reportTps += m.outboundReportTps ?? 0;
+      slot.sessions += m.activeSessions;
+    }
   }
 
   const now = new Date();
@@ -278,7 +310,87 @@ export function StubMonitorPanel({
   const [scope, setScope] = useState<MonitorScope>('all');
   const [chartMode, setChartMode] = useState<AllChartMode>('total');
   const [windowSec, setWindowSec] = useState<TimeWindowSec>(300);
+  const [longTermRange, setLongTermRange] = useState<LongTermRange>(null);
+  const [longTermHistory, setLongTermHistory] = useState<StubTelemetryRollupPoint[]>([]);
+  const [loadingLongTerm, setLoadingLongTerm] = useState(false);
+  const [actionBusy, setActionBusy] = useState<string | null>(null);
+  const [actionFeedback, setActionFeedback] = useState<string | null>(null);
   const [collapsed, setCollapsed] = useState(false);
+
+  useEffect(() => {
+    if (!longTermRange) return;
+    let active = true;
+    setLoadingLongTerm(true);
+    api
+      .getStubTelemetryHistory(longTermRange)
+      .then((rows) => {
+        if (active) setLongTermHistory(rows);
+      })
+      .catch(() => {
+        if (active) setLongTermHistory([]);
+      })
+      .finally(() => {
+        if (active) setLoadingLongTerm(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [longTermRange]);
+
+  const handleSessionKick = async (
+    instanceId: string,
+    sessionId: string,
+    mode: 'graceful' | 'rst'
+  ) => {
+    setActionBusy(`${sessionId}:${mode}`);
+    try {
+      await api.kickStubSession(instanceId, sessionId, mode);
+      setActionFeedback(
+        mode === 'rst' ? `已向会话 ${sessionId} 发送 TCP RST 闪断` : `已优雅踢断会话 ${sessionId}`
+      );
+    } catch (err) {
+      setActionFeedback(err instanceof Error ? err.message : '操作失败');
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  const handleSessionBlackhole = async (
+    instanceId: string,
+    sessionId: string,
+    nextEnabled: boolean
+  ) => {
+    setActionBusy(`${sessionId}:bh`);
+    try {
+      await api.setStubSessionBlackhole(instanceId, sessionId, nextEnabled);
+      setActionFeedback(
+        nextEnabled ? `会话 ${sessionId} 已进入黑洞静音（不回包）` : `会话 ${sessionId} 已解除黑洞`
+      );
+    } catch (err) {
+      setActionFeedback(err instanceof Error ? err.message : '操作失败');
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  const handleAccountKick = async (account: string, mode: 'graceful' | 'rst') => {
+    setActionBusy(`acc:${account}`);
+    try {
+      const targetInsts = (data.instances.length > 0 ? data.instances : mocks).filter((m) =>
+        m.sessions?.some((s) => s.account === account)
+      );
+      let totalKicked = 0;
+      for (const inst of targetInsts) {
+        const res = await api.kickStubAccount(inst.id ?? inst.protocol, account, mode);
+        totalKicked += res.kickedCount;
+      }
+      setActionFeedback(`已断开账号 ${account} 的 ${totalKicked} 条在线连接`);
+    } catch (err) {
+      setActionFeedback(err instanceof Error ? err.message : '踢断账号失败');
+    } finally {
+      setActionBusy(null);
+    }
+  };
 
   const data = useMemo(
     () => telemetry ?? buildFallbackTelemetry(mocks, rulesCount, accountsCount),
@@ -306,9 +418,13 @@ export function StubMonitorPanel({
       cmccIn: p.cmccInboundTps,
       cuccIn: p.cuccInboundTps,
       ctccIn: p.ctccInboundTps,
+      intlIn: p.intlInboundTps ?? 0,
+      httpIn: p.httpInboundTps ?? 0,
       cmccRpt: p.cmccReportTps,
       cuccRpt: p.cuccReportTps,
       ctccRpt: p.ctccReportTps,
+      intlRpt: p.intlReportTps ?? 0,
+      httpRpt: p.httpReportTps ?? 0,
       cmpp2In: p.perProtocol?.cmpp2?.inboundTps ?? 0,
       cmpp3In: p.perProtocol?.cmpp3?.inboundTps ?? 0,
     }));
@@ -319,9 +435,13 @@ export function StubMonitorPanel({
         cmccIn = 0,
         cuccIn = 0,
         ctccIn = 0,
+        intlIn = 0,
+        httpIn = 0,
         cmccRpt = 0,
         cuccRpt = 0,
         ctccRpt = 0,
+        intlRpt = 0,
+        httpRpt = 0,
         cmpp2In = 0,
         cmpp3In = 0;
       const n = bucket.length;
@@ -332,9 +452,13 @@ export function StubMonitorPanel({
         cmccIn += b.cmccIn;
         cuccIn += b.cuccIn;
         ctccIn += b.ctccIn;
+        intlIn += b.intlIn;
+        httpIn += b.httpIn;
         cmccRpt += b.cmccRpt;
         cuccRpt += b.cuccRpt;
         ctccRpt += b.ctccRpt;
+        intlRpt += b.intlRpt;
+        httpRpt += b.httpRpt;
         cmpp2In += b.cmpp2In;
         cmpp3In += b.cmpp3In;
       }
@@ -345,9 +469,13 @@ export function StubMonitorPanel({
         cmccIn: round1(cmccIn, n),
         cuccIn: round1(cuccIn, n),
         ctccIn: round1(ctccIn, n),
+        intlIn: round1(intlIn, n),
+        httpIn: round1(httpIn, n),
         cmccRpt: round1(cmccRpt, n),
         cuccRpt: round1(cuccRpt, n),
         ctccRpt: round1(ctccRpt, n),
+        intlRpt: round1(intlRpt, n),
+        httpRpt: round1(httpRpt, n),
         cmpp2In: round1(cmpp2In, n),
         cmpp3In: round1(cmpp3In, n),
       };
@@ -397,6 +525,8 @@ export function StubMonitorPanel({
       authenticated: boolean;
       receivedCount: number;
       failedCount: number;
+      blackhole?: boolean;
+      missedHeartbeats?: number;
     }> = [];
     for (const inst of scopedInstances) {
       for (const s of inst.sessions ?? []) {
@@ -412,11 +542,25 @@ export function StubMonitorPanel({
           authenticated: s.authenticated,
           receivedCount: s.receivedCount,
           failedCount: s.failedCount,
+          blackhole: s.blackhole,
+          missedHeartbeats: s.missedHeartbeats,
         });
       }
     }
     return rows;
   }, [scopedInstances]);
+
+  const longTermSeries = useMemo(
+    () =>
+      longTermHistory.map((p) => ({
+        t: p.timeLabel,
+        avgIn: p.avgInboundTps,
+        peakIn: p.peakInboundTps,
+        avgRpt: p.avgReportTps,
+        sessions: p.activeSessions,
+      })),
+    [longTermHistory]
+  );
 
   const scopedErrorCounts =
     scope === 'all' ? data.errorCodeCounts : activeCarrier?.errorCodeCounts ?? {};
@@ -523,10 +667,31 @@ export function StubMonitorPanel({
               <div className="flex flex-wrap items-center gap-2">
                 <TimeWindowSelector
                   value={windowSec}
-                  onChange={setWindowSec}
+                  onChange={(w) => {
+                    setLongTermRange(null);
+                    setWindowSec(w);
+                  }}
                   ariaLabel="挡板监控采样时间窗口"
                 />
-                {scope === 'all' && (
+                <div className="flex items-center rounded-[5px] border border-scope-line bg-scope p-0.5 text-xs">
+                  <History className="mx-1.5 h-3 w-3 text-scope-ink-3" />
+                  {(['6h', '24h', '7d'] as const).map((r) => (
+                    <button
+                      key={r}
+                      type="button"
+                      onClick={() => setLongTermRange(longTermRange === r ? null : r)}
+                      className={`rounded-[4px] px-2 py-0.5 font-mono text-[11px] font-medium transition-colors ${
+                        longTermRange === r
+                          ? 'bg-scope-pill text-scope-ink'
+                          : 'text-scope-ink-3 hover:text-scope-ink'
+                      }`}
+                      title="查询 SQLite 持久化 1 分钟聚合长周期趋势"
+                    >
+                      {r}
+                    </button>
+                  ))}
+                </div>
+                {scope === 'all' && !longTermRange && (
                   <div className="flex items-center rounded-[5px] border border-scope-line bg-scope p-0.5 text-xs">
                     {(
                       [
@@ -556,7 +721,66 @@ export function StubMonitorPanel({
             <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_310px]">
               {/* Left Chart Area */}
               <div className="min-w-0 p-4">
-                {scope === 'all' ? (
+                {longTermRange ? (
+                  <div className="h-[244px] rounded-[6px] border border-scope-line bg-scope-canvas p-2">
+                    {loadingLongTerm ? (
+                      <div className="flex h-full items-center justify-center text-xs text-scope-ink-3">
+                        正在加载 {longTermRange} 持久化趋势...
+                      </div>
+                    ) : longTermSeries.length === 0 ? (
+                      <div className="flex h-full items-center justify-center text-xs text-scope-ink-3">
+                        暂无 {longTermRange} 持久化聚合数据（系统每分钟自动落库一次）
+                      </div>
+                    ) : (
+                      <ResponsiveContainer width="100%" height="100%">
+                        <AreaChart data={longTermSeries}>
+                          <CartesianGrid strokeDasharray="2 4" stroke="var(--scope-grid)" />
+                          <XAxis dataKey="t" stroke="var(--scope-axis)" fontSize={11} />
+                          <YAxis stroke="var(--scope-axis)" fontSize={11} />
+                          <Tooltip
+                            contentStyle={{
+                              backgroundColor: 'var(--scope-tooltip-bg)',
+                              borderColor: 'var(--scope-tooltip-border)',
+                              borderRadius: '6px',
+                              fontSize: '12px',
+                              color: 'var(--scope-tooltip-ink)',
+                            }}
+                          />
+                          <Legend wrapperStyle={{ fontSize: '11px' }} />
+                          <Area
+                            type="monotone"
+                            dataKey="peakIn"
+                            name={`峰值入站/s (${longTermRange})`}
+                            stroke="var(--scope-warn)"
+                            fill="transparent"
+                            strokeWidth={1.6}
+                            strokeDasharray="3 3"
+                            isAnimationActive={false}
+                          />
+                          <Area
+                            type="monotone"
+                            dataKey="avgIn"
+                            name="分钟均入站/s"
+                            stroke="var(--scope-sky)"
+                            fill="var(--scope-sky)"
+                            fillOpacity={0.18}
+                            strokeWidth={2}
+                            isAnimationActive={false}
+                          />
+                          <Area
+                            type="monotone"
+                            dataKey="avgRpt"
+                            name="分钟均回执/s"
+                            stroke="var(--scope-ok)"
+                            fill="transparent"
+                            strokeWidth={1.6}
+                            isAnimationActive={false}
+                          />
+                        </AreaChart>
+                      </ResponsiveContainer>
+                    )}
+                  </div>
+                ) : scope === 'all' ? (
                   <div
                     className={`grid gap-4 ${
                       chartMode === 'split' ? 'grid-cols-1 xl:grid-cols-2' : 'grid-cols-1'
@@ -691,7 +915,15 @@ export function StubMonitorPanel({
                         <Area
                           type="monotone"
                           dataKey={
-                            scope === 'cmcc' ? 'cmccIn' : scope === 'cucc' ? 'cuccIn' : 'ctccIn'
+                            scope === 'cmcc'
+                              ? 'cmccIn'
+                              : scope === 'cucc'
+                                ? 'cuccIn'
+                                : scope === 'ctcc'
+                                  ? 'ctccIn'
+                                  : scope === 'intl'
+                                    ? 'intlIn'
+                                    : 'httpIn'
                           }
                           name={`${CARRIER_UI[scope].shortLabel} 入站/s`}
                           stroke={CARRIER_UI[scope].scopeLineColor}
@@ -702,7 +934,15 @@ export function StubMonitorPanel({
                         <Area
                           type="monotone"
                           dataKey={
-                            scope === 'cmcc' ? 'cmccRpt' : scope === 'cucc' ? 'cuccRpt' : 'ctccRpt'
+                            scope === 'cmcc'
+                              ? 'cmccRpt'
+                              : scope === 'cucc'
+                                ? 'cuccRpt'
+                                : scope === 'ctcc'
+                                  ? 'ctccRpt'
+                                  : scope === 'intl'
+                                    ? 'intlRpt'
+                                    : 'httpRpt'
                           }
                           name="出站回执/s"
                           stroke="var(--scope-warn)"
@@ -824,7 +1064,15 @@ export function StubMonitorPanel({
               {data.carriers.map((c) => {
                 const ui = CARRIER_UI[c.carrier];
                 const sparkKey =
-                  c.carrier === 'cmcc' ? 'cmccIn' : c.carrier === 'cucc' ? 'cuccIn' : 'ctccIn';
+                  c.carrier === 'cmcc'
+                    ? 'cmccIn'
+                    : c.carrier === 'cucc'
+                      ? 'cuccIn'
+                      : c.carrier === 'ctcc'
+                        ? 'ctccIn'
+                        : c.carrier === 'intl'
+                          ? 'intlIn'
+                          : 'httpIn';
                 return (
                   <div
                     key={c.carrier}
@@ -997,6 +1245,88 @@ export function StubMonitorPanel({
             </div>
           )}
 
+          {/* Per-SP Account Telemetry Drill-down */}
+          {data.byAccount && data.byAccount.length > 0 && (
+            <div className="overflow-hidden rounded-[8px] border border-line bg-bench">
+              <div className="flex items-center justify-between border-b border-line px-4 py-2.5">
+                <div className="flex items-center gap-2 text-xs font-semibold text-ink">
+                  <UserCheck className="h-3.5 w-3.5 text-brand" />
+                  <span>按 SP 账号实时流量、流控与日配额监控</span>
+                </div>
+                <span className="font-mono text-[11px] text-ink-3 tabular-nums">
+                  {data.byAccount.length} 个活跃账号
+                </span>
+              </div>
+              <div className="overflow-x-auto bg-panel">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-line bg-bench text-ink-2">
+                    <tr>
+                      <th className="py-2 pl-4 pr-2 font-medium">SP 账号</th>
+                      <th className="px-2 py-2 font-medium">在线会话</th>
+                      <th className="px-2 py-2 font-medium">入站 TPS / 限速</th>
+                      <th className="px-2 py-2 font-medium">今日用量 / 日配额</th>
+                      <th className="px-2 py-2 font-medium">受理率 / 流控</th>
+                      <th className="px-2 py-2 font-medium">接入端口</th>
+                      <th className="py-2 pl-2 pr-4 text-right font-medium">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-line font-mono tabular-nums">
+                    {data.byAccount.map((acc) => (
+                      <tr key={acc.account} className="hover:bg-hover">
+                        <td className="py-2 pl-4 pr-2 font-semibold text-ink">{acc.account}</td>
+                        <td className="px-2 py-2 text-brand">{acc.activeSessions}</td>
+                        <td className="px-2 py-2">
+                          <span className="text-brand">{acc.inboundTps}</span>
+                          <span className="text-ink-3">
+                            {' '}
+                            / {acc.maxTps > 0 ? `${acc.maxTps}/s` : '不限'}
+                          </span>
+                        </td>
+                        <td className="px-2 py-2 text-ink-2">
+                          {acc.dailyUsed} / {acc.dailyQuota > 0 ? acc.dailyQuota : '不限'}
+                        </td>
+                        <td className="px-2 py-2">
+                          <span className={acc.acceptRatePct < 95 ? 'text-danger' : 'text-ok'}>
+                            {acc.acceptRatePct}%
+                          </span>
+                          <span className="ml-2 text-ink-3">流控 {acc.throttled}</span>
+                        </td>
+                        <td className="px-2 py-2 font-sans text-[11px] text-ink-3">
+                          {acc.instances.join(', ')}
+                        </td>
+                        <td className="py-2 pl-2 pr-4 text-right font-sans">
+                          {acc.activeSessions > 0 && (
+                            <button
+                              type="button"
+                              disabled={actionBusy === `acc:${acc.account}`}
+                              onClick={() => handleAccountKick(acc.account, 'graceful')}
+                              className="rounded border border-danger/35 bg-danger/10 px-2 py-0.5 text-[11px] font-medium text-danger hover:bg-danger/20 disabled:opacity-50"
+                            >
+                              踢断全部
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {actionFeedback && (
+            <div className="flex items-center justify-between rounded-[6px] border border-brand/30 bg-brand/5 px-3 py-1.5 text-xs text-ink">
+              <span>{actionFeedback}</span>
+              <button
+                type="button"
+                onClick={() => setActionFeedback(null)}
+                className="text-ink-3 hover:text-ink"
+              >
+                关闭
+              </button>
+            </div>
+          )}
+
           {/* Diagnostics Bottom Row: Error Code Distribution + Active External Client Sessions */}
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
             <div className="overflow-hidden rounded-[8px] border border-line bg-bench">
@@ -1047,7 +1377,8 @@ export function StubMonitorPanel({
                         <th className="py-2 pl-3 pr-2 font-medium">协议/端口</th>
                         <th className="px-2 py-2 font-medium">客户端地址</th>
                         <th className="px-2 py-2 font-medium">SP 账号</th>
-                        <th className="py-2 pl-2 pr-3 text-right font-medium">收 / 拒</th>
+                        <th className="px-2 py-2 text-right font-medium">收 / 拒</th>
+                        <th className="py-2 pl-2 pr-3 text-right font-medium">会话混沌操作</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-line font-mono tabular-nums">
@@ -1062,12 +1393,58 @@ export function StubMonitorPanel({
                             {s.remoteIp}:{s.remotePort}
                           </td>
                           <td className="px-2 py-2 text-ink">
-                            {s.account || '(未鉴权)'}
+                            <span>{s.account || '(未鉴权)'}</span>
+                            {s.blackhole && (
+                              <span className="ml-1.5 rounded bg-warn/15 px-1 py-0.5 font-sans text-[10px] font-medium text-warn">
+                                黑洞中
+                              </span>
+                            )}
                           </td>
-                          <td className="py-2 pl-2 pr-3 text-right">
+                          <td className="px-2 py-2 text-right">
                             <span className="text-ok">{s.receivedCount}</span>
                             <span className="mx-1 text-ink-3">/</span>
                             <span className="text-danger">{s.failedCount}</span>
+                          </td>
+                          <td className="py-2 pl-2 pr-3 text-right font-sans">
+                            <div className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                title={s.blackhole ? '恢复正常回包' : '开启黑洞静音（不回任何 ACK/回执）'}
+                                disabled={actionBusy === `${s.sessionId}:bh`}
+                                onClick={() =>
+                                  handleSessionBlackhole(s.instanceId, s.sessionId, !s.blackhole)
+                                }
+                                className={`inline-flex items-center gap-0.5 rounded border px-1.5 py-0.5 text-[10px] font-medium ${
+                                  s.blackhole
+                                    ? 'border-warn bg-warn/20 text-warn'
+                                    : 'border-line bg-bench text-ink-2 hover:border-warn hover:text-warn'
+                                }`}
+                              >
+                                <VolumeX className="h-3 w-3" />
+                                <span>{s.blackhole ? '解除黑洞' : '黑洞'}</span>
+                              </button>
+                              <button
+                                type="button"
+                                title="发送 TCP FIN 优雅断开"
+                                disabled={actionBusy === `${s.sessionId}:graceful`}
+                                onClick={() =>
+                                  handleSessionKick(s.instanceId, s.sessionId, 'graceful')
+                                }
+                                className="rounded border border-line bg-bench px-1.5 py-0.5 text-[10px] font-medium text-ink-2 hover:border-danger hover:text-danger"
+                              >
+                                踢断
+                              </button>
+                              <button
+                                type="button"
+                                title="发送 TCP RST 模拟链路闪断"
+                                disabled={actionBusy === `${s.sessionId}:rst`}
+                                onClick={() => handleSessionKick(s.instanceId, s.sessionId, 'rst')}
+                                className="inline-flex items-center gap-0.5 rounded border border-danger/35 bg-danger/10 px-1.5 py-0.5 text-[10px] font-medium text-danger hover:bg-danger/20"
+                              >
+                                <ZapOff className="h-3 w-3" />
+                                <span>RST</span>
+                              </button>
+                            </div>
                           </td>
                         </tr>
                       ))}
