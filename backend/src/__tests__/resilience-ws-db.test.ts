@@ -15,7 +15,11 @@ import type {
 import { SmsLabDatabase } from '../db/database.js';
 import { DynamicRateLimiter } from '../engine/rate-limiter.js';
 import { sendRunWebhookNotification } from '../engine/webhook.js';
-import { createSmsLabApp, installGracefulShutdown } from '../index.js';
+import {
+  createSmsLabApp,
+  installDaemonSignalGuard,
+  installGracefulShutdown,
+} from '../index.js';
 import { CmppClient } from '../protocols/cmpp/client.js';
 
 function baseConfig(overrides: Partial<LoadTestConfig> = {}): LoadTestConfig {
@@ -703,5 +707,18 @@ describe('Resilience, Rate Curves, Multi-Protocol Batch, WebSocket & DB Migratio
     await new Promise((r) => setTimeout(r, 20));
     assert.equal(shutdownCalls, 1);
     assert.deepEqual(exitCodes, [0]);
+
+    // Verify SIGHUP guard activates only for non-Windows daemon mode
+    const hupListeners: Array<() => void> = [];
+    const mockHupProc = {
+      on(sig: 'SIGHUP', fn: () => void) {
+        if (sig === 'SIGHUP') hupListeners.push(fn);
+      },
+    };
+    assert.equal(installDaemonSignalGuard({}, mockHupProc, 'linux'), false);
+    assert.equal(installDaemonSignalGuard({ SMS_LAB_DAEMON: '1' }, mockHupProc, 'win32'), false);
+    assert.equal(installDaemonSignalGuard({ SMS_LAB_DAEMON: '1' }, mockHupProc, 'linux'), true);
+    assert.equal(hupListeners.length, 1);
+    hupListeners[0](); // Must not throw or exit
   });
 });

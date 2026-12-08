@@ -1,8 +1,8 @@
-# SMS-Lab 部署文档 (`v1.4.1`)
+# SMS-Lab 部署文档 (`v1.4.2`)
 
 本文档说明如何在 **离线发布包**、**Windows 服务器**、**Linux (systemd / RHEL 7/8/9)**、**Nginx 反向代理** 以及 **Docker 容器** 环境中构建与部署 SMS-Lab（包含 **全功能多核并行压测模式** 与 **纯运营商挡板 / 多核 Worker 隔离模式**），并给出对接真实三大运营商网关时的网络与防火墙配置规范。
 
-> 若您正在从 `v1.0.0` ~ `v1.4.0` 升级至 `v1.4.1`，请先阅读 [升级指南 (UPGRADE.md)](UPGRADE.md)。
+> 若您正在从 `v1.0.0` ~ `v1.4.1` 升级至 `v1.4.2`，请先阅读 [升级指南 (UPGRADE.md)](UPGRADE.md)。
 
 ---
 
@@ -71,31 +71,52 @@
 ### 3.1 打包生成发布包（在构建机执行）
 
 ```bash
-# 全量构建 + 运行全量 14 套 / 82 项后端测试 + 生成 release/sms-lab-v1.4.0.tar.gz、.zip 及 SHA256SUMS.txt
+# 全量构建 + 运行全量后端测试 + 生成 release/sms-lab-v1.4.2.tar.gz、.zip 及 SHA256SUMS.txt
 npm run release
 ```
 
-### 3.2 Linux 离线解压启动
+### 3.2 Linux 离线解压启动（后台守护 & systemd 服务）
+
+`start.sh` 在 SSH / 交互终端下**默认以脱离控制终端的后台守护模式启动**（`nohup` + `detached/setsid` + 忽略 `SIGHUP` + 标准流重定向至 `logs/sms-lab.log` + PID 写入 `run/sms-lab.pid` + 启动健康探活），**关闭 SSH 客户端窗口后服务持续运行不中断**；在 `systemd` / Docker 环境或显式传入 `--foreground` (`-f`) 时自动切换为前台 `exec` 模式。
 
 ```bash
 # 1. 校验压缩包 SHA-256
 sha256sum -c SHA256SUMS.txt
 
-# 2. 解压至部署目录并启动（start.sh 默认开启 Worker 隔离并自动校验 Node 版本）
-tar -xzf sms-lab-v1.4.0.tar.gz -C /opt
-cd /opt/sms-lab-v1.4.0
+# 2. 解压至部署目录并授予脚本可执行权限
+tar -xzf sms-lab-v1.4.2.tar.gz -C /opt
+cd /opt/sms-lab-v1.4.2
+chmod +x start.sh start-high-perf.sh stop.sh restart.sh status.sh install-service.sh
 
-# 3. 常规启动（已默认开启 SMS_LAB_STUB_WORKERS=1）
+# 3. 后台守护启动（关闭 SSH 会话服务不会停掉；默认开启 SMS_LAB_STUB_WORKERS=1）
 PORT=3100 ./start.sh
-# 或使用高性能入口 / 纯挡板模式
+# 或使用高性能入口 / 纯挡板模式 / 显式前台调试
 PORT=3100 ./start-high-perf.sh
 ./start.sh --stub-only
+./start.sh --foreground
+
+# 4. 日常运维管理
+./status.sh          # 查看 PID、端口、健康状态与日志路径
+./restart.sh         # 优雅停机后重新拉起
+./stop.sh            # 发送 SIGTERM 优雅停机（自动归档挡板数据并刷盘 SQLite WAL）
+tail -f logs/sms-lab.log
 ```
+
+> **生产服务器强烈推荐（免疫 `systemd-logind` `KillUserProcesses=yes` 与开机自启）**：
+> 若线上 Linux 主机在 `/etc/systemd/logind.conf` 中启用了 `KillUserProcesses=yes`，退出 SSH 时 `systemd-logind` 可能会清理该用户会话下的所有后台进程。离线包内置了一键系统服务安装脚本，直接注册为标准 `systemd` 服务即可彻底免疫并实现开机自启与崩溃自动拉起：
+> ```bash
+> sudo PORT=3100 ./install-service.sh
+> # 查看状态与日志
+> sudo systemctl status sms-lab
+> sudo journalctl -u sms-lab -f
+> # 如需卸载服务
+> sudo ./install-service.sh --uninstall
+> ```
 
 ### 3.3 Windows 离线解压启动
 
-1. 验证哈希：`Get-FileHash sms-lab-v1.4.0.zip -Algorithm SHA256` 并对照 `SHA256SUMS.txt`。
-2. 解压 `sms-lab-v1.4.0.zip` 至如 `C:\opt\sms-lab-v1.4.0\`。
+1. 验证哈希：`Get-FileHash sms-lab-v1.4.2.zip -Algorithm SHA256` 并对照 `SHA256SUMS.txt`。
+2. 解压 `sms-lab-v1.4.2.zip` 至如 `C:\opt\sms-lab-v1.4.2\`。
 3. 双击 **`start.bat`**，或在 PowerShell 中运行 **`.\start.ps1`**（支持透传参数如 `.\start.ps1 --stub-only` 或 `--no-stub-workers`）即可在 `http://127.0.0.1:3100` 启动服务。
 
 ---
@@ -283,7 +304,7 @@ node backend/dist/index.js --stub-only --stub-workers
 ```bash
 # 1. 健康探针与版本核验
 curl -s http://127.0.0.1:3100/api/health
-# 预期返回: {"ok":true,"version":"1.4.0","mode":"full",...,"mockGateways":[{"id":"mock-cmpp2","protocol":"cmpp2","running":true,"host":"0.0.0.0","port":7890},...]}
+# 预期返回: {"ok":true,"version":"1.4.2","mode":"full",...,"mockGateways":[{"id":"mock-cmpp2","protocol":"cmpp2","running":true,"host":"0.0.0.0","port":7890},...]}
 
 # 2. 验证挡板监控遥测与 Prometheus 指标端点
 curl -sf http://127.0.0.1:3100/api/stub/telemetry | head -c 240

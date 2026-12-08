@@ -69,6 +69,24 @@ export function installGracefulShutdown(
   proc.on('SIGTERM', () => handle('SIGTERM'));
 }
 
+/**
+ * When started in background daemon mode (`SMS_LAB_DAEMON=1`), ignore SIGHUP so
+ * closing an SSH session or controlling terminal never terminates the server.
+ */
+export function installDaemonSignalGuard(
+  env: NodeJS.ProcessEnv = process.env,
+  proc: { on(signal: 'SIGHUP', listener: () => void): unknown } = process,
+  platform: NodeJS.Platform = process.platform
+): boolean {
+  if (platform === 'win32') return false;
+  const flag = (env.SMS_LAB_DAEMON ?? '').trim().toLowerCase();
+  if (flag !== '1' && flag !== 'true') return false;
+  proc.on('SIGHUP', () => {
+    console.log('[SMS-Lab] Ignored SIGHUP in daemon mode (use SIGTERM or stop.sh to stop).');
+  });
+  return true;
+}
+
 export async function createSmsLabApp(options: SmsLabAppOptions = {}) {
   const db = new SmsLabDatabase(options.dbPath);
   const recovered = db.recoverInterruptedRuns();
@@ -269,6 +287,7 @@ const isMain =
   path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 
 if (isMain) {
+  installDaemonSignalGuard();
   createSmsLabApp()
     .then(({ port, mockManager, shutdown }) => {
       installGracefulShutdown(shutdown);

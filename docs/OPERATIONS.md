@@ -1,4 +1,4 @@
-# SMS-Lab 运维手册 (`v1.4.1`)
+# SMS-Lab 运维手册 (`v1.4.2`)
 
 本文档面向平台管理员与测试运维人员，涵盖 SMS-Lab 的多核并发架构与有界资源模型（含 **发压/挡板双侧 Worker 线程隔离**、`DelayWheel` 时间轮与客户端抓包抽样）、Prometheus `/metrics` 监控与日常巡检、SQLite 数据库备份/迁移/容灾恢复、30,000+ PDU/s 高并发调优、安全基线、三大运营商协议错误码及故障排查 SOP。
 
@@ -49,7 +49,7 @@ curl -sf http://127.0.0.1:3100/api/health
 ```json
 {
   "ok": true,
-  "version": "1.4.1",
+  "version": "1.4.2",
   "mode": "full",
   "timestamp": "2026-12-01T10:00:00.000Z",
   "runningLoadTest": false,
@@ -216,6 +216,7 @@ $$\text{Max PDU TPS} \approx \frac{\text{通道数} \times \text{每通道连接
 | **3. 压测触发 `SLA 熔断终止`** | 前往监控大盘「失败样本明细」或历史报告核查具体违例原因（成功率低于阈值 / P99 超时 / 连续失败超限）及失败采样详情。 |
 | **4. 乱码或 `?` 替换** | 避免用 `gbk` / `ascii` 发送生僻字和复合 Emoji，请切换为 `auto` 或 `ucs2`；确认长短信 UDH 模式（`6byte` vs `7byte`）与对端一致。 |
 | **5. 压测面板不刷新** | 经 Nginx 反代需正确配置 `/ws` 的 `Upgrade` / `Connection` 与长读超时。 |
+| **6. 关闭 SSH 客户端后服务停止** | 旧版 `start.sh` 为前台阻塞模式，关闭 SSH 会收到 `SIGHUP` 终止。请使用新版 `./start.sh`（默认脱离终端后台守护运行，配套 `./status.sh` / `./stop.sh` / `./restart.sh`）；若服务器 `/etc/systemd/logind.conf` 开启了 `KillUserProcesses=yes`，请直接执行 `sudo ./install-service.sh` 托管为 `systemd` 服务。 |
 
 ---
 

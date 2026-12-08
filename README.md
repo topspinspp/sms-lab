@@ -1,4 +1,4 @@
-# SMS-Lab · 运营商短信协议压力测试与挡板服务平台 (`v1.4.1`)
+# SMS-Lab · 运营商短信协议压力测试与挡板服务平台 (`v1.4.2`)
 
 全功能、开箱即用、可独立部署的运营商短信协议压力测试、**全规则运营商挡板服务**、混沌故障仿真与协议调试平台，完整支持：
 
@@ -67,7 +67,7 @@ npm start
 # 或仅启动纯运营商挡板模式（如需回退单进程模式可加 --no-stub-workers）
 SMS_LAB_MODE=stub npm start
 
-# 7. 一键校验构建、测试并封版生成离线发布包 (release/sms-lab-v1.4.1.tar.gz & .zip)
+# 7. 一键校验构建、测试并封版生成离线发布包 (release/sms-lab-v1.4.2.tar.gz & .zip)
 npm run release
 
 # 或开发模式（同时启动后端热重载与 Vite 前端 dev server http://localhost:5173）
@@ -85,12 +85,12 @@ docker compose up -d --build
 ## 文档导航
 
 - [用户操作手册 (docs/USER_MANUAL.md)](docs/USER_MANUAL.md) — 控制台使用、通道空闲常驻连接与 MO 直收、全场景长短信/Emoji/生僻字与合规验收、运营商挡板工作台与三网 1 小时监控、SLA 压测编排、客户端抓包/抽样及全量 API/WS 速查
-- 图文版用户使用操作手册：[PDF 版本 (docs/SMS-Lab-v1.4.1-用户使用操作手册.pdf)](docs/SMS-Lab-v1.4.1-用户使用操作手册.pdf) / [Word 版本 (docs/SMS-Lab-v1.4.1-用户使用操作手册.docx)](docs/SMS-Lab-v1.4.1-用户使用操作手册.docx) — 含 `v1.4.1` 最新系统架构与协议时序图及全功能真实控制台运行截图的详尽实操指南
-- [部署文档 (docs/DEPLOYMENT.md)](docs/DEPLOYMENT.md) — 离线发布包部署、Windows/Linux systemd/Nginx/Docker/RHEL 7/8/9 部署与 30,000+ PDU 调优指南
-- [升级指南 (docs/UPGRADE.md)](docs/UPGRADE.md) — `v1.0.0 ~ v1.4.0 → v1.4.1` 行为变更评估、SQLite 自动迁移清单、在线备份、平滑升级与秒级回滚 SOP
+- 图文版用户使用操作手册：[PDF 版本 (docs/SMS-Lab-v1.4.2-用户使用操作手册.pdf)](docs/SMS-Lab-v1.4.2-用户使用操作手册.pdf) / [Word 版本 (docs/SMS-Lab-v1.4.2-用户使用操作手册.docx)](docs/SMS-Lab-v1.4.2-用户使用操作手册.docx) — 含 `v1.4.2` 最新系统架构与协议时序图及全功能真实控制台运行截图的详尽实操指南
+- [部署文档 (docs/DEPLOYMENT.md)](docs/DEPLOYMENT.md) — 离线发布包部署（含 SSH 断开保活守护脚本与一键 `systemd` 服务安装）、Windows/Linux/Nginx/Docker/RHEL 7/8/9 部署与 30,000+ PDU 调优指南
+- [升级指南 (docs/UPGRADE.md)](docs/UPGRADE.md) — `v1.0.0 ~ v1.4.1 → v1.4.2` 行为变更评估、SQLite 自动迁移清单、在线备份、平滑升级与秒级回滚 SOP
 - [运维文档 (docs/OPERATIONS.md)](docs/OPERATIONS.md) — 有界内存模型、通道常驻连接池、1 小时环形缓冲、多核 Worker 发压/挡板隔离架构、可选口令鉴权与审计日志、Prometheus `/metrics` 告警、SQLite 热备份与自动清理、3 万级 PDU 调优及三大运营商错误码 SOP
-- [版本发布说明 (RELEASE_NOTES.md)](RELEASE_NOTES.md) — `v1.4.1` 封版能力清单、实测性能基准、关键改进汇总与产物校验指引
-- [更新日志 (CHANGELOG.md)](CHANGELOG.md) — `v1.4.1`、`v1.4.0`、`v1.3.2`、`v1.3.1`、`v1.3.0`、`v1.2.0`、`v1.1.0` 与 `v1.0.0` 完整变更记录
+- [版本发布说明 (RELEASE_NOTES.md)](RELEASE_NOTES.md) — `v1.4.2` 封版能力清单、实测性能基准、关键改进汇总与产物校验指引
+- [更新日志 (CHANGELOG.md)](CHANGELOG.md) — `v1.4.2`、`v1.4.1`、`v1.4.0`、`v1.3.2`、`v1.3.1`、`v1.3.0`、`v1.2.0`、`v1.1.0` 与 `v1.0.0` 完整变更记录
 
 ---
 

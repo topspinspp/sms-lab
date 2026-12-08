@@ -4,6 +4,20 @@
 
 ---
 
+## [1.4.2] - 2026-12-08 (Linux 后台守护启动、SSH 断开保活与 systemd 一键服务化补丁 Release)
+
+### 修复与增强 (Fixed & Improved)
+- **彻底解决 SSH 客户端断开导致 `start.sh` 服务停止问题**：
+  - **后端 `SIGHUP` 守护免疫**：`backend/src/index.ts` 新增 `installDaemonSignalGuard()`，当 `SMS_LAB_DAEMON=1`（非 Windows）时忽略 `SIGHUP` 终端挂断信号，仅响应 `SIGTERM` / `SIGINT` 优雅停机。
+  - **离线包 `start.sh` 升级为智能双模守护启动器**：在 SSH / 交互终端中默认以脱离控制终端的后台守护模式启动（`nohup` + Node `detached: true` 新建独立会话 + `stdio` 重定向至 `logs/sms-lab.log` + PID/端口写入 `run/sms-lab.{pid,port}` + 防重复启动 + 15s `/api/health` 就绪探活），关闭 SSH 会话服务持续运行；在 `systemd`（`INVOCATION_ID`）、容器环境（`/.dockerenv` / `/run/.containerenv`）或显式传入 `--foreground` (`-f`) / `SMS_LAB_FOREGROUND=1` 时自动走前台 `exec` 模式。
+  - **新增全套 Linux 离线包运维脚本**：随包自动生成 `stop.sh`（PID 校验 + `SIGTERM` 优雅停机 + 可选 `--force`）、`restart.sh`、`status.sh`（PID + 端口 + `/api/health` 存活与挡板状态探测）以及 **`install-service.sh`**（一键注册/卸载 `/etc/systemd/system/sms-lab.service`，彻底免疫 `systemd-logind` `KillUserProcesses=yes` 并实现开机自启与崩溃自动拉起）。
+- **运维与升级文档同步完善**：更新 `docs/DEPLOYMENT.md`、`docs/UPGRADE.md`、`docs/OPERATIONS.md` 及 `v1.4.2` 图文操作手册。
+
+### 验证 (Verified)
+- `backend/src/__tests__/resilience-ws-db.test.ts` 新增 `installDaemonSignalGuard()` 单元测试；全量后端 **15 套 / 85 项测试**与 Playwright **2 套 / 13 项 E2E** 全部通过；6 个生成的 `.sh` 脚本均通过 `sh -n` 静态语法检查与 LF 行尾校验。
+
+---
+
 ## [1.4.1] - 2026-12-08 (挡板数据留存追溯、状态推送 RESP 延迟曲线与 8 主题风格 UI Release)
 
 ### 新增 (Added)
