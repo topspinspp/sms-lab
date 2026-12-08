@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { LoadTestConfig, MetricsSnapshot, TestRunRecord } from '@sms-lab/shared';
 import {
+  Archive,
+  BarChart3,
   Download,
   GitCompare,
   RefreshCw,
@@ -22,6 +24,7 @@ import {
 } from 'recharts';
 import { api, downloadAuthenticated } from '../api/client.ts';
 import { ProtocolBadge, RunStatusBadge } from '../components/StatusBadge.tsx';
+import { StubTraceabilityPanel } from '../components/StubTraceabilityPanel.tsx';
 import {
   downsampleSeries,
   formatElapsedAxis,
@@ -118,6 +121,7 @@ export function ReportsPage({
   onRerunConfig?: (cfg: LoadTestConfig) => void;
 }) {
   const { pushToast } = useToast();
+  const [reportDomain, setReportDomain] = useState<'loadtest' | 'stub'>('loadtest');
   const [runs, setRuns] = useState<TestRunRecord[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [compareIds, setCompareIds] = useState<string[]>([]);
@@ -231,7 +235,45 @@ export function ReportsPage({
   );
 
   return (
-    <div className="grid grid-cols-1 items-start gap-5 lg:grid-cols-[340px_minmax(0,1fr)]">
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-[10px] border border-line bg-panel px-4 py-3 shadow-panel">
+        <div className="flex items-center gap-1 rounded-[6px] border border-line bg-well p-1 text-xs">
+          <button
+            type="button"
+            onClick={() => setReportDomain('loadtest')}
+            className={`inline-flex items-center gap-1.5 rounded-[4px] px-3 py-1.5 font-medium transition-colors ${
+              reportDomain === 'loadtest'
+                ? 'bg-panel text-ink shadow-xs'
+                : 'text-ink-2 hover:text-ink'
+            }`}
+          >
+            <BarChart3 className="h-3.5 w-3.5" />
+            <span>压测历史报告 ({runs.length})</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setReportDomain('stub')}
+            className={`inline-flex items-center gap-1.5 rounded-[4px] px-3 py-1.5 font-medium transition-colors ${
+              reportDomain === 'stub'
+                ? 'bg-panel text-ink shadow-xs'
+                : 'text-ink-2 hover:text-ink'
+            }`}
+          >
+            <Archive className="h-3.5 w-3.5" />
+            <span>挡板数据留存与追溯</span>
+          </button>
+        </div>
+        <span className="text-xs text-ink-3">
+          {reportDomain === 'loadtest'
+            ? '回放历史压测曲线、对比双报告指标、导出 JSON/CSV 报告'
+            : '查询 SQLite 持久留存的挡板归档快照、MT/MO 短信明细与客户会话审计事件'}
+        </span>
+      </div>
+
+      {reportDomain === 'stub' ? (
+        <StubTraceabilityPanel />
+      ) : (
+        <div className="grid grid-cols-1 items-start gap-5 lg:grid-cols-[340px_minmax(0,1fr)]">
       {/* Left Master List */}
       <aside className="overflow-hidden rounded-[10px] border border-line bg-panel shadow-panel">
         <div className="flex items-center justify-between border-b border-line px-4 py-3">
@@ -788,6 +830,8 @@ export function ReportsPage({
           </>
         )}
       </section>
+        </div>
+      )}
     </div>
   );
 }

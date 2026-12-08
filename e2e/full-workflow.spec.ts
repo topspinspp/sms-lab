@@ -208,10 +208,13 @@ test.describe.serial('P2: Advanced UI Interactions, Safety Guards & Regression S
       '历史报告',
     ];
 
-    for (const themePass of ['light', 'dark'] as const) {
+    for (const themePass of ['light', 'dark', 'black'] as const) {
       if (themePass === 'dark') {
         await page.getByRole('button', { name: '切换界面主题' }).click();
         await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+      } else if (themePass === 'black') {
+        await page.getByRole('button', { name: '切换界面主题' }).click();
+        await expect(page.locator('html')).toHaveAttribute('data-theme', 'black');
       }
       for (const label of tabLabels) {
         await nav.getByRole('button', { name: label, exact: true }).click();
@@ -228,6 +231,91 @@ test.describe.serial('P2: Advanced UI Interactions, Safety Guards & Regression S
     await themeBtn.click(); // system
     await themeBtn.click(); // light
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  });
+
+  test('5. Stub Traceability Workbench, Report RESP Latency Curve & All 8 Themes Visual Audit', async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    const consoleErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+
+    await page.goto('/');
+    const nav = page.locator('nav[aria-label="主导航"]');
+
+    // 1. Send a single SMS via Scenario Lab so the stub has live MT + report RESP latency data
+    await nav.getByRole('button', { name: '场景实验室', exact: true }).click();
+    await page.getByRole('button', { name: '发送并核验' }).click();
+    await expect(page.getByText('实发与回执核验完成', { exact: true })).toBeVisible({ timeout: 15000 });
+
+    // 2. Carrier Stub Workbench: verify Report RESP Latency Curve & Traceability sub-tabs
+    await nav.getByRole('button', { name: '运营商挡板', exact: true }).click();
+    await expect(page.getByText('状态推送 RESP 响应延迟曲线 (ms)')).toBeVisible();
+    await page.getByRole('button', { name: '分网均值对比' }).click();
+    await page.getByRole('button', { name: 'Avg / P95 / P99' }).click();
+    await page.getByRole('button', { name: '30d', exact: true }).click();
+    await expect(page.getByText('状态推送 RESP 响应延迟趋势 (30d · ms)')).toBeVisible();
+    await page.getByRole('button', { name: '30d', exact: true }).click();
+
+    // Open Stub Traceability tab
+    await page.getByRole('button', { name: '数据留存与追溯' }).click();
+    await expect(page.getByRole('button', { name: '立即归档当前统计' })).toBeVisible();
+    await page
+      .getByPlaceholder(/归档名称/)
+      .fill('E2E 全面测试归档');
+    await page.getByRole('button', { name: '立即归档当前统计' }).click();
+    await expect(page.getByText('E2E 全面测试归档').first()).toBeVisible({ timeout: 5000 });
+
+    // Switch through MT/MO messages, Events, and Retention sub-tabs
+    await page.getByRole('button', { name: /MT \/ MO 短信留存/ }).click();
+    await expect(page.getByText(/共 \d+ 条持久留存记录/)).toBeVisible();
+    await page.getByRole('button', { name: /会话与事件审计/ }).click();
+    await expect(page.getByText('外部客户端连接、鉴权、踢断与告警事件流水')).toBeVisible();
+    await page.getByRole('button', { name: /留存策略与趋势导出/ }).click();
+    await expect(page.getByText('数据自动留存与滚动清理策略')).toBeVisible();
+
+    // 3. Reports page -> Stub Traceability domain switcher shows the same archive
+    await nav.getByRole('button', { name: '历史报告', exact: true }).click();
+    await page.getByRole('button', { name: '挡板数据留存与追溯' }).click();
+    await expect(page.getByText('E2E 全面测试归档').first()).toBeVisible({ timeout: 5000 });
+
+    // 4. Visual & layout audit across ALL 8 themes + accent override + env banner
+    const html = page.locator('html');
+    const seenBgColors = new Set<string>();
+    const allThemes = [
+      [/浅色工作台/, 'light'],
+      [/暖纸柔光/, 'paper'],
+      [/高对比投影/, 'high-contrast'],
+      [/深邃暗蓝/, 'dark'],
+      [/曜石纯黑/, 'black'],
+      [/NOC 终端青绿/, 'cyber'],
+      [/琥珀示波器/, 'amber'],
+      [/深空极光紫/, 'midnight'],
+    ] as const;
+
+    for (const [labelRe, expectedTheme] of allThemes) {
+      await page.getByRole('button', { name: '选择主题风格' }).click();
+      await page.getByRole('menuitemradio', { name: labelRe }).click();
+      await expect(html).toHaveAttribute('data-theme', expectedTheme);
+      const { overflow, bg } = await page.evaluate(() => ({
+        overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        bg: getComputedStyle(document.body).backgroundColor,
+      }));
+      expect(overflow, `Horizontal overflow in theme ${expectedTheme}`).toBeLessThanOrEqual(2);
+      seenBgColors.add(bg);
+    }
+    expect(seenBgColors.size).toBeGreaterThanOrEqual(7);
+
+    // Restore light theme
+    await page.getByRole('button', { name: '选择主题风格' }).click();
+    await page.getByRole('menuitemradio', { name: /浅色工作台/ }).click();
+    await expect(html).toHaveAttribute('data-theme', 'light');
 
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);

@@ -10,23 +10,36 @@ import {
   type LoadTestPlan,
   type MetricsSnapshot,
   type MockGatewayConfig,
+  type MockInboxItem,
+  type PaginatedResult,
+  type ProtocolType,
   type SmsTemplate,
   type StubAccount,
   type StubAlertConfig,
+  type StubArchiveDetail,
+  type StubArchiveRecord,
+  type StubEventRecord,
+  type StubEventType,
+  type StubMoRecord,
+  type StubRetentionConfig,
   type StubRule,
+  type StubStorageStats,
   type StubTelemetryRollupPoint,
+  type StubTelemetrySnapshot,
   type TestRunRecord,
   type TestRunStatus,
 } from '@sms-lab/shared';
 
 export class SmsLabDatabase {
   private readonly db: DatabaseSync;
+  private readonly dbFilePath: string;
 
   constructor(dbFilePath?: string) {
     const targetPath =
       dbFilePath ??
       process.env.SMS_LAB_DB_PATH ??
       path.resolve(process.cwd(), 'backend/data/sms-lab.db');
+    this.dbFilePath = targetPath;
 
     if (targetPath !== ':memory:') {
       fs.mkdirSync(path.dirname(targetPath), { recursive: true });
@@ -165,7 +178,84 @@ export class SmsLabDatabase {
         updated_at TEXT NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS stub_inbox_records (
+        id TEXT PRIMARY KEY,
+        protocol TEXT NOT NULL,
+        phone TEXT NOT NULL,
+        sp_id TEXT NOT NULL DEFAULT '',
+        msg_id TEXT NOT NULL DEFAULT '',
+        is_long_sms INTEGER NOT NULL DEFAULT 0,
+        ref_num INTEGER NOT NULL DEFAULT 0,
+        total_parts INTEGER NOT NULL DEFAULT 1,
+        received_parts INTEGER NOT NULL DEFAULT 1,
+        completed INTEGER NOT NULL DEFAULT 1,
+        msg_fmt INTEGER NOT NULL DEFAULT 0,
+        encoding_name TEXT NOT NULL DEFAULT '',
+        text TEXT NOT NULL DEFAULT '',
+        segments_json TEXT NOT NULL DEFAULT '[]',
+        received_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS stub_mo_records (
+        id TEXT PRIMARY KEY,
+        direction TEXT NOT NULL DEFAULT 'client_recv',
+        protocol TEXT NOT NULL,
+        instance_id TEXT NOT NULL DEFAULT '',
+        channel_id TEXT NOT NULL DEFAULT '',
+        account TEXT NOT NULL DEFAULT '',
+        src_phone TEXT NOT NULL,
+        dest_id TEXT NOT NULL DEFAULT '',
+        msg_id TEXT NOT NULL DEFAULT '',
+        msg_fmt INTEGER NOT NULL DEFAULT 0,
+        is_long_sms INTEGER NOT NULL DEFAULT 0,
+        text TEXT NOT NULL DEFAULT '',
+        received_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS stub_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        event_type TEXT NOT NULL,
+        instance_id TEXT NOT NULL DEFAULT '',
+        protocol TEXT NOT NULL DEFAULT '',
+        account TEXT NOT NULL DEFAULT '',
+        session_id TEXT NOT NULL DEFAULT '',
+        remote_ip TEXT NOT NULL DEFAULT '',
+        summary TEXT NOT NULL DEFAULT '',
+        detail_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS stub_archives (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        trigger TEXT NOT NULL DEFAULT 'manual',
+        note TEXT NOT NULL DEFAULT '',
+        period_start TEXT NOT NULL,
+        period_end TEXT NOT NULL,
+        total_received INTEGER NOT NULL DEFAULT 0,
+        total_accepted INTEGER NOT NULL DEFAULT 0,
+        total_failed INTEGER NOT NULL DEFAULT 0,
+        total_reports_sent INTEGER NOT NULL DEFAULT 0,
+        total_throttled INTEGER NOT NULL DEFAULT 0,
+        total_dropped INTEGER NOT NULL DEFAULT 0,
+        peak_inbound_tps REAL NOT NULL DEFAULT 0,
+        accept_rate_pct REAL NOT NULL DEFAULT 100,
+        active_sessions INTEGER NOT NULL DEFAULT 0,
+        snapshot_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
       CREATE INDEX IF NOT EXISTS idx_run_snapshots_run_id ON run_snapshots(run_id, elapsed_ms);
+      CREATE INDEX IF NOT EXISTS idx_stub_inbox_updated ON stub_inbox_records(updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_stub_inbox_phone ON stub_inbox_records(phone);
+      CREATE INDEX IF NOT EXISTS idx_stub_inbox_proto ON stub_inbox_records(protocol, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_stub_mo_received ON stub_mo_records(received_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_stub_mo_phone ON stub_mo_records(src_phone);
+      CREATE INDEX IF NOT EXISTS idx_stub_events_created ON stub_events(created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_stub_events_type ON stub_events(event_type, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_stub_events_account ON stub_events(account, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_stub_archives_created ON stub_archives(created_at DESC);
     `);
 
     this.ensureColumn('channels', 'auto_prefix_86', 'INTEGER NOT NULL DEFAULT 0');
@@ -177,6 +267,14 @@ export class SmsLabDatabase {
     this.ensureColumn('stub_accounts', 'max_tps', 'INTEGER NOT NULL DEFAULT 0');
     this.ensureColumn('stub_accounts', 'daily_quota', 'INTEGER NOT NULL DEFAULT 0');
     this.ensureColumn('test_runs', 'failed_samples_json', 'TEXT');
+    this.ensureColumn('stub_telemetry_rollups', 'delta_received', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('stub_telemetry_rollups', 'delta_failed', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('stub_telemetry_rollups', 'delta_throttled', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('stub_telemetry_rollups', 'delta_dropped', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('stub_telemetry_rollups', 'delta_reports', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('stub_telemetry_rollups', 'avg_report_resp_ms', 'REAL NOT NULL DEFAULT 0');
+    this.ensureColumn('stub_telemetry_rollups', 'p95_report_resp_ms', 'REAL NOT NULL DEFAULT 0');
+    this.ensureColumn('stub_telemetry_rollups', 'max_report_resp_ms', 'REAL NOT NULL DEFAULT 0');
   }
 
   private ensureColumn(table: string, column: string, definition: string): void {
@@ -1045,9 +1143,11 @@ export class SmsLabDatabase {
       .prepare(
         `INSERT INTO stub_telemetry_rollups (
           ts_minute, timestamp, total_received, total_failed, total_throttled,
-          total_dropped, total_backpressure, peak_inbound_tps, avg_inbound_tps,
-          avg_report_tps, active_sessions, by_carrier_json, by_account_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          total_dropped, total_backpressure, delta_received, delta_failed,
+          delta_throttled, delta_dropped, delta_reports, peak_inbound_tps,
+          avg_inbound_tps, avg_report_tps, avg_report_resp_ms, p95_report_resp_ms,
+          max_report_resp_ms, active_sessions, by_carrier_json, by_account_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(ts_minute) DO UPDATE SET
           timestamp=excluded.timestamp,
           total_received=excluded.total_received,
@@ -1055,9 +1155,17 @@ export class SmsLabDatabase {
           total_throttled=excluded.total_throttled,
           total_dropped=excluded.total_dropped,
           total_backpressure=excluded.total_backpressure,
+          delta_received=MAX(stub_telemetry_rollups.delta_received, excluded.delta_received),
+          delta_failed=MAX(stub_telemetry_rollups.delta_failed, excluded.delta_failed),
+          delta_throttled=MAX(stub_telemetry_rollups.delta_throttled, excluded.delta_throttled),
+          delta_dropped=MAX(stub_telemetry_rollups.delta_dropped, excluded.delta_dropped),
+          delta_reports=MAX(stub_telemetry_rollups.delta_reports, excluded.delta_reports),
           peak_inbound_tps=MAX(stub_telemetry_rollups.peak_inbound_tps, excluded.peak_inbound_tps),
           avg_inbound_tps=excluded.avg_inbound_tps,
           avg_report_tps=excluded.avg_report_tps,
+          avg_report_resp_ms=CASE WHEN excluded.avg_report_resp_ms > 0 THEN excluded.avg_report_resp_ms ELSE stub_telemetry_rollups.avg_report_resp_ms END,
+          p95_report_resp_ms=MAX(stub_telemetry_rollups.p95_report_resp_ms, excluded.p95_report_resp_ms),
+          max_report_resp_ms=MAX(stub_telemetry_rollups.max_report_resp_ms, excluded.max_report_resp_ms),
           active_sessions=excluded.active_sessions,
           by_carrier_json=excluded.by_carrier_json,
           by_account_json=excluded.by_account_json`
@@ -1070,36 +1178,53 @@ export class SmsLabDatabase {
         pt.totalThrottled,
         pt.totalDropped,
         pt.totalBackpressure,
+        pt.deltaReceived ?? 0,
+        pt.deltaFailed ?? 0,
+        pt.deltaThrottled ?? 0,
+        pt.deltaDropped ?? 0,
+        pt.deltaReports ?? 0,
         pt.peakInboundTps,
         pt.avgInboundTps,
         pt.avgReportTps,
+        pt.avgReportRespMs ?? 0,
+        pt.p95ReportRespMs ?? 0,
+        pt.maxReportRespMs ?? 0,
         pt.activeSessions,
         JSON.stringify(pt.byCarrier ?? {}),
         JSON.stringify(pt.byAccount ?? {})
       );
-    const cutoffMinute = pt.tsMinute - 7 * 24 * 60;
-    this.db
-      .prepare('DELETE FROM stub_telemetry_rollups WHERE ts_minute < ?')
-      .run(cutoffMinute);
   }
 
-  queryStubTelemetryRollups(rangeHours: number): StubTelemetryRollupPoint[] {
-    const clampedHours = Math.max(1, Math.min(168, Math.round(rangeHours || 24)));
+  queryStubTelemetryRollups(
+    rangeHours: number,
+    options?: { from?: string; to?: string }
+  ): StubTelemetryRollupPoint[] {
+    const clampedHours = Math.max(1, Math.min(365 * 24, Math.round(rangeHours || 24)));
     const nowMinute = Math.floor(Date.now() / 60_000);
-    const minMinute = nowMinute - clampedHours * 60;
+    let minMinute = nowMinute - clampedHours * 60;
+    let maxMinute = nowMinute + 1;
+    if (options?.from) {
+      const parsed = Date.parse(options.from);
+      if (Number.isFinite(parsed)) minMinute = Math.floor(parsed / 60_000);
+    }
+    if (options?.to) {
+      const parsed = Date.parse(options.to);
+      if (Number.isFinite(parsed)) maxMinute = Math.ceil(parsed / 60_000);
+    }
+    const spanHours = Math.max(1, (maxMinute - minMinute) / 60);
     const rows = this.db
       .prepare(
         `SELECT * FROM stub_telemetry_rollups
-         WHERE ts_minute >= ?
+         WHERE ts_minute >= ? AND ts_minute <= ?
          ORDER BY ts_minute ASC`
       )
-      .all(minMinute) as Array<Record<string, unknown>>;
+      .all(minMinute, maxMinute) as Array<Record<string, unknown>>;
     return rows.map((r) => {
       const ts = String(r.timestamp);
       const d = new Date(ts);
       const pad = (n: number) => String(n).padStart(2, '0');
       const timeLabel =
-        clampedHours > 24
+        spanHours > 24
           ? `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
           : `${pad(d.getHours())}:${pad(d.getMinutes())}`;
       let byCarrier: StubTelemetryRollupPoint['byCarrier'] = {};
@@ -1123,14 +1248,657 @@ export class SmsLabDatabase {
         totalThrottled: Number(r.total_throttled ?? 0),
         totalDropped: Number(r.total_dropped ?? 0),
         totalBackpressure: Number(r.total_backpressure ?? 0),
+        deltaReceived: Number(r.delta_received ?? 0),
+        deltaFailed: Number(r.delta_failed ?? 0),
+        deltaThrottled: Number(r.delta_throttled ?? 0),
+        deltaDropped: Number(r.delta_dropped ?? 0),
+        deltaReports: Number(r.delta_reports ?? 0),
         peakInboundTps: Number(r.peak_inbound_tps ?? 0),
         avgInboundTps: Number(r.avg_inbound_tps ?? 0),
         avgReportTps: Number(r.avg_report_tps ?? 0),
+        avgReportRespMs: Number(r.avg_report_resp_ms ?? 0),
+        p95ReportRespMs: Number(r.p95_report_resp_ms ?? 0),
+        maxReportRespMs: Number(r.max_report_resp_ms ?? 0),
         activeSessions: Number(r.active_sessions ?? 0),
         byCarrier,
         byAccount,
       };
     });
+  }
+
+  getStubRetentionConfig(): StubRetentionConfig {
+    const row = this.db
+      .prepare('SELECT value_json FROM kv_settings WHERE key = ?')
+      .get('stub_retention_config') as { value_json?: string } | undefined;
+    const defaults: StubRetentionConfig = {
+      rollupRetentionDays: 30,
+      inboxRetentionDays: 14,
+      inboxMaxRows: 50000,
+      moRetentionDays: 14,
+      moMaxRows: 20000,
+      eventRetentionDays: 30,
+      eventMaxRows: 50000,
+      archiveRetentionDays: 90,
+      autoArchiveOnReset: true,
+      autoArchiveOnShutdown: true,
+    };
+    if (!row?.value_json) return defaults;
+    try {
+      return { ...defaults, ...JSON.parse(row.value_json) };
+    } catch {
+      return defaults;
+    }
+  }
+
+  saveStubRetentionConfig(cfg: StubRetentionConfig): StubRetentionConfig {
+    const clamped: StubRetentionConfig = {
+      rollupRetentionDays: Math.max(1, Math.min(365, Math.round(cfg.rollupRetentionDays || 30))),
+      inboxRetentionDays: Math.max(1, Math.min(365, Math.round(cfg.inboxRetentionDays || 14))),
+      inboxMaxRows: Math.max(500, Math.min(500000, Math.round(cfg.inboxMaxRows || 50000))),
+      moRetentionDays: Math.max(1, Math.min(365, Math.round(cfg.moRetentionDays || 14))),
+      moMaxRows: Math.max(500, Math.min(200000, Math.round(cfg.moMaxRows || 20000))),
+      eventRetentionDays: Math.max(1, Math.min(365, Math.round(cfg.eventRetentionDays || 30))),
+      eventMaxRows: Math.max(500, Math.min(500000, Math.round(cfg.eventMaxRows || 50000))),
+      archiveRetentionDays: Math.max(7, Math.min(3650, Math.round(cfg.archiveRetentionDays || 90))),
+      autoArchiveOnReset: Boolean(cfg.autoArchiveOnReset),
+      autoArchiveOnShutdown: Boolean(cfg.autoArchiveOnShutdown),
+    };
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO kv_settings (key, value_json, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at`
+      )
+      .run('stub_retention_config', JSON.stringify(clamped), now);
+    return this.getStubRetentionConfig();
+  }
+
+  upsertStubInboxBatch(items: MockInboxItem[]): void {
+    if (items.length === 0) return;
+    const stmt = this.db.prepare(
+      `INSERT INTO stub_inbox_records (
+        id, protocol, phone, sp_id, msg_id, is_long_sms, ref_num,
+        total_parts, received_parts, completed, msg_fmt, encoding_name,
+        text, segments_json, received_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        received_parts=excluded.received_parts,
+        completed=excluded.completed,
+        text=excluded.text,
+        segments_json=excluded.segments_json,
+        updated_at=excluded.updated_at`
+    );
+    this.db.exec('BEGIN');
+    try {
+      for (const item of items) {
+        stmt.run(
+          item.id,
+          item.protocol,
+          item.phone,
+          item.spId,
+          item.msgId,
+          item.isLongSms ? 1 : 0,
+          item.refNum,
+          item.totalParts,
+          item.receivedParts,
+          item.completed ? 1 : 0,
+          item.msgFmt,
+          item.encodingName,
+          item.text,
+          JSON.stringify(item.segments ?? []),
+          item.receivedAt,
+          item.updatedAt
+        );
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  queryStubInbox(params?: {
+    protocol?: string;
+    phone?: string;
+    keyword?: string;
+    from?: string;
+    to?: string;
+    limit?: number;
+    offset?: number;
+  }): PaginatedResult<MockInboxItem> {
+    const where: string[] = [];
+    const args: Array<string | number> = [];
+    if (params?.protocol && params.protocol !== 'all') {
+      where.push('protocol = ?');
+      args.push(params.protocol);
+    }
+    if (params?.phone?.trim()) {
+      where.push('phone LIKE ?');
+      args.push(`%${params.phone.trim()}%`);
+    }
+    if (params?.keyword?.trim()) {
+      const kw = `%${params.keyword.trim()}%`;
+      where.push('(text LIKE ? OR sp_id LIKE ? OR msg_id LIKE ?)');
+      args.push(kw, kw, kw);
+    }
+    if (params?.from?.trim()) {
+      where.push('updated_at >= ?');
+      args.push(params.from.trim());
+    }
+    if (params?.to?.trim()) {
+      where.push('updated_at <= ?');
+      args.push(params.to.trim());
+    }
+    const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+    const limit = Math.max(1, Math.min(2000, Math.floor(params?.limit ?? 100)));
+    const offset = Math.max(0, Math.floor(params?.offset ?? 0));
+
+    const total = Number(
+      (
+        this.db
+          .prepare(`SELECT COUNT(*) AS cnt FROM stub_inbox_records ${whereSql}`)
+          .get(...args) as { cnt?: number }
+      )?.cnt ?? 0
+    );
+
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM stub_inbox_records ${whereSql}
+         ORDER BY updated_at DESC
+         LIMIT ? OFFSET ?`
+      )
+      .all(...args, limit, offset) as Array<Record<string, unknown>>;
+
+    const items: MockInboxItem[] = rows.map((r) => {
+      let segments: MockInboxItem['segments'] = [];
+      try {
+        segments = JSON.parse(String(r.segments_json ?? '[]'));
+      } catch {
+        segments = [];
+      }
+      return {
+        id: String(r.id),
+        protocol: String(r.protocol) as ProtocolType,
+        phone: String(r.phone),
+        spId: String(r.sp_id ?? ''),
+        msgId: String(r.msg_id ?? ''),
+        isLongSms: Number(r.is_long_sms) === 1,
+        refNum: Number(r.ref_num ?? 0),
+        totalParts: Number(r.total_parts ?? 1),
+        receivedParts: Number(r.received_parts ?? 1),
+        completed: Number(r.completed ?? 1) === 1,
+        msgFmt: Number(r.msg_fmt ?? 0),
+        encodingName: String(r.encoding_name ?? ''),
+        text: String(r.text ?? ''),
+        segments,
+        receivedAt: String(r.received_at),
+        updatedAt: String(r.updated_at),
+      };
+    });
+
+    return { items, total, limit, offset };
+  }
+
+  deleteStubInboxRecords(beforeIso?: string): number {
+    if (beforeIso) {
+      const res = this.db
+        .prepare('DELETE FROM stub_inbox_records WHERE updated_at < ?')
+        .run(beforeIso);
+      return Number(res.changes ?? 0);
+    }
+    const res = this.db.prepare('DELETE FROM stub_inbox_records').run();
+    return Number(res.changes ?? 0);
+  }
+
+  upsertStubMoBatch(items: StubMoRecord[]): void {
+    if (items.length === 0) return;
+    const stmt = this.db.prepare(
+      `INSERT INTO stub_mo_records (
+        id, direction, protocol, instance_id, channel_id, account,
+        src_phone, dest_id, msg_id, msg_fmt, is_long_sms, text, received_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        text=excluded.text,
+        received_at=excluded.received_at`
+    );
+    this.db.exec('BEGIN');
+    try {
+      for (const item of items) {
+        stmt.run(
+          item.id,
+          item.direction ?? 'client_recv',
+          item.protocol,
+          item.instanceId ?? '',
+          item.channelId ?? '',
+          item.account ?? '',
+          item.srcPhone,
+          item.destId ?? '',
+          item.msgId ?? '',
+          item.msgFmt ?? 0,
+          item.isLongSms ? 1 : 0,
+          item.text ?? '',
+          item.receivedAt
+        );
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  queryStubMo(params?: {
+    protocol?: string;
+    direction?: string;
+    phone?: string;
+    keyword?: string;
+    from?: string;
+    to?: string;
+    limit?: number;
+    offset?: number;
+  }): PaginatedResult<StubMoRecord> {
+    const where: string[] = [];
+    const args: Array<string | number> = [];
+    if (params?.protocol && params.protocol !== 'all') {
+      where.push('protocol = ?');
+      args.push(params.protocol);
+    }
+    if (params?.direction && params.direction !== 'all') {
+      where.push('direction = ?');
+      args.push(params.direction);
+    }
+    if (params?.phone?.trim()) {
+      where.push('(src_phone LIKE ? OR dest_id LIKE ?)');
+      const p = `%${params.phone.trim()}%`;
+      args.push(p, p);
+    }
+    if (params?.keyword?.trim()) {
+      const kw = `%${params.keyword.trim()}%`;
+      where.push('(text LIKE ? OR account LIKE ? OR msg_id LIKE ?)');
+      args.push(kw, kw, kw);
+    }
+    if (params?.from?.trim()) {
+      where.push('received_at >= ?');
+      args.push(params.from.trim());
+    }
+    if (params?.to?.trim()) {
+      where.push('received_at <= ?');
+      args.push(params.to.trim());
+    }
+    const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+    const limit = Math.max(1, Math.min(2000, Math.floor(params?.limit ?? 100)));
+    const offset = Math.max(0, Math.floor(params?.offset ?? 0));
+
+    const total = Number(
+      (
+        this.db
+          .prepare(`SELECT COUNT(*) AS cnt FROM stub_mo_records ${whereSql}`)
+          .get(...args) as { cnt?: number }
+      )?.cnt ?? 0
+    );
+
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM stub_mo_records ${whereSql}
+         ORDER BY received_at DESC
+         LIMIT ? OFFSET ?`
+      )
+      .all(...args, limit, offset) as Array<Record<string, unknown>>;
+
+    const items: StubMoRecord[] = rows.map((r) => ({
+      id: String(r.id),
+      direction: String(r.direction) === 'stub_push' ? 'stub_push' : 'client_recv',
+      protocol: String(r.protocol) as ProtocolType,
+      instanceId: String(r.instance_id ?? '') || undefined,
+      channelId: String(r.channel_id ?? '') || undefined,
+      account: String(r.account ?? '') || undefined,
+      srcPhone: String(r.src_phone),
+      destId: String(r.dest_id ?? ''),
+      msgId: String(r.msg_id ?? ''),
+      msgFmt: Number(r.msg_fmt ?? 0),
+      isLongSms: Number(r.is_long_sms) === 1,
+      text: String(r.text ?? ''),
+      receivedAt: String(r.received_at),
+    }));
+
+    return { items, total, limit, offset };
+  }
+
+  deleteStubMoRecords(beforeIso?: string): number {
+    if (beforeIso) {
+      const res = this.db
+        .prepare('DELETE FROM stub_mo_records WHERE received_at < ?')
+        .run(beforeIso);
+      return Number(res.changes ?? 0);
+    }
+    const res = this.db.prepare('DELETE FROM stub_mo_records').run();
+    return Number(res.changes ?? 0);
+  }
+
+  appendStubEventsBatch(events: Array<Omit<StubEventRecord, 'id'>>): void {
+    if (events.length === 0) return;
+    const stmt = this.db.prepare(
+      `INSERT INTO stub_events (
+        event_type, instance_id, protocol, account, session_id,
+        remote_ip, summary, detail_json, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    this.db.exec('BEGIN');
+    try {
+      for (const ev of events) {
+        stmt.run(
+          ev.eventType,
+          ev.instanceId ?? '',
+          ev.protocol ?? '',
+          ev.account ?? '',
+          ev.sessionId ?? '',
+          ev.remoteIp ?? '',
+          ev.summary ?? '',
+          JSON.stringify(ev.detail ?? {}),
+          ev.createdAt || new Date().toISOString()
+        );
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  queryStubEvents(params?: {
+    eventType?: string;
+    protocol?: string;
+    account?: string;
+    keyword?: string;
+    from?: string;
+    to?: string;
+    limit?: number;
+    offset?: number;
+  }): PaginatedResult<StubEventRecord> {
+    const where: string[] = [];
+    const args: Array<string | number> = [];
+    if (params?.eventType && params.eventType !== 'all') {
+      where.push('event_type = ?');
+      args.push(params.eventType);
+    }
+    if (params?.protocol && params.protocol !== 'all') {
+      where.push('protocol = ?');
+      args.push(params.protocol);
+    }
+    if (params?.account?.trim()) {
+      where.push('account LIKE ?');
+      args.push(`%${params.account.trim()}%`);
+    }
+    if (params?.keyword?.trim()) {
+      const kw = `%${params.keyword.trim()}%`;
+      where.push('(summary LIKE ? OR remote_ip LIKE ? OR session_id LIKE ? OR detail_json LIKE ?)');
+      args.push(kw, kw, kw, kw);
+    }
+    if (params?.from?.trim()) {
+      where.push('created_at >= ?');
+      args.push(params.from.trim());
+    }
+    if (params?.to?.trim()) {
+      where.push('created_at <= ?');
+      args.push(params.to.trim());
+    }
+    const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+    const limit = Math.max(1, Math.min(2000, Math.floor(params?.limit ?? 100)));
+    const offset = Math.max(0, Math.floor(params?.offset ?? 0));
+
+    const total = Number(
+      (
+        this.db
+          .prepare(`SELECT COUNT(*) AS cnt FROM stub_events ${whereSql}`)
+          .get(...args) as { cnt?: number }
+      )?.cnt ?? 0
+    );
+
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM stub_events ${whereSql}
+         ORDER BY id DESC
+         LIMIT ? OFFSET ?`
+      )
+      .all(...args, limit, offset) as Array<Record<string, unknown>>;
+
+    const items: StubEventRecord[] = rows.map((r) => {
+      let detail: Record<string, unknown> = {};
+      try {
+        detail = JSON.parse(String(r.detail_json ?? '{}'));
+      } catch {
+        detail = {};
+      }
+      return {
+        id: Number(r.id),
+        eventType: String(r.event_type) as StubEventType,
+        instanceId: String(r.instance_id ?? ''),
+        protocol: String(r.protocol ?? ''),
+        account: String(r.account ?? ''),
+        sessionId: String(r.session_id ?? ''),
+        remoteIp: String(r.remote_ip ?? ''),
+        summary: String(r.summary ?? ''),
+        detail,
+        createdAt: String(r.created_at),
+      };
+    });
+
+    return { items, total, limit, offset };
+  }
+
+  insertStubArchive(detail: StubArchiveDetail): StubArchiveRecord {
+    this.db
+      .prepare(
+        `INSERT INTO stub_archives (
+          id, name, trigger, note, period_start, period_end,
+          total_received, total_accepted, total_failed, total_reports_sent,
+          total_throttled, total_dropped, peak_inbound_tps, accept_rate_pct,
+          active_sessions, snapshot_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        detail.id,
+        detail.name,
+        detail.trigger,
+        detail.note ?? '',
+        detail.periodStart,
+        detail.periodEnd,
+        detail.totalReceived,
+        detail.totalAccepted,
+        detail.totalFailed,
+        detail.totalReportsSent,
+        detail.totalThrottled,
+        detail.totalDropped,
+        detail.peakInboundTps,
+        detail.acceptRatePct,
+        detail.activeSessions,
+        JSON.stringify(detail.snapshot),
+        detail.createdAt
+      );
+    const { snapshot: _omit, ...rec } = detail;
+    return rec;
+  }
+
+  listStubArchives(limit = 100): StubArchiveRecord[] {
+    const lim = Math.max(1, Math.min(500, Math.floor(limit)));
+    const rows = this.db
+      .prepare(
+        `SELECT id, name, trigger, note, period_start, period_end,
+                total_received, total_accepted, total_failed, total_reports_sent,
+                total_throttled, total_dropped, peak_inbound_tps, accept_rate_pct,
+                active_sessions, created_at
+         FROM stub_archives
+         ORDER BY created_at DESC
+         LIMIT ?`
+      )
+      .all(lim) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      name: String(r.name),
+      trigger:
+        r.trigger === 'auto_reset' || r.trigger === 'auto_shutdown'
+          ? r.trigger
+          : 'manual',
+      note: String(r.note ?? ''),
+      periodStart: String(r.period_start),
+      periodEnd: String(r.period_end),
+      totalReceived: Number(r.total_received ?? 0),
+      totalAccepted: Number(r.total_accepted ?? 0),
+      totalFailed: Number(r.total_failed ?? 0),
+      totalReportsSent: Number(r.total_reports_sent ?? 0),
+      totalThrottled: Number(r.total_throttled ?? 0),
+      totalDropped: Number(r.total_dropped ?? 0),
+      peakInboundTps: Number(r.peak_inbound_tps ?? 0),
+      acceptRatePct: Number(r.accept_rate_pct ?? 100),
+      activeSessions: Number(r.active_sessions ?? 0),
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  getStubArchiveDetail(id: string): StubArchiveDetail | null {
+    const r = this.db
+      .prepare('SELECT * FROM stub_archives WHERE id = ?')
+      .get(id) as Record<string, unknown> | undefined;
+    if (!r) return null;
+    let snapshot: StubTelemetrySnapshot;
+    try {
+      snapshot = JSON.parse(String(r.snapshot_json)) as StubTelemetrySnapshot;
+    } catch {
+      return null;
+    }
+    return {
+      id: String(r.id),
+      name: String(r.name),
+      trigger:
+        r.trigger === 'auto_reset' || r.trigger === 'auto_shutdown'
+          ? r.trigger
+          : 'manual',
+      note: String(r.note ?? ''),
+      periodStart: String(r.period_start),
+      periodEnd: String(r.period_end),
+      totalReceived: Number(r.total_received ?? 0),
+      totalAccepted: Number(r.total_accepted ?? 0),
+      totalFailed: Number(r.total_failed ?? 0),
+      totalReportsSent: Number(r.total_reports_sent ?? 0),
+      totalThrottled: Number(r.total_throttled ?? 0),
+      totalDropped: Number(r.total_dropped ?? 0),
+      peakInboundTps: Number(r.peak_inbound_tps ?? 0),
+      acceptRatePct: Number(r.accept_rate_pct ?? 100),
+      activeSessions: Number(r.active_sessions ?? 0),
+      createdAt: String(r.created_at),
+      snapshot,
+    };
+  }
+
+  deleteStubArchive(id: string): boolean {
+    const res = this.db.prepare('DELETE FROM stub_archives WHERE id = ?').run(id);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  getStubStorageStats(): StubStorageStats {
+    const countOf = (table: string) =>
+      Number((this.db.prepare(`SELECT COUNT(*) AS cnt FROM ${table}`).get() as { cnt?: number })?.cnt ?? 0);
+    const oldestOf = (table: string, col: string) =>
+      (this.db.prepare(`SELECT MIN(${col}) AS m FROM ${table}`).get() as { m?: string | null })?.m ??
+      undefined;
+    let dbSizeBytes = 0;
+    if (this.dbFilePath !== ':memory:') {
+      try {
+        dbSizeBytes = fs.statSync(this.dbFilePath).size;
+      } catch {
+        dbSizeBytes = 0;
+      }
+    }
+    return {
+      inboxCount: countOf('stub_inbox_records'),
+      moCount: countOf('stub_mo_records'),
+      eventCount: countOf('stub_events'),
+      rollupCount: countOf('stub_telemetry_rollups'),
+      archiveCount: countOf('stub_archives'),
+      dbSizeBytes,
+      oldestInboxAt: oldestOf('stub_inbox_records', 'updated_at'),
+      oldestRollupAt: oldestOf('stub_telemetry_rollups', 'timestamp'),
+      oldestEventAt: oldestOf('stub_events', 'created_at'),
+    };
+  }
+
+  pruneStubData(cfgOverride?: StubRetentionConfig): {
+    inboxDeleted: number;
+    moDeleted: number;
+    eventsDeleted: number;
+    rollupsDeleted: number;
+    archivesDeleted: number;
+  } {
+    const cfg = cfgOverride ?? this.getStubRetentionConfig();
+    const nowMs = Date.now();
+    const isoDaysAgo = (days: number) => new Date(nowMs - days * 86_400_000).toISOString();
+
+    let inboxDeleted = Number(
+      this.db
+        .prepare('DELETE FROM stub_inbox_records WHERE updated_at < ?')
+        .run(isoDaysAgo(cfg.inboxRetentionDays)).changes ?? 0
+    );
+    inboxDeleted += Number(
+      this.db
+        .prepare(
+          `DELETE FROM stub_inbox_records WHERE id NOT IN (
+             SELECT id FROM stub_inbox_records ORDER BY updated_at DESC LIMIT ?
+           )`
+        )
+        .run(cfg.inboxMaxRows).changes ?? 0
+    );
+
+    let moDeleted = Number(
+      this.db
+        .prepare('DELETE FROM stub_mo_records WHERE received_at < ?')
+        .run(isoDaysAgo(cfg.moRetentionDays)).changes ?? 0
+    );
+    moDeleted += Number(
+      this.db
+        .prepare(
+          `DELETE FROM stub_mo_records WHERE id NOT IN (
+             SELECT id FROM stub_mo_records ORDER BY received_at DESC LIMIT ?
+           )`
+        )
+        .run(cfg.moMaxRows).changes ?? 0
+    );
+
+    let eventsDeleted = Number(
+      this.db
+        .prepare('DELETE FROM stub_events WHERE created_at < ?')
+        .run(isoDaysAgo(cfg.eventRetentionDays)).changes ?? 0
+    );
+    eventsDeleted += Number(
+      this.db
+        .prepare(
+          `DELETE FROM stub_events WHERE id NOT IN (
+             SELECT id FROM stub_events ORDER BY id DESC LIMIT ?
+           )`
+        )
+        .run(cfg.eventMaxRows).changes ?? 0
+    );
+
+    const cutoffMinute = Math.floor(nowMs / 60_000) - cfg.rollupRetentionDays * 24 * 60;
+    const rollupsDeleted = Number(
+      this.db
+        .prepare('DELETE FROM stub_telemetry_rollups WHERE ts_minute < ?')
+        .run(cutoffMinute).changes ?? 0
+    );
+
+    const archivesDeleted = Number(
+      this.db
+        .prepare('DELETE FROM stub_archives WHERE created_at < ?')
+        .run(isoDaysAgo(cfg.archiveRetentionDays)).changes ?? 0
+    );
+
+    return {
+      inboxDeleted,
+      moDeleted,
+      eventsDeleted,
+      rollupsDeleted,
+      archivesDeleted,
+    };
   }
 
   getStubAlertConfig(): StubAlertConfig {

@@ -10,6 +10,7 @@ import {
   type UdhMode,
 } from '@sms-lab/shared';
 import { DelayWheel } from '../../mock/delay-wheel.js';
+import { ReportRespLatencyTracker } from '../../mock/report-resp-tracker.js';
 import { normalizeRemoteIp, type StubEngine } from '../../mock/stub-engine.js';
 import { buildMockInboxItem } from '../codec-helper.js';
 import { encodeHttpGwPacket, HTTP_GW_CMD } from './codec.js';
@@ -48,6 +49,7 @@ export class HttpGwMockServer {
   private readonly onPacket?: (direction: 'inbound' | 'outbound', frame: Buffer) => void;
   private readonly reassembler = new LongSmsReassembler();
   private readonly wheel = new DelayWheel();
+  private readonly reportRespTracker = new ReportRespLatencyTracker();
   private readonly errorCounts = new Map<string, number>();
   private readonly accountCounters = new Map<string, AccountCounter>();
   private tpsWindowSec = 0;
@@ -135,6 +137,9 @@ export class HttpGwMockServer {
     return {
       ...this.config,
       activeSessions: this.sessions.size,
+      reportRespLatency: this.reportRespTracker.getLatestSecond(),
+      reportRespLatencyOverall: this.reportRespTracker.getOverall(),
+      reportRespPending: this.reportRespTracker.getPendingCount(),
       errorCodeCounts: Object.fromEntries(this.errorCounts),
       accountStats,
       sessions: Array.from(this.sessions.values()).map(({ callbackUrl: _cb, lastActiveMs, ...rest }) => ({
@@ -158,6 +163,7 @@ export class HttpGwMockServer {
     this.config.totalBackpressureDropped = 0;
     this.config.inboundSubmitTps = 0;
     this.config.outboundReportTps = 0;
+    this.reportRespTracker.reset();
     this.prevReceived = 0;
     this.prevReports = 0;
     this.errorCounts.clear();
@@ -244,6 +250,7 @@ export class HttpGwMockServer {
           this.config.outboundReportTps = Math.max(0, this.config.totalReportsSent - this.prevReports);
           this.prevReceived = this.config.totalReceived;
           this.prevReports = this.config.totalReportsSent;
+          this.reportRespTracker.rotateSecond();
           for (const c of this.accountCounters.values()) {
             c.inboundTps = Math.max(0, c.received - c.prevReceived);
             c.prevReceived = c.received;
@@ -264,6 +271,7 @@ export class HttpGwMockServer {
     this.config.inboundSubmitTps = 0;
     this.config.outboundReportTps = 0;
     this.wheel.clear();
+    this.reportRespTracker.reset();
     this.sessions.clear();
     if (this.server) {
       const srv = this.server;
@@ -273,22 +281,35 @@ export class HttpGwMockServer {
     }
   }
 
-  private postCallback(urlStr: string, payload: Record<string, unknown>): void {
+  private postCallback(
+    urlStr: string,
+    payload: Record<string, unknown>,
+    trackLatency = false
+  ): void {
     try {
       const url = new URL(urlStr);
       if (url.protocol !== 'http:' && url.protocol !== 'https:') return;
       const body = JSON.stringify(payload);
-      const req = http.request({
-        hostname: url.hostname,
-        port: Number(url.port) || 80,
-        path: url.pathname + url.search,
-        method: 'POST',
-        timeout: 5000,
-        headers: {
-          'Content-Type': 'application/json',
-          'Content-Length': Buffer.byteLength(body),
+      const startMs = trackLatency ? performance.now() : 0;
+      const req = http.request(
+        {
+          hostname: url.hostname,
+          port: Number(url.port) || 80,
+          path: url.pathname + url.search,
+          method: 'POST',
+          timeout: 5000,
+          headers: {
+            'Content-Type': 'application/json',
+            'Content-Length': Buffer.byteLength(body),
+          },
         },
-      });
+        (res) => {
+          if (trackLatency) {
+            this.reportRespTracker.recordDirect(Math.max(0, performance.now() - startMs));
+          }
+          res.resume();
+        }
+      );
       req.on('error', () => {});
       req.write(body);
       req.end();
@@ -525,14 +546,18 @@ export class HttpGwMockServer {
           this.recordErrorCode('REPORT_DROP', account);
         } else {
           const sendRpt = () => {
-            this.postCallback(targetCb, {
-              type: 'report',
-              msgId,
-              phone,
-              spId,
-              stat: decision.reportStat,
-              errCode: decision.reportErrorCode,
-            });
+            this.postCallback(
+              targetCb,
+              {
+                type: 'report',
+                msgId,
+                phone,
+                spId,
+                stat: decision.reportStat,
+                errCode: decision.reportErrorCode,
+              },
+              true
+            );
             this.config.totalReportsSent++;
             session.reportsSentCount = (session.reportsSentCount ?? 0) + 1;
             accCounter.reportsSent++;

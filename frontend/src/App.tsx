@@ -15,6 +15,8 @@ import type {
 import { api, getStoredAuthToken, setStoredAuthToken } from './api/client.ts';
 import {
   Layout,
+  type AccentPreference,
+  type EnvBannerPreference,
   type NavTab,
   type ThemePreference,
 } from './components/Layout.tsx';
@@ -45,17 +47,63 @@ function getInitialTab(): NavTab {
   return VALID_TABS.includes(hash) ? hash : 'dashboard';
 }
 
+const VALID_THEMES: ThemePreference[] = [
+  'light',
+  'dark',
+  'black',
+  'paper',
+  'high-contrast',
+  'cyber',
+  'amber',
+  'midnight',
+  'system',
+];
+
+const VALID_ACCENTS: AccentPreference[] = [
+  'default',
+  'blue',
+  'emerald',
+  'amber',
+  'violet',
+  'rose',
+];
+
+const VALID_ENVS: EnvBannerPreference[] = ['none', 'dev', 'staging', 'prod'];
+
 function getInitialThemePref(): ThemePreference {
   try {
-    const saved = localStorage.getItem('sms-lab-theme');
-    if (saved === 'dark' || saved === 'light' || saved === 'system') return saved;
+    const saved = localStorage.getItem('sms-lab-theme') as ThemePreference | null;
+    if (saved && VALID_THEMES.includes(saved)) return saved;
   } catch {
     // ignore
   }
   return 'light';
 }
 
-function resolveTheme(pref: ThemePreference): 'light' | 'dark' {
+function getInitialAccentPref(): AccentPreference {
+  try {
+    const saved = localStorage.getItem('sms-lab-accent') as AccentPreference | null;
+    if (saved && VALID_ACCENTS.includes(saved)) return saved;
+  } catch {
+    // ignore
+  }
+  return 'default';
+}
+
+function getInitialEnvBanner(): { mode: EnvBannerPreference; label: string } {
+  try {
+    const mode = localStorage.getItem('sms-lab-env') as EnvBannerPreference | null;
+    const label = localStorage.getItem('sms-lab-env-label') ?? '';
+    return {
+      mode: mode && VALID_ENVS.includes(mode) ? mode : 'none',
+      label,
+    };
+  } catch {
+    return { mode: 'none', label: '' };
+  }
+}
+
+function resolveTheme(pref: ThemePreference): Exclude<ThemePreference, 'system'> {
   if (pref === 'system') {
     return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
   }
@@ -65,6 +113,10 @@ function resolveTheme(pref: ThemePreference): 'light' | 'dark' {
 export default function App() {
   const [activeTab, setActiveTabState] = useState<NavTab>(getInitialTab);
   const [themePref, setThemePref] = useState<ThemePreference>(getInitialThemePref);
+  const [accentPref, setAccentPref] = useState<AccentPreference>(getInitialAccentPref);
+  const [envBanner, setEnvBanner] = useState<{ mode: EnvBannerPreference; label: string }>(
+    getInitialEnvBanner
+  );
   const [wsConnected, setWsConnected] = useState(false);
   const [authState, setAuthState] = useState<'checking' | 'locked' | 'unlocked'>('checking');
   const [authInput, setAuthInput] = useState('');
@@ -133,9 +185,37 @@ export default function App() {
     }
   }, [themePref]);
 
+  useEffect(() => {
+    if (accentPref === 'default') {
+      document.documentElement.removeAttribute('data-accent');
+    } else {
+      document.documentElement.setAttribute('data-accent', accentPref);
+    }
+    try {
+      localStorage.setItem('sms-lab-accent', accentPref);
+    } catch {
+      // ignore
+    }
+  }, [accentPref]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('sms-lab-env', envBanner.mode);
+      localStorage.setItem('sms-lab-env-label', envBanner.label);
+    } catch {
+      // ignore
+    }
+  }, [envBanner]);
+
   const cycleTheme = useCallback(() => {
     setThemePref((prev) =>
-      prev === 'light' ? 'dark' : prev === 'dark' ? 'system' : 'light'
+      prev === 'light'
+        ? 'dark'
+        : prev === 'dark'
+          ? 'black'
+          : prev === 'black'
+            ? 'system'
+            : 'light'
     );
   }, []);
 
@@ -447,6 +527,11 @@ export default function App() {
         onTabChange={setActiveTab}
         themePref={themePref}
         onCycleTheme={cycleTheme}
+        onSelectTheme={setThemePref}
+        accentPref={accentPref}
+        onSelectAccent={setAccentPref}
+        envBanner={envBanner}
+        onChangeEnvBanner={setEnvBanner}
         wsConnected={wsConnected}
         mocks={mocks}
         isLoadRunning={activeRun !== null}

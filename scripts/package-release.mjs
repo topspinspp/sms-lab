@@ -85,9 +85,18 @@ function main() {
   );
 
   // 3. Copy ONLY production runtime dependencies from npm ls --omit=dev
+  // Strip parent npm_* / NODE_ENV vars so running via `npm run release` doesn't leak dev deps
+  const cleanEnv = {
+    ...Object.fromEntries(
+      Object.entries(process.env).filter(
+        ([k]) => !k.toLowerCase().startsWith('npm_') && k.toUpperCase() !== 'NODE_ENV'
+      )
+    ),
+    NODE_ENV: 'production',
+  };
   const lsOut = execSync(
     'npm ls --omit=dev --all --parseable --workspace=@sms-lab/backend',
-    { cwd: rootDir, encoding: 'utf8' }
+    { cwd: rootDir, encoding: 'utf8', env: cleanEnv }
   );
   const depPaths = lsOut
     .split(/\r?\n/)

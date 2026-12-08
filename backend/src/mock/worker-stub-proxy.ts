@@ -9,6 +9,8 @@ import type {
   UdhMode,
 } from '@sms-lab/shared';
 
+import type { StubAuthFailedEvent } from './stub-engine.js';
+
 interface PendingRpc {
   resolve: (value: unknown) => void;
   reject: (reason: Error) => void;
@@ -16,7 +18,7 @@ interface PendingRpc {
 }
 
 interface WorkerOutboundMsg {
-  type: 'ready' | 'stats' | 'rpcResult' | 'inbox' | 'packet';
+  type: 'ready' | 'stats' | 'rpcResult' | 'inbox' | 'packet' | 'authFailed';
   reqId?: number;
   epoch?: number;
   ok?: boolean;
@@ -27,6 +29,7 @@ interface WorkerOutboundMsg {
   item?: MockInboxItem;
   direction?: 'inbound' | 'outbound';
   frame?: Uint8Array;
+  authFailed?: StubAuthFailedEvent;
 }
 
 export interface WorkerStubProxyOptions {
@@ -36,6 +39,7 @@ export interface WorkerStubProxyOptions {
   onInboxItem: (item: MockInboxItem) => void;
   onPacket?: (direction: 'inbound' | 'outbound', frame: Buffer) => void;
   onRuleHits?: (instanceId: string, hits: Record<string, number>) => void;
+  onAuthFailed?: (evt: StubAuthFailedEvent) => void;
 }
 
 /**
@@ -116,6 +120,10 @@ export class WorkerStubProxy {
       }
       if (msg.type === 'packet' && msg.direction && msg.frame && options.onPacket) {
         options.onPacket(msg.direction, Buffer.from(msg.frame));
+        return;
+      }
+      if (msg.type === 'authFailed' && msg.authFailed && options.onAuthFailed) {
+        options.onAuthFailed(msg.authFailed);
         return;
       }
       if (msg.type === 'rpcResult' && msg.reqId !== undefined) {

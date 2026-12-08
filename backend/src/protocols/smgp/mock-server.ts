@@ -21,6 +21,7 @@ import {
 } from '../codec-helper.js';
 import { LengthPrefixedFrameParser } from '../frame-parser.js';
 import { DelayWheel } from '../../mock/delay-wheel.js';
+import { ReportRespLatencyTracker } from '../../mock/report-resp-tracker.js';
 import {
   normalizeRemoteIp,
   type StubEngine,
@@ -76,6 +77,7 @@ export class SmgpMockServer {
   private readonly reassembler = new LongSmsReassembler();
   private readonly seqGen = new SequenceGenerator();
   private readonly wheel = new DelayWheel(10, 4096, 250_000);
+  private readonly reportRespTracker = new ReportRespLatencyTracker();
   private tpsTimer: NodeJS.Timeout | null = null;
   private heartbeatTimer: NodeJS.Timeout | null = null;
   private prevReceived = 0;
@@ -174,6 +176,9 @@ export class SmgpMockServer {
       ...this.config,
       id: this.instanceId,
       activeSessions: this.sockets.size,
+      reportRespLatency: this.reportRespTracker.getLatestSecond(),
+      reportRespLatencyOverall: this.reportRespTracker.getOverall(),
+      reportRespPending: this.reportRespTracker.getPendingCount(),
       errorCodeCounts: Object.fromEntries(this.errorCounts),
       accountStats,
       sessions: Array.from(this.sessions.values()).map(
@@ -200,6 +205,7 @@ export class SmgpMockServer {
     this.config.totalBackpressureDropped = 0;
     this.config.inboundSubmitTps = 0;
     this.config.outboundReportTps = 0;
+    this.reportRespTracker.reset();
     this.prevReceived = 0;
     this.prevReports = 0;
     this.errorCounts.clear();
@@ -319,6 +325,7 @@ export class SmgpMockServer {
           this.config.outboundReportTps = Math.max(0, this.config.totalReportsSent - this.prevReports);
           this.prevReceived = this.config.totalReceived;
           this.prevReports = this.config.totalReportsSent;
+          this.reportRespTracker.rotateSecond();
           for (const c of this.accountCounters.values()) {
             c.inboundTps = Math.max(0, c.received - c.prevReceived);
             c.prevReceived = c.received;
@@ -353,6 +360,7 @@ export class SmgpMockServer {
     }
     this.config.running = false;
     this.reassembler.clear();
+    this.reportRespTracker.reset();
   }
 
   private scheduleTimer(fn: () => void, ms: number, socket?: net.Socket): boolean {
@@ -429,10 +437,12 @@ export class SmgpMockServer {
     socket.on('close', () => {
       this.sockets.delete(socket);
       this.sessions.delete(socket);
+      this.reportRespTracker.clearSocket(socket);
     });
     socket.on('error', () => {
       this.sockets.delete(socket);
       this.sessions.delete(socket);
+      this.reportRespTracker.clearSocket(socket);
     });
   }
 
@@ -722,8 +732,9 @@ export class SmgpMockServer {
                     stat,
                     err: errStr,
                   });
+                  const deliverSeq = this.seqGen.next();
                   const deliver = encodeSmgpDeliver({
-                    sequenceId: this.seqGen.next(),
+                    sequenceId: deliverSeq,
                     msgId: generateSmgpMsgId(9),
                     isReport: 1,
                     msgFormat: 0,
@@ -735,6 +746,7 @@ export class SmgpMockServer {
                     tlvs: [],
                   });
                   if (this.tryWriteFrame(socket, deliver)) {
+                    this.reportRespTracker.markSent(socket, deliverSeq);
                     this.config.totalReportsSent++;
                     if (session) session.reportsSentCount = (session.reportsSentCount ?? 0) + 1;
                     accCounter.reportsSent++;
@@ -749,6 +761,11 @@ export class SmgpMockServer {
             }
           }
         }
+        break;
+      }
+
+      case SMGP_CMD.DELIVER_RESP: {
+        this.reportRespTracker.markAcked(socket, header.sequenceId);
         break;
       }
 

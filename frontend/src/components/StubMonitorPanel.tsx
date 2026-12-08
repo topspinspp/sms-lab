@@ -13,6 +13,7 @@ import {
   ArrowRight,
   ChevronDown,
   ChevronUp,
+  Download,
   History,
   Layers,
   ShieldCheck,
@@ -34,7 +35,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { api } from '../api/client.ts';
+import { api, downloadAuthenticated } from '../api/client.ts';
 import { ProtocolBadge } from './StatusBadge.tsx';
 import {
   downsampleSeries,
@@ -45,7 +46,7 @@ import {
 
 type MonitorScope = 'all' | CarrierKey;
 type AllChartMode = 'total' | 'carriers' | 'split';
-type LongTermRange = null | '6h' | '24h' | '7d';
+type LongTermRange = null | '6h' | '24h' | '7d' | '30d';
 
 const CARRIER_UI: Record<
   CarrierKey,
@@ -309,6 +310,7 @@ export function StubMonitorPanel({
 }) {
   const [scope, setScope] = useState<MonitorScope>('all');
   const [chartMode, setChartMode] = useState<AllChartMode>('total');
+  const [respChartMode, setRespChartMode] = useState<'quantiles' | 'carriers'>('quantiles');
   const [windowSec, setWindowSec] = useState<TimeWindowSec>(300);
   const [longTermRange, setLongTermRange] = useState<LongTermRange>(null);
   const [longTermHistory, setLongTermHistory] = useState<StubTelemetryRollupPoint[]>([]);
@@ -427,8 +429,23 @@ export function StubMonitorPanel({
       httpRpt: p.httpReportTps ?? 0,
       cmpp2In: p.perProtocol?.cmpp2?.inboundTps ?? 0,
       cmpp3In: p.perProtocol?.cmpp3?.inboundTps ?? 0,
+      respAvg: p.reportRespAvgMs ?? 0,
+      respP95: p.reportRespP95Ms ?? 0,
+      respP99: p.reportRespP99Ms ?? 0,
+      respMax: p.reportRespMaxMs ?? 0,
+      cmccRespAvg: p.cmccReportRespAvgMs ?? 0,
+      cuccRespAvg: p.cuccReportRespAvgMs ?? 0,
+      ctccRespAvg: p.ctccReportRespAvgMs ?? 0,
+      intlRespAvg: p.intlReportRespAvgMs ?? 0,
+      httpRespAvg: p.httpReportRespAvgMs ?? 0,
+      cmccRespP95: p.cmccReportRespP95Ms ?? 0,
+      cuccRespP95: p.cuccReportRespP95Ms ?? 0,
+      ctccRespP95: p.ctccReportRespP95Ms ?? 0,
+      intlRespP95: p.intlReportRespP95Ms ?? 0,
+      httpRespP95: p.httpReportRespP95Ms ?? 0,
     }));
     const round1 = (sum: number, n: number) => Math.round((sum / n) * 10) / 10;
+    const round2 = (v: number) => Math.round(v * 100) / 100;
     return downsampleSeries(mapped, 180, (bucket) => {
       let totalIn = 0,
         totalRpt = 0,
@@ -443,7 +460,21 @@ export function StubMonitorPanel({
         intlRpt = 0,
         httpRpt = 0,
         cmpp2In = 0,
-        cmpp3In = 0;
+        cmpp3In = 0,
+        respAvg = 0,
+        respP95 = 0,
+        respP99 = 0,
+        respMax = 0,
+        cmccRespAvg = 0,
+        cuccRespAvg = 0,
+        ctccRespAvg = 0,
+        intlRespAvg = 0,
+        httpRespAvg = 0,
+        cmccRespP95 = 0,
+        cuccRespP95 = 0,
+        ctccRespP95 = 0,
+        intlRespP95 = 0,
+        httpRespP95 = 0;
       const n = bucket.length;
       for (let i = 0; i < n; i++) {
         const b = bucket[i];
@@ -461,6 +492,20 @@ export function StubMonitorPanel({
         httpRpt += b.httpRpt;
         cmpp2In += b.cmpp2In;
         cmpp3In += b.cmpp3In;
+        respAvg += b.respAvg;
+        if (b.respP95 > respP95) respP95 = b.respP95;
+        if (b.respP99 > respP99) respP99 = b.respP99;
+        if (b.respMax > respMax) respMax = b.respMax;
+        cmccRespAvg += b.cmccRespAvg;
+        cuccRespAvg += b.cuccRespAvg;
+        ctccRespAvg += b.ctccRespAvg;
+        intlRespAvg += b.intlRespAvg;
+        httpRespAvg += b.httpRespAvg;
+        if (b.cmccRespP95 > cmccRespP95) cmccRespP95 = b.cmccRespP95;
+        if (b.cuccRespP95 > cuccRespP95) cuccRespP95 = b.cuccRespP95;
+        if (b.ctccRespP95 > ctccRespP95) ctccRespP95 = b.ctccRespP95;
+        if (b.intlRespP95 > intlRespP95) intlRespP95 = b.intlRespP95;
+        if (b.httpRespP95 > httpRespP95) httpRespP95 = b.httpRespP95;
       }
       return {
         t: bucket[n - 1].t,
@@ -478,6 +523,20 @@ export function StubMonitorPanel({
         httpRpt: round1(httpRpt, n),
         cmpp2In: round1(cmpp2In, n),
         cmpp3In: round1(cmpp3In, n),
+        respAvg: round2(respAvg / n),
+        respP95: round2(respP95),
+        respP99: round2(respP99),
+        respMax: round2(respMax),
+        cmccRespAvg: round2(cmccRespAvg / n),
+        cuccRespAvg: round2(cuccRespAvg / n),
+        ctccRespAvg: round2(ctccRespAvg / n),
+        intlRespAvg: round2(intlRespAvg / n),
+        httpRespAvg: round2(httpRespAvg / n),
+        cmccRespP95: round2(cmccRespP95),
+        cuccRespP95: round2(cuccRespP95),
+        ctccRespP95: round2(ctccRespP95),
+        intlRespP95: round2(intlRespP95),
+        httpRespP95: round2(httpRespP95),
       };
     });
   }, [windowedHistory]);
@@ -557,6 +616,9 @@ export function StubMonitorPanel({
         avgIn: p.avgInboundTps,
         peakIn: p.peakInboundTps,
         avgRpt: p.avgReportTps,
+        avgRespMs: p.avgReportRespMs ?? 0,
+        p95RespMs: p.p95ReportRespMs ?? 0,
+        maxRespMs: p.maxReportRespMs ?? 0,
         sessions: p.activeSessions,
       })),
     [longTermHistory]
@@ -675,7 +737,7 @@ export function StubMonitorPanel({
                 />
                 <div className="flex items-center rounded-[5px] border border-scope-line bg-scope p-0.5 text-xs">
                   <History className="mx-1.5 h-3 w-3 text-scope-ink-3" />
-                  {(['6h', '24h', '7d'] as const).map((r) => (
+                  {(['6h', '24h', '7d', '30d'] as const).map((r) => (
                     <button
                       key={r}
                       type="button"
@@ -690,6 +752,22 @@ export function StubMonitorPanel({
                       {r}
                     </button>
                   ))}
+                  {longTermRange && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void downloadAuthenticated(
+                          `/api/stub/telemetry/history/export?range=${longTermRange}&format=csv`,
+                          `stub-telemetry-${longTermRange}.csv`
+                        )
+                      }
+                      title={`导出 ${longTermRange} 分钟聚合 CSV`}
+                      className="ml-0.5 inline-flex items-center gap-0.5 rounded-[4px] px-1.5 py-0.5 text-[11px] text-scope-ink-2 hover:bg-scope-pill hover:text-scope-ink"
+                    >
+                      <Download className="h-3 w-3" />
+                      <span>CSV</span>
+                    </button>
+                  )}
                 </div>
                 {scope === 'all' && !longTermRange && (
                   <div className="flex items-center rounded-[5px] border border-scope-line bg-scope p-0.5 text-xs">
@@ -976,6 +1054,297 @@ export function StubMonitorPanel({
                     </ResponsiveContainer>
                   </div>
                 )}
+
+                {/* Report Push RESP Latency Curve */}
+                <div className="mt-3 rounded-[6px] border border-scope-line bg-scope-canvas p-2.5">
+                  <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 px-1">
+                    <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                      <span className="font-semibold text-scope-ink">
+                        {longTermRange
+                          ? `状态推送 RESP 响应延迟趋势 (${longTermRange} · ms)`
+                          : '状态推送 RESP 响应延迟曲线 (ms)'}
+                      </span>
+                      <span className="font-mono text-scope-sky tabular-nums">
+                        Avg{' '}
+                        {scope === 'all'
+                          ? (data.reportRespAvgMs ?? 0)
+                          : (activeCarrier?.reportRespAvgMs ?? 0)}
+                        ms
+                      </span>
+                      <span className="font-mono text-scope-warn tabular-nums">
+                        P95{' '}
+                        {scope === 'all'
+                          ? (data.reportRespP95Ms ?? 0)
+                          : (activeCarrier?.reportRespP95Ms ?? 0)}
+                        ms
+                      </span>
+                      <span className="font-mono text-scope-danger tabular-nums">
+                        P99{' '}
+                        {scope === 'all'
+                          ? (data.reportRespP99Ms ?? 0)
+                          : (activeCarrier?.reportRespP99Ms ?? 0)}
+                        ms
+                      </span>
+                      {(data.reportRespPending ?? 0) > 0 && (
+                        <span className="rounded bg-scope-bar px-1.5 py-0.5 font-mono text-[10px] text-scope-warn tabular-nums">
+                          待响应 {data.reportRespPending}
+                        </span>
+                      )}
+                    </div>
+                    {scope === 'all' && !longTermRange && (
+                      <div className="flex items-center rounded-[4px] border border-scope-line bg-scope p-0.5 text-[10px]">
+                        <button
+                          type="button"
+                          onClick={() => setRespChartMode('quantiles')}
+                          className={`rounded-[3px] px-2 py-0.5 font-medium ${
+                            respChartMode === 'quantiles'
+                              ? 'bg-scope-pill text-scope-ink'
+                              : 'text-scope-ink-3 hover:text-scope-ink'
+                          }`}
+                        >
+                          Avg / P95 / P99
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setRespChartMode('carriers')}
+                          className={`rounded-[3px] px-2 py-0.5 font-medium ${
+                            respChartMode === 'carriers'
+                              ? 'bg-scope-pill text-scope-ink'
+                              : 'text-scope-ink-3 hover:text-scope-ink'
+                          }`}
+                        >
+                          分网均值对比
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                  <div className="h-[156px]">
+                    {longTermRange ? (
+                      longTermSeries.length === 0 ? (
+                        <div className="flex h-full items-center justify-center text-xs text-scope-ink-3">
+                          暂无 {longTermRange} 回执 RESP 延迟持久化数据
+                        </div>
+                      ) : (
+                        <ResponsiveContainer width="100%" height="100%">
+                          <ComposedChart data={longTermSeries}>
+                            <CartesianGrid strokeDasharray="2 3" stroke="var(--scope-grid)" />
+                            <XAxis
+                              dataKey="t"
+                              tick={{ fill: 'var(--scope-axis)', fontSize: 10 }}
+                              stroke="var(--scope-axis-line)"
+                              minTickGap={24}
+                            />
+                            <YAxis
+                              tick={{ fill: 'var(--scope-axis)', fontSize: 10 }}
+                              stroke="var(--scope-axis-line)"
+                              width={44}
+                              unit="ms"
+                            />
+                            <Tooltip
+                              contentStyle={{
+                                backgroundColor: 'var(--scope-tooltip-bg)',
+                                border: '1px solid var(--scope-tooltip-border)',
+                                borderRadius: 6,
+                                fontSize: 11,
+                                color: 'var(--scope-ink)',
+                              }}
+                            />
+                            <Legend wrapperStyle={{ fontSize: 11, color: 'var(--scope-ink-2)' }} />
+                            <Area
+                              type="monotone"
+                              dataKey="avgRespMs"
+                              name="均值延迟 (ms)"
+                              stroke="var(--scope-sky)"
+                              fill="var(--scope-sky)"
+                              fillOpacity={0.14}
+                              strokeWidth={2}
+                              isAnimationActive={false}
+                            />
+                            <Line
+                              type="monotone"
+                              dataKey="p95RespMs"
+                              name="P95 延迟 (ms)"
+                              stroke="var(--scope-warn)"
+                              strokeWidth={1.8}
+                              dot={false}
+                              isAnimationActive={false}
+                            />
+                            <Line
+                              type="monotone"
+                              dataKey="maxRespMs"
+                              name="峰值延迟 (ms)"
+                              stroke="var(--scope-danger)"
+                              strokeWidth={1.3}
+                              strokeDasharray="3 3"
+                              dot={false}
+                              isAnimationActive={false}
+                            />
+                          </ComposedChart>
+                        </ResponsiveContainer>
+                      )
+                    ) : scope === 'all' && respChartMode === 'carriers' ? (
+                      <ResponsiveContainer width="100%" height="100%">
+                        <LineChart data={chartSeries}>
+                          <CartesianGrid strokeDasharray="2 3" stroke="var(--scope-grid)" />
+                          <XAxis
+                            dataKey="t"
+                            tick={{ fill: 'var(--scope-axis)', fontSize: 10 }}
+                            stroke="var(--scope-axis-line)"
+                            minTickGap={24}
+                          />
+                          <YAxis
+                            tick={{ fill: 'var(--scope-axis)', fontSize: 10 }}
+                            stroke="var(--scope-axis-line)"
+                            width={44}
+                            unit="ms"
+                          />
+                          <Tooltip
+                            contentStyle={{
+                              backgroundColor: 'var(--scope-tooltip-bg)',
+                              border: '1px solid var(--scope-tooltip-border)',
+                              borderRadius: 6,
+                              fontSize: 11,
+                              color: 'var(--scope-ink)',
+                            }}
+                          />
+                          <Legend wrapperStyle={{ fontSize: 11, color: 'var(--scope-ink-2)' }} />
+                          <Line
+                            type="monotone"
+                            dataKey="cmccRespAvg"
+                            name="中国移动 CMPP (ms)"
+                            stroke="var(--scope-cmcc)"
+                            strokeWidth={2}
+                            dot={false}
+                            isAnimationActive={false}
+                          />
+                          <Line
+                            type="monotone"
+                            dataKey="cuccRespAvg"
+                            name="中国联通 SGIP (ms)"
+                            stroke="var(--scope-cucc)"
+                            strokeWidth={2}
+                            dot={false}
+                            isAnimationActive={false}
+                          />
+                          <Line
+                            type="monotone"
+                            dataKey="ctccRespAvg"
+                            name="中国电信 SMGP (ms)"
+                            stroke="var(--scope-ctcc)"
+                            strokeWidth={2}
+                            dot={false}
+                            isAnimationActive={false}
+                          />
+                          {data.carriers.some((c) => c.carrier === 'intl') && (
+                            <Line
+                              type="monotone"
+                              dataKey="intlRespAvg"
+                              name="国际 SMPP (ms)"
+                              stroke="#A78BFA"
+                              strokeWidth={2}
+                              dot={false}
+                              isAnimationActive={false}
+                            />
+                          )}
+                          {data.carriers.some((c) => c.carrier === 'http') && (
+                            <Line
+                              type="monotone"
+                              dataKey="httpRespAvg"
+                              name="HTTP 网关 (ms)"
+                              stroke="#FBBF24"
+                              strokeWidth={2}
+                              dot={false}
+                              isAnimationActive={false}
+                            />
+                          )}
+                        </LineChart>
+                      </ResponsiveContainer>
+                    ) : (
+                      <ResponsiveContainer width="100%" height="100%">
+                        <ComposedChart data={chartSeries}>
+                          <CartesianGrid strokeDasharray="2 3" stroke="var(--scope-grid)" />
+                          <XAxis
+                            dataKey="t"
+                            tick={{ fill: 'var(--scope-axis)', fontSize: 10 }}
+                            stroke="var(--scope-axis-line)"
+                            minTickGap={24}
+                          />
+                          <YAxis
+                            tick={{ fill: 'var(--scope-axis)', fontSize: 10 }}
+                            stroke="var(--scope-axis-line)"
+                            width={44}
+                            unit="ms"
+                          />
+                          <Tooltip
+                            contentStyle={{
+                              backgroundColor: 'var(--scope-tooltip-bg)',
+                              border: '1px solid var(--scope-tooltip-border)',
+                              borderRadius: 6,
+                              fontSize: 11,
+                              color: 'var(--scope-ink)',
+                            }}
+                          />
+                          <Legend wrapperStyle={{ fontSize: 11, color: 'var(--scope-ink-2)' }} />
+                          <Area
+                            type="monotone"
+                            dataKey={
+                              scope === 'all'
+                                ? 'respAvg'
+                                : scope === 'cmcc'
+                                  ? 'cmccRespAvg'
+                                  : scope === 'cucc'
+                                    ? 'cuccRespAvg'
+                                    : scope === 'ctcc'
+                                      ? 'ctccRespAvg'
+                                      : scope === 'intl'
+                                        ? 'intlRespAvg'
+                                        : 'httpRespAvg'
+                            }
+                            name="RESP 均值 (ms)"
+                            stroke="var(--scope-sky)"
+                            fill="var(--scope-sky)"
+                            fillOpacity={0.14}
+                            strokeWidth={2}
+                            isAnimationActive={false}
+                          />
+                          <Line
+                            type="monotone"
+                            dataKey={
+                              scope === 'all'
+                                ? 'respP95'
+                                : scope === 'cmcc'
+                                  ? 'cmccRespP95'
+                                  : scope === 'cucc'
+                                    ? 'cuccRespP95'
+                                    : scope === 'ctcc'
+                                      ? 'ctccRespP95'
+                                      : scope === 'intl'
+                                        ? 'intlRespP95'
+                                        : 'httpRespP95'
+                            }
+                            name="RESP P95 (ms)"
+                            stroke="var(--scope-warn)"
+                            strokeWidth={1.8}
+                            dot={false}
+                            isAnimationActive={false}
+                          />
+                          {scope === 'all' && (
+                            <Line
+                              type="monotone"
+                              dataKey="respP99"
+                              name="RESP P99 (ms)"
+                              stroke="var(--scope-danger)"
+                              strokeWidth={1.4}
+                              strokeDasharray="3 3"
+                              dot={false}
+                              isAnimationActive={false}
+                            />
+                          )}
+                        </ComposedChart>
+                      </ResponsiveContainer>
+                    )}
+                  </div>
+                </div>
               </div>
 
               {/* Right Telemetry Bay */}
@@ -1037,6 +1406,14 @@ export function StubMonitorPanel({
                       <span className="text-scope-danger">
                         {scope === 'all' ? data.totalFailed : activeCarrier?.totalFailed ?? 0}
                       </span>
+                    </dd>
+                  </div>
+                  <div className="flex items-center justify-between py-2">
+                    <dt className="text-scope-ink-3">回执 RESP 延迟 (均/P95)</dt>
+                    <dd className="font-mono text-scope-sky">
+                      {scope === 'all'
+                        ? `${data.reportRespAvgMs ?? 0}ms / ${data.reportRespP95Ms ?? 0}ms`
+                        : `${activeCarrier?.reportRespAvgMs ?? 0}ms / ${activeCarrier?.reportRespP95Ms ?? 0}ms`}
                     </dd>
                   </div>
                   <div className="flex items-center justify-between py-2">

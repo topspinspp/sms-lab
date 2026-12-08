@@ -4,6 +4,27 @@
 
 ---
 
+## [1.4.1] - 2026-12-08 (挡板数据留存追溯、状态推送 RESP 延迟曲线与 8 主题风格 UI Release)
+
+### 新增 (Added)
+- **运营商挡板 SQLite 数据持久留存与追溯体系**：
+  - **MT / MO 短信明细无阻塞批量落库**：新增 `stub_inbox_records`（含长短信分片 UDH/Hex）与 `stub_mo_records`（区分挡板推送 `stub_push` 与客户端接收 `client_recv`）两张 SQLite 持久化表，按 1s/200 条批量事务异步写入，重启自动回填最新 200 条实时收件箱；清空实时收件箱默认不影响底层留存（支持 `?persisted=true` 显式清理）；支持按协议、方向、手机号、MsgId/内容/SP 关键字、起止时间分页检索与 CSV/JSON 导出。
+  - **外部客户会话与关键事件审计流水 (`stub_events`)**：自动持久记录 `session_connect`、`session_disconnect`（含在线时长与收发计数）、`auth_failed`（含拒绝原因与源 IP，兼容多核 Worker 跨线程转发）、`session_kick`、`session_blackhole`、`alert_triggered`、`mo_push`、`snapshot_archived`、`stats_reset` 事件，支持多维筛选与 CSV/JSON 导出。
+  - **挡板统计归档快照 (`stub_archives`) 与自动防丢保护**：支持手动一键归档当前统计（含自定义名称与备注）、统计清零前自动归档 (`auto_reset`) 与优雅停机前自动归档 (`auto_shutdown`)，完整留存运营商/SP 账号/错误码汇总与吞吐/延迟回放曲线，支持 JSON/CSV 导出。
+  - **可配置留存与自动滚动裁剪策略 (`stub_retention_config`)**：`stub_telemetry_rollups` 新增每分钟增量计数（`delta_received` 等）并扩展至 **`6h / 24h / 7d / 30d`** 趋势查询与 CSV/JSON 导出；支持自定义各表留存天数与上限行数（默认遥测 30 天、MT/MO 14 天、审计事件 30 天、归档 90 天）、实时 SQLite 容量统计与一键清理过期数据。
+  - **前端「数据留存与追溯」工作台**：新增 `StubTraceabilityPanel` 并同时挂载于「运营商挡板 → 数据留存与追溯」与「历史报告 → 挡板数据留存与追溯」。
+- **全 6 协议状态推送 RESP 响应延迟监控曲线**：
+  - 新增有界无泄漏的 `ReportRespLatencyTracker`（65,536 上限 + 60s 自动过期清理），在 **CMPP 2.0/3.0 (`DELIVER_RESP`)、SMGP 3.0 (`DELIVER_RESP`)、SGIP 1.2 (`REPORT_RESP`)、SMPP 3.4 (`DELIVER_SM_RESP`)、HTTP 网关（回调 POST 响应）** 全部 6 种协议及多核 Worker 隔离模式下实时统计客户端回复回执 RESP 的 **Avg / P95 / P99 / Max (ms)** 与待响应积压数。
+  - 挡板监控面板新增独立 **「状态推送 RESP 响应延迟曲线 (ms)」**（支持 `Avg / P95 / P99` ↔ `分网均值对比` ↔ `6h/24h/7d/30d` 持久化趋势切换），归档快照同步回放该延迟曲线；Prometheus `/metrics` 新增 `sms_lab_stub_report_resp_latency_{avg,p95,max}_ms` 与 `sms_lab_stub_report_resp_pending` 指标；SQLite `stub_telemetry_rollups` 新增 `avg_report_resp_ms` / `p95_report_resp_ms` / `max_report_resp_ms`。
+- **8 套主题风格 UI、主强调色解耦与环境警示顶栏**：
+  - 在原有 **浅色工作台 (`light`)** / **深邃暗蓝 (`dark`)** 基础上新增 6 套专属配色：**曜石纯黑 (`black` OLED 纯黑)**、**NOC 终端青绿 (`cyber`)**、**琥珀示波器 (`amber`)**、**深空极光紫 (`midnight`)**、**暖纸柔光 (`paper`)** 与 **高对比投影 (`high-contrast`)**，叠加 **跟随系统 (`system`)** 共 9 项可选。
+  - 顶部右上角升级为 **「主题风格工作室」** 控件，支持独立解耦覆盖 **主强调色**（随主题 / 经典蓝 / 通信绿 / 琥珀橙 / 极客紫 / 警示红）以及 **环境警示顶栏**（关闭 / 测试 / 联调 / 生产 + 自定义环境名，顶部 3px 彩条防多窗口误操作）。
+
+### 验证 (Verified)
+- 新增 `backend/src/__tests__/stub-persistence.test.ts`（覆盖重启恢复、手动/自动归档、6 协议多核 Worker 隔离模式下回执 RESP 延迟与 `auth_failed` 跨线程透传），后端扩展至 **15 套 / 85 项测试全部通过**；Playwright 扩展至 **2 套 / 13 项全栈 E2E 全部通过**（覆盖 8 套主题视觉无溢出校验、RESP 延迟曲线与数据留存追溯工作台）。
+
+---
+
 ## [1.4.0] - 2026-12-07 (全场景企业级压测与挡板混沌工程 Release)
 
 ### 新增 (Added)

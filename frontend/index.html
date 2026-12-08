@@ -8,15 +8,20 @@
       (function () {
         try {
           var pref = localStorage.getItem('sms-lab-theme') || 'light';
+          var valid = { light: 1, dark: 1, black: 1, paper: 1, 'high-contrast': 1, cyber: 1, amber: 1, midnight: 1 };
           var resolved =
             pref === 'system'
               ? window.matchMedia('(prefers-color-scheme: dark)').matches
                 ? 'dark'
                 : 'light'
-              : pref === 'dark'
-                ? 'dark'
+              : valid[pref]
+                ? pref
                 : 'light';
           document.documentElement.setAttribute('data-theme', resolved);
+          var accent = localStorage.getItem('sms-lab-accent') || 'default';
+          if (accent && accent !== 'default') {
+            document.documentElement.setAttribute('data-accent', accent);
+          }
         } catch (e) {}
       })();
     </script>

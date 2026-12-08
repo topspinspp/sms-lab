@@ -30,7 +30,7 @@ test.describe.serial('SMS-Lab Full-Stack UI E2E Smoke Suite', () => {
         return 0.299 * Number(m[1]) + 0.587 * Number(m[2]) + 0.114 * Number(m[3]);
       });
 
-    // 3-state theme cycle: light -> dark -> system -> light
+    // 4-state theme cycle: light -> dark -> black (Obsidian) -> system -> light
     const html = page.locator('html');
     const themeBtn = page.getByRole('button', { name: '切换界面主题' });
     await expect(html).toHaveAttribute('data-theme', 'light');
@@ -42,11 +42,42 @@ test.describe.serial('SMS-Lab Full-Stack UI E2E Smoke Suite', () => {
     expect(await getBgLuminance('.scope-surface')).toBeLessThan(40);
 
     await themeBtn.click();
+    await expect(html).toHaveAttribute('data-theme', 'black');
+    expect(await page.evaluate(() => localStorage.getItem('sms-lab-theme'))).toBe('black');
+    expect(await getBgLuminance('body')).toBeLessThan(5);
+    expect(await getBgLuminance('.scope-surface')).toBeLessThan(15);
+
+    await themeBtn.click();
     expect(await page.evaluate(() => localStorage.getItem('sms-lab-theme'))).toBe('system');
 
     await themeBtn.click();
     await expect(html).toHaveAttribute('data-theme', 'light');
     expect(await page.evaluate(() => localStorage.getItem('sms-lab-theme'))).toBe('light');
+
+    // Direct theme picker menu -> verify all new themes, decoupled accent, and env banner
+    for (const [labelRe, expectedTheme] of [
+      [/曜石纯黑/, 'black'],
+      [/NOC 终端青绿/, 'cyber'],
+      [/琥珀示波器/, 'amber'],
+      [/深空极光紫/, 'midnight'],
+      [/暖纸柔光/, 'paper'],
+      [/高对比投影/, 'high-contrast'],
+    ] as const) {
+      await page.getByRole('button', { name: '选择主题风格' }).click();
+      await page.getByRole('menuitemradio', { name: labelRe }).click();
+      await expect(html).toHaveAttribute('data-theme', expectedTheme);
+    }
+
+    // Verify decoupled accent override and env caution banner, then restore defaults
+    await page.getByRole('button', { name: '选择主题风格' }).click();
+    await page.getByRole('button', { name: '通信绿' }).click();
+    await expect(html).toHaveAttribute('data-accent', 'emerald');
+    await page.getByRole('button', { name: '生产', exact: true }).click();
+    await expect(page.locator('[aria-label^="环境警示条"]')).toBeVisible();
+    await page.getByRole('button', { name: '关闭', exact: true }).click();
+    await page.getByRole('button', { name: '随主题' }).click();
+    await page.getByRole('menuitemradio', { name: /浅色工作台/ }).click();
+    await expect(html).toHaveAttribute('data-theme', 'light');
 
     // Navigate through all 7 tabs
     const nav = page.locator('nav[aria-label="主导航"]');

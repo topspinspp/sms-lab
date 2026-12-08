@@ -12,6 +12,7 @@ import {
   type UdhMode,
 } from '@sms-lab/shared';
 import { DelayWheel } from '../../mock/delay-wheel.js';
+import { ReportRespLatencyTracker } from '../../mock/report-resp-tracker.js';
 import { normalizeRemoteIp, type StubEngine } from '../../mock/stub-engine.js';
 import {
   buildMockInboxItem,
@@ -71,6 +72,7 @@ export class SmppMockServer {
   private readonly onPacket?: (direction: 'inbound' | 'outbound', frame: Buffer) => void;
   private readonly reassembler = new LongSmsReassembler();
   private readonly wheel = new DelayWheel();
+  private readonly reportRespTracker = new ReportRespLatencyTracker();
   private readonly errorCounts = new Map<string, number>();
   private readonly accountCounters = new Map<string, AccountCounter>();
   private tpsWindowSec = 0;
@@ -160,6 +162,9 @@ export class SmppMockServer {
     return {
       ...this.config,
       activeSessions: this.sockets.size,
+      reportRespLatency: this.reportRespTracker.getLatestSecond(),
+      reportRespLatencyOverall: this.reportRespTracker.getOverall(),
+      reportRespPending: this.reportRespTracker.getPendingCount(),
       errorCodeCounts: Object.fromEntries(this.errorCounts),
       accountStats,
       sessions: Array.from(this.sessions.values()).map(
@@ -186,6 +191,7 @@ export class SmppMockServer {
     this.config.totalBackpressureDropped = 0;
     this.config.inboundSubmitTps = 0;
     this.config.outboundReportTps = 0;
+    this.reportRespTracker.reset();
     this.prevReceived = 0;
     this.prevReports = 0;
     this.errorCounts.clear();
@@ -305,6 +311,7 @@ export class SmppMockServer {
           this.config.outboundReportTps = Math.max(0, this.config.totalReportsSent - this.prevReports);
           this.prevReceived = this.config.totalReceived;
           this.prevReports = this.config.totalReportsSent;
+          this.reportRespTracker.rotateSecond();
           for (const c of this.accountCounters.values()) {
             c.inboundTps = Math.max(0, c.received - c.prevReceived);
             c.prevReceived = c.received;
@@ -330,6 +337,7 @@ export class SmppMockServer {
     this.config.inboundSubmitTps = 0;
     this.config.outboundReportTps = 0;
     this.wheel.clear();
+    this.reportRespTracker.reset();
     for (const s of this.sockets) s.destroy();
     this.sockets.clear();
     this.sessions.clear();
@@ -400,10 +408,12 @@ export class SmppMockServer {
     socket.on('close', () => {
       this.sockets.delete(socket);
       this.sessions.delete(socket);
+      this.reportRespTracker.clearSocket(socket);
     });
     socket.on('error', () => {
       this.sockets.delete(socket);
       this.sessions.delete(socket);
+      this.reportRespTracker.clearSocket(socket);
     });
   }
 
@@ -578,8 +588,9 @@ export class SmppMockServer {
                 submitDate: ts,
                 doneDate: ts,
               });
+              const deliverSeq = this.seqGen.next();
               const dlv = encodeSmppDeliverSm({
-                sequenceNumber: this.seqGen.next(),
+                sequenceNumber: deliverSeq,
                 sourceAddr: sm.destAddr,
                 destAddr: sm.sourceAddr,
                 esmClass: 0x04, // SMSC Delivery Receipt
@@ -587,6 +598,7 @@ export class SmppMockServer {
                 shortMessage: Buffer.from(receiptText, 'ascii'),
               });
               if (this.sendFrame(socket, dlv)) {
+                this.reportRespTracker.markSent(socket, deliverSeq);
                 this.config.totalReportsSent++;
                 session.reportsSentCount = (session.reportsSentCount ?? 0) + 1;
                 accCounter.reportsSent++;
@@ -603,6 +615,11 @@ export class SmppMockServer {
             }
           }
         }
+        break;
+      }
+
+      case SMPP_CMD.DELIVER_SM_RESP: {
+        this.reportRespTracker.markAcked(socket, header.sequenceNumber);
         break;
       }
 

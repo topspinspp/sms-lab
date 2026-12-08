@@ -14,6 +14,7 @@ import type {
   StubTelemetrySnapshot,
 } from '@sms-lab/shared';
 import {
+  Archive,
   Bell,
   BookOpen,
   ChevronDown,
@@ -39,6 +40,7 @@ import {
 import { api, downloadAuthenticated } from '../api/client.ts';
 import { PROTOCOL_META, ProtocolBadge } from '../components/StatusBadge.tsx';
 import { StubMonitorPanel } from '../components/StubMonitorPanel.tsx';
+import { StubTraceabilityPanel } from '../components/StubTraceabilityPanel.tsx';
 import { useToast } from '../components/Toast.tsx';
 
 const GATEWAY_ROLE_NAME: Record<ProtocolType, string> = {
@@ -142,7 +144,7 @@ export function MockGatewayPage({
   const [expandedSessionsId, setExpandedSessionsId] = useState<string | null>(null);
   const [filterProto, setFilterProto] = useState<string>('all');
   const [inboxTab, setInboxTab] = useState<'mt' | 'mo'>('mt');
-  const [workspaceTab, setWorkspaceTab] = useState<'instances' | 'rules' | 'accounts' | 'alerts'>('instances');
+  const [workspaceTab, setWorkspaceTab] = useState<'instances' | 'rules' | 'accounts' | 'alerts' | 'history'>('instances');
   const [expandedAdvId, setExpandedAdvId] = useState<string | null>(null);
   const [savingId, setSavingId] = useState<string | null>(null);
 
@@ -806,10 +808,25 @@ export function MockGatewayPage({
               type="button"
               onClick={async () => {
                 try {
+                  const rec = await api.createStubArchive();
+                  pushToast('success', `已归档挡板快照「${rec.name}」`);
+                } catch (err) {
+                  pushToast('error', err instanceof Error ? err.message : String(err));
+                }
+              }}
+              className="inline-flex h-8 items-center gap-1.5 rounded-[5px] border border-line-strong bg-bench px-3 font-medium text-ink-2 hover:border-brand hover:text-brand"
+            >
+              <Archive className="h-3.5 w-3.5" />
+              <span>归档快照</span>
+            </button>
+            <button
+              type="button"
+              onClick={async () => {
+                try {
                   await api.resetStubStats();
                   await loadStubGovernance();
                   onRefresh();
-                  pushToast('info', '已重置全部挡板流量与规则命中计数');
+                  pushToast('info', '已重置全部挡板流量与规则命中计数（清零前已自动留存归档）');
                 } catch (err) {
                   pushToast('error', err instanceof Error ? err.message : String(err));
                 }
@@ -888,8 +905,22 @@ export function MockGatewayPage({
             <Bell className="h-3.5 w-3.5" />
             <span>异常告警 {alertCfg.enabled ? '(ON)' : ''}</span>
           </button>
+          <button
+            type="button"
+            onClick={() => setWorkspaceTab('history')}
+            className={`inline-flex items-center gap-1.5 rounded-[4px] px-3 py-1.5 font-medium transition-colors ${
+              workspaceTab === 'history'
+                ? 'bg-panel text-ink shadow-xs'
+                : 'text-ink-2 hover:text-ink'
+            }`}
+          >
+            <Archive className="h-3.5 w-3.5" />
+            <span>数据留存与追溯</span>
+          </button>
         </div>
       </section>
+
+      {workspaceTab === 'history' && <StubTraceabilityPanel />}
 
       {workspaceTab === 'alerts' && (
         <section className="rounded-[10px] border border-line bg-panel p-5 shadow-panel space-y-4">

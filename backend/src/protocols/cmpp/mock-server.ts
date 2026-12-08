@@ -20,6 +20,7 @@ import {
 } from '../codec-helper.js';
 import { LengthPrefixedFrameParser } from '../frame-parser.js';
 import { DelayWheel } from '../../mock/delay-wheel.js';
+import { ReportRespLatencyTracker } from '../../mock/report-resp-tracker.js';
 import {
   normalizeRemoteIp,
   type StubEngine,
@@ -73,6 +74,7 @@ export class CmppMockServer {
   private readonly reassembler = new LongSmsReassembler();
   private readonly seqGen = new SequenceGenerator();
   private readonly wheel = new DelayWheel(10, 4096, 250_000);
+  private readonly reportRespTracker = new ReportRespLatencyTracker();
   private tpsTimer: NodeJS.Timeout | null = null;
   private heartbeatTimer: NodeJS.Timeout | null = null;
   private prevReceived = 0;
@@ -175,6 +177,9 @@ export class CmppMockServer {
       ...this.config,
       id: this.instanceId,
       activeSessions: this.sockets.size,
+      reportRespLatency: this.reportRespTracker.getLatestSecond(),
+      reportRespLatencyOverall: this.reportRespTracker.getOverall(),
+      reportRespPending: this.reportRespTracker.getPendingCount(),
       errorCodeCounts: Object.fromEntries(this.errorCounts),
       accountStats,
       sessions: Array.from(this.sessions.values()).map(
@@ -201,6 +206,7 @@ export class CmppMockServer {
     this.config.totalBackpressureDropped = 0;
     this.config.inboundSubmitTps = 0;
     this.config.outboundReportTps = 0;
+    this.reportRespTracker.reset();
     this.prevReceived = 0;
     this.prevReports = 0;
     this.errorCounts.clear();
@@ -320,6 +326,7 @@ export class CmppMockServer {
           this.config.outboundReportTps = Math.max(0, this.config.totalReportsSent - this.prevReports);
           this.prevReceived = this.config.totalReceived;
           this.prevReports = this.config.totalReportsSent;
+          this.reportRespTracker.rotateSecond();
           for (const c of this.accountCounters.values()) {
             c.inboundTps = Math.max(0, c.received - c.prevReceived);
             c.prevReceived = c.received;
@@ -358,6 +365,7 @@ export class CmppMockServer {
     }
     this.config.running = false;
     this.reassembler.clear();
+    this.reportRespTracker.reset();
   }
 
   private scheduleTimer(fn: () => void, ms: number, socket?: net.Socket): boolean {
@@ -424,10 +432,12 @@ export class CmppMockServer {
     socket.on('close', () => {
       this.sockets.delete(socket);
       this.sessions.delete(socket);
+      this.reportRespTracker.clearSocket(socket);
     });
     socket.on('error', () => {
       this.sockets.delete(socket);
       this.sessions.delete(socket);
+      this.reportRespTracker.clearSocket(socket);
     });
   }
 
@@ -700,9 +710,10 @@ export class CmppMockServer {
                 () => {
                   if (socket.destroyed) return;
                   const ts = formatSubmitTimeYYMMDDHHMM();
+                  const deliverSeq = this.seqGen.next();
                   const deliver = encodeCmppDeliver(
                     {
-                      sequenceId: this.seqGen.next(),
+                      sequenceId: deliverSeq,
                       msgId: generateCmppMsgId(9),
                       destId: srcId,
                       serviceId,
@@ -726,6 +737,7 @@ export class CmppMockServer {
                     this.version
                   );
                   if (this.tryWriteFrame(socket, deliver)) {
+                    this.reportRespTracker.markSent(socket, deliverSeq);
                     this.config.totalReportsSent++;
                     if (session) session.reportsSentCount = (session.reportsSentCount ?? 0) + 1;
                     accCounter.reportsSent++;
@@ -740,6 +752,11 @@ export class CmppMockServer {
             }
           }
         }
+        break;
+      }
+
+      case CMPP_CMD.DELIVER_RESP: {
+        this.reportRespTracker.markAcked(socket, header.sequenceId);
         break;
       }
 

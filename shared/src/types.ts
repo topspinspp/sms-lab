@@ -375,6 +375,14 @@ export interface StubRule {
   updatedAt?: string;
 }
 
+export interface StubReportRespLatency {
+  count: number;
+  avgMs: number;
+  p95Ms: number;
+  p99Ms: number;
+  maxMs: number;
+}
+
 export interface MockGatewayConfig {
   id?: string;
   isBuiltin?: boolean;
@@ -419,6 +427,9 @@ export interface MockGatewayConfig {
   totalBackpressureDropped?: number;
   inboundSubmitTps?: number;
   outboundReportTps?: number;
+  reportRespLatency?: StubReportRespLatency;
+  reportRespLatencyOverall?: StubReportRespLatency;
+  reportRespPending?: number;
   workerIsolated?: boolean;
   errorCodeCounts?: Record<string, number>;
   accountStats?: Record<string, StubAccountRuntimeStats>;
@@ -595,6 +606,11 @@ export interface StubCarrierSummary {
   totalDropped: number;
   totalReportsSent: number;
   acceptRatePct: number;
+  reportRespAvgMs?: number;
+  reportRespP95Ms?: number;
+  reportRespP99Ms?: number;
+  reportRespMaxMs?: number;
+  reportRespCount?: number;
   errorCodeCounts: Record<string, number>;
 }
 
@@ -604,6 +620,20 @@ export interface StubTelemetryPoint {
   totalInboundTps: number;
   totalOutboundReportTps: number;
   totalSessions: number;
+  reportRespAvgMs?: number;
+  reportRespP95Ms?: number;
+  reportRespP99Ms?: number;
+  reportRespMaxMs?: number;
+  cmccReportRespAvgMs?: number;
+  cuccReportRespAvgMs?: number;
+  ctccReportRespAvgMs?: number;
+  intlReportRespAvgMs?: number;
+  httpReportRespAvgMs?: number;
+  cmccReportRespP95Ms?: number;
+  cuccReportRespP95Ms?: number;
+  ctccReportRespP95Ms?: number;
+  intlReportRespP95Ms?: number;
+  httpReportRespP95Ms?: number;
   cmccInboundTps: number;
   cuccInboundTps: number;
   ctccInboundTps: number;
@@ -639,6 +669,12 @@ export interface StubTelemetrySnapshot {
   totalThrottled: number;
   totalDropped: number;
   acceptRatePct: number;
+  reportRespAvgMs?: number;
+  reportRespP95Ms?: number;
+  reportRespP99Ms?: number;
+  reportRespMaxMs?: number;
+  reportRespCount?: number;
+  reportRespPending?: number;
   rulesCount: number;
   totalRuleHits: number;
   accountsCount: number;
@@ -658,9 +694,17 @@ export interface StubTelemetryRollupPoint {
   totalThrottled: number;
   totalDropped: number;
   totalBackpressure: number;
+  deltaReceived?: number;
+  deltaFailed?: number;
+  deltaThrottled?: number;
+  deltaDropped?: number;
+  deltaReports?: number;
   peakInboundTps: number;
   avgInboundTps: number;
   avgReportTps: number;
+  avgReportRespMs?: number;
+  p95ReportRespMs?: number;
+  maxReportRespMs?: number;
   activeSessions: number;
   byCarrier: Record<string, { inboundTps: number; reportTps: number; sessions: number }>;
   byAccount: Record<string, { received: number; failed: number; throttled: number; inboundTps: number }>;
@@ -689,4 +733,94 @@ export interface MoBatchJobStatus {
   startedAt?: string;
   finishedAt?: string;
   lastError?: string;
+}
+
+export type StubEventType =
+  | 'session_connect'
+  | 'session_disconnect'
+  | 'auth_failed'
+  | 'session_kick'
+  | 'session_blackhole'
+  | 'alert_triggered'
+  | 'mo_push'
+  | 'snapshot_archived'
+  | 'stats_reset';
+
+export interface StubEventRecord {
+  id: number;
+  eventType: StubEventType;
+  instanceId: string;
+  protocol: string;
+  account: string;
+  sessionId: string;
+  remoteIp: string;
+  summary: string;
+  detail: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface StubArchiveTriggerMeta {
+  trigger: 'manual' | 'auto_reset' | 'auto_shutdown';
+  note?: string;
+}
+
+export interface StubArchiveRecord {
+  id: string;
+  name: string;
+  trigger: 'manual' | 'auto_reset' | 'auto_shutdown';
+  note: string;
+  periodStart: string;
+  periodEnd: string;
+  totalReceived: number;
+  totalAccepted: number;
+  totalFailed: number;
+  totalReportsSent: number;
+  totalThrottled: number;
+  totalDropped: number;
+  peakInboundTps: number;
+  acceptRatePct: number;
+  activeSessions: number;
+  createdAt: string;
+}
+
+export interface StubArchiveDetail extends StubArchiveRecord {
+  snapshot: StubTelemetrySnapshot;
+}
+
+export interface StubMoRecord extends MoMessageItem {
+  direction: 'stub_push' | 'client_recv';
+  instanceId?: string;
+  account?: string;
+}
+
+export interface StubRetentionConfig {
+  rollupRetentionDays: number;
+  inboxRetentionDays: number;
+  inboxMaxRows: number;
+  moRetentionDays: number;
+  moMaxRows: number;
+  eventRetentionDays: number;
+  eventMaxRows: number;
+  archiveRetentionDays: number;
+  autoArchiveOnReset: boolean;
+  autoArchiveOnShutdown: boolean;
+}
+
+export interface StubStorageStats {
+  inboxCount: number;
+  moCount: number;
+  eventCount: number;
+  rollupCount: number;
+  archiveCount: number;
+  dbSizeBytes: number;
+  oldestInboxAt?: string;
+  oldestRollupAt?: string;
+  oldestEventAt?: string;
+}
+
+export interface PaginatedResult<T> {
+  items: T[];
+  total: number;
+  limit: number;
+  offset: number;
 }

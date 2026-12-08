@@ -1104,17 +1104,413 @@ export function createApiRouter(deps: {
     res.json(deps.mockManager.getTelemetry(windowSec));
   });
 
-  router.get('/stub/telemetry/history', (req, res) => {
+  const parseTelemetryHistoryRange = (req: express.Request) => {
     const range = String(req.query.range ?? '').toLowerCase();
     let hours = 24;
     if (range === '6h') hours = 6;
     else if (range === '24h') hours = 24;
     else if (range === '7d') hours = 168;
+    else if (range === '30d') hours = 720;
     else if (req.query.hours !== undefined) {
       const h = Number(req.query.hours);
-      if (Number.isFinite(h) && h > 0) hours = Math.min(168, h);
+      if (Number.isFinite(h) && h > 0) hours = Math.min(8760, h);
     }
-    res.json(deps.mockManager.getTelemetryHistory(hours));
+    const from = typeof req.query.from === 'string' && req.query.from.trim() ? req.query.from.trim() : undefined;
+    const to = typeof req.query.to === 'string' && req.query.to.trim() ? req.query.to.trim() : undefined;
+    return { hours, from, to };
+  };
+
+  router.get('/stub/telemetry/history', (req, res) => {
+    const { hours, from, to } = parseTelemetryHistoryRange(req);
+    res.json(deps.mockManager.getTelemetryHistory(hours, { from, to }));
+  });
+
+  router.get('/stub/telemetry/history/export', (req, res) => {
+    const { hours, from, to } = parseTelemetryHistoryRange(req);
+    const rows = deps.mockManager.getTelemetryHistory(hours, { from, to });
+    const format = String(req.query.format ?? 'csv').toLowerCase();
+    if (format === 'json') {
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="stub-telemetry-history.json"');
+      res.send(JSON.stringify(rows, null, 2));
+      return;
+    }
+    const header =
+      'timestamp,deltaReceived,deltaFailed,deltaThrottled,deltaDropped,deltaReports,peakInboundTps,avgInboundTps,avgReportTps,avgReportRespMs,p95ReportRespMs,maxReportRespMs,activeSessions,totalReceived,totalFailed,totalBackpressure';
+    const lines = rows.map((r) =>
+      [
+        r.timestamp,
+        r.deltaReceived ?? 0,
+        r.deltaFailed ?? 0,
+        r.deltaThrottled ?? 0,
+        r.deltaDropped ?? 0,
+        r.deltaReports ?? 0,
+        r.peakInboundTps,
+        r.avgInboundTps,
+        r.avgReportTps,
+        r.avgReportRespMs ?? 0,
+        r.p95ReportRespMs ?? 0,
+        r.maxReportRespMs ?? 0,
+        r.activeSessions,
+        r.totalReceived,
+        r.totalFailed,
+        r.totalBackpressure,
+      ]
+        .map((v) => neutralizeCsvCell(v))
+        .join(',')
+    );
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="stub-telemetry-history.csv"');
+    res.send(`\uFEFF${[header, ...lines].join('\n')}\n`);
+  });
+
+  // Stub Archives (Snapshots for Traceability)
+  router.get('/stub/archives', (req, res) => {
+    const limit = parseBoundedLimit(req.query.limit, 100);
+    res.json(deps.mockManager.listArchives(limit));
+  });
+
+  router.post('/stub/archives', (req, res) => {
+    const schema = z.object({
+      name: z.string().max(120).optional(),
+      note: z.string().max(500).optional(),
+    });
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.flatten() });
+      return;
+    }
+    const rec = deps.mockManager.archiveSnapshot({
+      name: parsed.data.name,
+      note: parsed.data.note,
+      trigger: 'manual',
+    });
+    if (!rec) {
+      res.status(500).json({ error: '归档失败：数据库未初始化' });
+      return;
+    }
+    recordAudit(req, 'stub.archive.create', rec.id, { name: rec.name });
+    res.status(201).json(rec);
+  });
+
+  router.get('/stub/archives/:id', (req, res) => {
+    const detail = deps.mockManager.getArchiveDetail(req.params.id);
+    if (!detail) {
+      res.status(404).json({ error: '未找到指定挡板归档记录' });
+      return;
+    }
+    res.json(detail);
+  });
+
+  router.get('/stub/archives/:id/export', (req, res) => {
+    const detail = deps.mockManager.getArchiveDetail(req.params.id);
+    if (!detail) {
+      res.status(404).json({ error: '未找到指定挡板归档记录' });
+      return;
+    }
+    const format = String(req.query.format ?? 'json').toLowerCase();
+    const safeId = detail.id.replace(/[^a-zA-Z0-9_-]/g, '_');
+    if (format === 'csv') {
+      const header =
+        'section,key,label,received,accepted,failed,throttled,dropped,reportsSent,peakInboundTps,acceptRatePct,activeSessions';
+      const lines: string[] = [
+        [
+          'summary',
+          detail.id,
+          detail.name,
+          detail.totalReceived,
+          detail.totalAccepted,
+          detail.totalFailed,
+          detail.totalThrottled,
+          detail.totalDropped,
+          detail.totalReportsSent,
+          detail.peakInboundTps,
+          detail.acceptRatePct,
+          detail.activeSessions,
+        ]
+          .map((v) => neutralizeCsvCell(v))
+          .join(','),
+      ];
+      for (const c of detail.snapshot.carriers ?? []) {
+        lines.push(
+          [
+            'carrier',
+            c.carrier,
+            c.label,
+            c.totalReceived,
+            c.totalAccepted,
+            c.totalFailed,
+            c.totalThrottled,
+            c.totalDropped,
+            c.totalReportsSent,
+            c.peakInboundTps,
+            c.acceptRatePct,
+            c.activeSessions,
+          ]
+            .map((v) => neutralizeCsvCell(v))
+            .join(',')
+        );
+      }
+      for (const a of detail.snapshot.byAccount ?? []) {
+        lines.push(
+          [
+            'account',
+            a.account,
+            (a.instances ?? []).join('/'),
+            a.received,
+            a.accepted,
+            a.failed,
+            a.throttled,
+            0,
+            a.reportsSent,
+            a.inboundTps,
+            a.acceptRatePct,
+            a.activeSessions,
+          ]
+            .map((v) => neutralizeCsvCell(v))
+            .join(',')
+        );
+      }
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="${safeId}.csv"`);
+      res.send(`\uFEFF${[header, ...lines].join('\n')}\n`);
+      return;
+    }
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${safeId}.json"`);
+    res.send(JSON.stringify(detail, null, 2));
+  });
+
+  router.delete('/stub/archives/:id', (req, res) => {
+    const ok = deps.mockManager.deleteArchive(req.params.id);
+    if (!ok) {
+      res.status(404).json({ error: '未找到指定挡板归档记录' });
+      return;
+    }
+    recordAudit(req, 'stub.archive.delete', req.params.id);
+    res.json({ ok: true });
+  });
+
+  // Persisted Stub Records: MT Inbox, MO Messages & Session/Audit Events
+  const parsePaging = (req: express.Request, maxLimit = 500, defaultLimit = 50) => {
+    const rawLim = Number(req.query.limit);
+    const rawOff = Number(req.query.offset);
+    const limit = Number.isFinite(rawLim) && rawLim > 0 ? Math.min(maxLimit, Math.floor(rawLim)) : defaultLimit;
+    const offset = Number.isFinite(rawOff) && rawOff >= 0 ? Math.floor(rawOff) : 0;
+    return { limit, offset };
+  };
+
+  router.get('/stub/records/inbox', (req, res) => {
+    const { limit, offset } = parsePaging(req, 500, 50);
+    res.json(
+      deps.mockManager.queryInboxHistory({
+        protocol: req.query.protocol ? String(req.query.protocol) : undefined,
+        phone: req.query.phone ? String(req.query.phone) : undefined,
+        keyword: req.query.keyword ? String(req.query.keyword) : undefined,
+        from: req.query.from ? String(req.query.from) : undefined,
+        to: req.query.to ? String(req.query.to) : undefined,
+        limit,
+        offset,
+      })
+    );
+  });
+
+  router.get('/stub/records/inbox/export', (req, res) => {
+    const result = deps.mockManager.queryInboxHistory({
+      protocol: req.query.protocol ? String(req.query.protocol) : undefined,
+      phone: req.query.phone ? String(req.query.phone) : undefined,
+      keyword: req.query.keyword ? String(req.query.keyword) : undefined,
+      from: req.query.from ? String(req.query.from) : undefined,
+      to: req.query.to ? String(req.query.to) : undefined,
+      limit: 2000,
+      offset: 0,
+    });
+    const format = String(req.query.format ?? 'csv').toLowerCase();
+    if (format === 'json') {
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="stub-inbox-records.json"');
+      res.send(JSON.stringify(result.items, null, 2));
+      return;
+    }
+    const header =
+      'updatedAt,receivedAt,protocol,phone,spId,msgId,isLongSms,receivedParts,totalParts,completed,encodingName,text';
+    const lines = result.items.map((item) =>
+      [
+        item.updatedAt,
+        item.receivedAt,
+        item.protocol,
+        item.phone,
+        item.spId,
+        item.msgId,
+        item.isLongSms ? 'true' : 'false',
+        item.receivedParts,
+        item.totalParts,
+        item.completed ? 'true' : 'false',
+        item.encodingName,
+        item.text,
+      ]
+        .map((v) => neutralizeCsvCell(v))
+        .join(',')
+    );
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="stub-inbox-records.csv"');
+    res.send(`\uFEFF${[header, ...lines].join('\n')}\n`);
+  });
+
+  router.get('/stub/records/mo', (req, res) => {
+    const { limit, offset } = parsePaging(req, 500, 50);
+    res.json(
+      deps.mockManager.queryMoHistory({
+        protocol: req.query.protocol ? String(req.query.protocol) : undefined,
+        direction: req.query.direction ? String(req.query.direction) : undefined,
+        phone: req.query.phone ? String(req.query.phone) : undefined,
+        keyword: req.query.keyword ? String(req.query.keyword) : undefined,
+        from: req.query.from ? String(req.query.from) : undefined,
+        to: req.query.to ? String(req.query.to) : undefined,
+        limit,
+        offset,
+      })
+    );
+  });
+
+  router.get('/stub/records/mo/export', (req, res) => {
+    const result = deps.mockManager.queryMoHistory({
+      protocol: req.query.protocol ? String(req.query.protocol) : undefined,
+      direction: req.query.direction ? String(req.query.direction) : undefined,
+      phone: req.query.phone ? String(req.query.phone) : undefined,
+      keyword: req.query.keyword ? String(req.query.keyword) : undefined,
+      from: req.query.from ? String(req.query.from) : undefined,
+      to: req.query.to ? String(req.query.to) : undefined,
+      limit: 2000,
+      offset: 0,
+    });
+    const format = String(req.query.format ?? 'csv').toLowerCase();
+    if (format === 'json') {
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="stub-mo-records.json"');
+      res.send(JSON.stringify(result.items, null, 2));
+      return;
+    }
+    const header =
+      'receivedAt,direction,protocol,instanceId,account,srcPhone,destId,msgId,isLongSms,text';
+    const lines = result.items.map((item) =>
+      [
+        item.receivedAt,
+        item.direction,
+        item.protocol,
+        item.instanceId ?? '',
+        item.account ?? '',
+        item.srcPhone,
+        item.destId,
+        item.msgId,
+        item.isLongSms ? 'true' : 'false',
+        item.text,
+      ]
+        .map((v) => neutralizeCsvCell(v))
+        .join(',')
+    );
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="stub-mo-records.csv"');
+    res.send(`\uFEFF${[header, ...lines].join('\n')}\n`);
+  });
+
+  router.get('/stub/events', (req, res) => {
+    const { limit, offset } = parsePaging(req, 500, 50);
+    res.json(
+      deps.mockManager.queryEvents({
+        eventType: req.query.eventType ? String(req.query.eventType) : undefined,
+        protocol: req.query.protocol ? String(req.query.protocol) : undefined,
+        account: req.query.account ? String(req.query.account) : undefined,
+        keyword: req.query.keyword ? String(req.query.keyword) : undefined,
+        from: req.query.from ? String(req.query.from) : undefined,
+        to: req.query.to ? String(req.query.to) : undefined,
+        limit,
+        offset,
+      })
+    );
+  });
+
+  router.get('/stub/events/export', (req, res) => {
+    const result = deps.mockManager.queryEvents({
+      eventType: req.query.eventType ? String(req.query.eventType) : undefined,
+      protocol: req.query.protocol ? String(req.query.protocol) : undefined,
+      account: req.query.account ? String(req.query.account) : undefined,
+      keyword: req.query.keyword ? String(req.query.keyword) : undefined,
+      from: req.query.from ? String(req.query.from) : undefined,
+      to: req.query.to ? String(req.query.to) : undefined,
+      limit: 2000,
+      offset: 0,
+    });
+    const format = String(req.query.format ?? 'csv').toLowerCase();
+    if (format === 'json') {
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="stub-events.json"');
+      res.send(JSON.stringify(result.items, null, 2));
+      return;
+    }
+    const header = 'id,createdAt,eventType,protocol,instanceId,account,sessionId,remoteIp,summary';
+    const lines = result.items.map((ev) =>
+      [
+        ev.id,
+        ev.createdAt,
+        ev.eventType,
+        ev.protocol,
+        ev.instanceId,
+        ev.account,
+        ev.sessionId,
+        ev.remoteIp,
+        ev.summary,
+      ]
+        .map((v) => neutralizeCsvCell(v))
+        .join(',')
+    );
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="stub-events.csv"');
+    res.send(`\uFEFF${[header, ...lines].join('\n')}\n`);
+  });
+
+  // Retention Policy & Storage Maintenance
+  const StubRetentionConfigSchema = z.object({
+    rollupRetentionDays: z.number().int().min(1).max(365).default(30),
+    inboxRetentionDays: z.number().int().min(1).max(365).default(14),
+    inboxMaxRows: z.number().int().min(500).max(500000).default(50000),
+    moRetentionDays: z.number().int().min(1).max(365).default(14),
+    moMaxRows: z.number().int().min(500).max(200000).default(20000),
+    eventRetentionDays: z.number().int().min(1).max(365).default(30),
+    eventMaxRows: z.number().int().min(500).max(500000).default(50000),
+    archiveRetentionDays: z.number().int().min(7).max(3650).default(90),
+    autoArchiveOnReset: z.boolean().default(true),
+    autoArchiveOnShutdown: z.boolean().default(true),
+  });
+
+  router.get('/stub/retention', (_req, res) => {
+    res.json({
+      config: deps.mockManager.getRetentionConfig(),
+      stats: deps.mockManager.getStorageStats(),
+    });
+  });
+
+  router.put('/stub/retention', (req, res) => {
+    const parsed = StubRetentionConfigSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.flatten() });
+      return;
+    }
+    const saved = deps.mockManager.saveRetentionConfig(parsed.data);
+    recordAudit(req, 'stub.retention.update', 'global', saved as unknown as Record<string, unknown>);
+    res.json({
+      config: saved,
+      stats: deps.mockManager.getStorageStats(),
+    });
+  });
+
+  router.post('/stub/retention/prune', (req, res) => {
+    const deleted = deps.mockManager.pruneData();
+    recordAudit(req, 'stub.retention.prune', 'global', deleted);
+    res.json({
+      deleted,
+      stats: deps.mockManager.getStorageStats(),
+    });
   });
 
   const StubAlertConfigSchema = z.object({
@@ -1567,8 +1963,11 @@ export function createApiRouter(deps: {
     res.json(deps.mockManager.getInbox(proto));
   });
 
-  router.delete('/mock/inbox', (_req, res) => {
-    deps.mockManager.clearInbox();
+  router.delete('/mock/inbox', (req, res) => {
+    const includePersisted =
+      String(req.query.persisted ?? '').toLowerCase() === 'true' ||
+      String(req.query.persisted ?? '') === '1';
+    deps.mockManager.clearInbox(includePersisted);
     res.json({ ok: true });
   });
 
@@ -1606,8 +2005,11 @@ export function createApiRouter(deps: {
     res.json(deps.mockManager.getMoInbox(proto));
   });
 
-  router.delete('/mo-inbox', (_req, res) => {
-    deps.mockManager.clearMoInbox();
+  router.delete('/mo-inbox', (req, res) => {
+    const includePersisted =
+      String(req.query.persisted ?? '').toLowerCase() === 'true' ||
+      String(req.query.persisted ?? '') === '1';
+    deps.mockManager.clearMoInbox(includePersisted);
     res.json({ ok: true });
   });
 

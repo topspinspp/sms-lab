@@ -14,13 +14,20 @@ import type {
   MoMessageItem,
   MockGatewayConfig,
   MockInboxItem,
+  PaginatedResult,
   ProtocolType,
   SingleSendRequest,
   SingleSendResult,
   SmsTemplate,
   StubAccount,
   StubAlertConfig,
+  StubArchiveDetail,
+  StubArchiveRecord,
+  StubEventRecord,
+  StubMoRecord,
+  StubRetentionConfig,
   StubRule,
+  StubStorageStats,
   StubTelemetryRollupPoint,
   StubTelemetrySnapshot,
   TestRunRecord,
@@ -388,8 +395,100 @@ export const api = {
     request<StubTelemetrySnapshot>(
       windowSec ? `/api/stub/telemetry?windowSec=${encodeURIComponent(windowSec)}` : '/api/stub/telemetry'
     ),
-  getStubTelemetryHistory: (range: '6h' | '24h' | '7d') =>
+  getStubTelemetryHistory: (range: '6h' | '24h' | '7d' | '30d') =>
     request<StubTelemetryRollupPoint[]>(`/api/stub/telemetry/history?range=${range}`),
+  listStubArchives: (limit = 100) =>
+    request<StubArchiveRecord[]>(`/api/stub/archives?limit=${limit}`),
+  createStubArchive: (body?: { name?: string; note?: string }) =>
+    request<StubArchiveRecord>('/api/stub/archives', {
+      method: 'POST',
+      body: JSON.stringify(body ?? {}),
+    }),
+  getStubArchiveDetail: (id: string) =>
+    request<StubArchiveDetail>(`/api/stub/archives/${encodeURIComponent(id)}`),
+  deleteStubArchive: (id: string) =>
+    request<{ ok: boolean }>(`/api/stub/archives/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  queryStubInboxHistory: (params?: {
+    protocol?: string;
+    phone?: string;
+    keyword?: string;
+    from?: string;
+    to?: string;
+    limit?: number;
+    offset?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.protocol && params.protocol !== 'all') qs.set('protocol', params.protocol);
+    if (params?.phone) qs.set('phone', params.phone);
+    if (params?.keyword) qs.set('keyword', params.keyword);
+    if (params?.from) qs.set('from', params.from);
+    if (params?.to) qs.set('to', params.to);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    if (params?.offset) qs.set('offset', String(params.offset));
+    return request<PaginatedResult<MockInboxItem>>(`/api/stub/records/inbox?${qs.toString()}`);
+  },
+  queryStubMoHistory: (params?: {
+    protocol?: string;
+    direction?: string;
+    phone?: string;
+    keyword?: string;
+    from?: string;
+    to?: string;
+    limit?: number;
+    offset?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.protocol && params.protocol !== 'all') qs.set('protocol', params.protocol);
+    if (params?.direction && params.direction !== 'all') qs.set('direction', params.direction);
+    if (params?.phone) qs.set('phone', params.phone);
+    if (params?.keyword) qs.set('keyword', params.keyword);
+    if (params?.from) qs.set('from', params.from);
+    if (params?.to) qs.set('to', params.to);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    if (params?.offset) qs.set('offset', String(params.offset));
+    return request<PaginatedResult<StubMoRecord>>(`/api/stub/records/mo?${qs.toString()}`);
+  },
+  queryStubEvents: (params?: {
+    eventType?: string;
+    protocol?: string;
+    account?: string;
+    keyword?: string;
+    from?: string;
+    to?: string;
+    limit?: number;
+    offset?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.eventType && params.eventType !== 'all') qs.set('eventType', params.eventType);
+    if (params?.protocol && params.protocol !== 'all') qs.set('protocol', params.protocol);
+    if (params?.account) qs.set('account', params.account);
+    if (params?.keyword) qs.set('keyword', params.keyword);
+    if (params?.from) qs.set('from', params.from);
+    if (params?.to) qs.set('to', params.to);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    if (params?.offset) qs.set('offset', String(params.offset));
+    return request<PaginatedResult<StubEventRecord>>(`/api/stub/events?${qs.toString()}`);
+  },
+  getStubRetention: () =>
+    request<{ config: StubRetentionConfig; stats: StubStorageStats }>('/api/stub/retention'),
+  saveStubRetention: (cfg: StubRetentionConfig) =>
+    request<{ config: StubRetentionConfig; stats: StubStorageStats }>('/api/stub/retention', {
+      method: 'PUT',
+      body: JSON.stringify(cfg),
+    }),
+  pruneStubData: () =>
+    request<{
+      deleted: {
+        inboxDeleted: number;
+        moDeleted: number;
+        eventsDeleted: number;
+        rollupsDeleted: number;
+        archivesDeleted: number;
+      };
+      stats: StubStorageStats;
+    }>('/api/stub/retention/prune', { method: 'POST' }),
   kickStubSession: (instanceId: string, sessionId: string, mode: 'graceful' | 'rst' = 'graceful') =>
     request<{ ok: boolean }>(
       `/api/stub/instances/${encodeURIComponent(instanceId)}/sessions/${encodeURIComponent(sessionId)}/kick`,

@@ -20,6 +20,7 @@ import {
 } from '../codec-helper.js';
 import { LengthPrefixedFrameParser } from '../frame-parser.js';
 import { DelayWheel } from '../../mock/delay-wheel.js';
+import { ReportRespLatencyTracker } from '../../mock/report-resp-tracker.js';
 import {
   normalizeRemoteIp,
   type StubEngine,
@@ -70,6 +71,7 @@ export class SgipMockServer {
   private readonly reassembler = new LongSmsReassembler();
   private readonly seqGen = new SequenceGenerator();
   private readonly wheel = new DelayWheel(10, 4096, 250_000);
+  private readonly reportRespTracker = new ReportRespLatencyTracker();
   private tpsTimer: NodeJS.Timeout | null = null;
   private prevReceived = 0;
   private prevReports = 0;
@@ -187,6 +189,9 @@ export class SgipMockServer {
       ...this.config,
       id: this.instanceId,
       activeSessions: this.sockets.size,
+      reportRespLatency: this.reportRespTracker.getLatestSecond(),
+      reportRespLatencyOverall: this.reportRespTracker.getOverall(),
+      reportRespPending: this.reportRespTracker.getPendingCount(),
       errorCodeCounts: Object.fromEntries(this.errorCounts),
       accountStats,
       sessions: Array.from(this.sessions.values()).map(
@@ -223,6 +228,7 @@ export class SgipMockServer {
     this.config.totalBackpressureDropped = 0;
     this.config.inboundSubmitTps = 0;
     this.config.outboundReportTps = 0;
+    this.reportRespTracker.reset();
     this.prevReceived = 0;
     this.prevReports = 0;
     this.errorCounts.clear();
@@ -354,6 +360,7 @@ export class SgipMockServer {
           this.config.outboundReportTps = Math.max(0, this.config.totalReportsSent - this.prevReports);
           this.prevReceived = this.config.totalReceived;
           this.prevReports = this.config.totalReportsSent;
+          this.reportRespTracker.rotateSecond();
           for (const c of this.accountCounters.values()) {
             c.inboundTps = Math.max(0, c.received - c.prevReceived);
             c.prevReceived = c.received;
@@ -389,6 +396,7 @@ export class SgipMockServer {
     }
     this.config.running = false;
     this.reassembler.clear();
+    this.reportRespTracker.reset();
   }
 
   private scheduleTimer(fn: () => void, ms: number, socket?: net.Socket): boolean {
@@ -833,6 +841,7 @@ export class SgipMockServer {
       sock.on('error', (err) => {
         clearTimeout(timer);
         this.allCallbackSockets.delete(sock);
+        this.reportRespTracker.clearSocket(sock);
         if (entry.socket === sock) {
           entry.socket = null;
           entry.bound = false;
@@ -843,6 +852,7 @@ export class SgipMockServer {
       sock.on('close', () => {
         clearTimeout(timer);
         this.allCallbackSockets.delete(sock);
+        this.reportRespTracker.clearSocket(sock);
         if (entry.socket === sock) {
           entry.socket = null;
           entry.bound = false;
@@ -893,6 +903,8 @@ export class SgipMockServer {
               entry.socket = sock;
               entry.bound = true;
               resolve(sock);
+            } else if (hdr.commandId === SGIP_CMD.REPORT_RESP) {
+              this.reportRespTracker.markAcked(sock, sgipSeqToKey(hdr.seq));
             }
           });
         } catch (err) {
@@ -933,8 +945,9 @@ export class SgipMockServer {
     errCode: number
   ): void {
     if (sock.destroyed || !this.config.running) return;
+    const rptSeq = this.nextSeq();
     const rpt = encodeSgipReport({
-      seq: this.nextSeq(),
+      seq: rptSeq,
       submitSeq,
       reportType: 0,
       userNumber: phone,
@@ -943,6 +956,7 @@ export class SgipMockServer {
       reserve: '',
     });
     if (this.tryWriteFrame(sock, rpt)) {
+      this.reportRespTracker.markSent(sock, sgipSeqToKey(rptSeq));
       this.config.totalReportsSent++;
       this.refreshCallbackIdleTimer(entry);
     }

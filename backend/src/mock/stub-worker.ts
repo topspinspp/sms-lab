@@ -50,6 +50,9 @@ const init = workerData as WorkerInitData;
 const stubEngine = new StubEngine();
 stubEngine.setAccounts(init.accounts ?? []);
 stubEngine.setRules(init.rules ?? []);
+stubEngine.setAuthFailedListener((evt) => {
+  port.postMessage({ type: 'authFailed', authFailed: evt });
+});
 
 const initialCfg: MockGatewayConfig = {
   ...init.config,

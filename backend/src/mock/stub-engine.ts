@@ -179,6 +179,15 @@ function pickReportOutcome(
   };
 }
 
+export interface StubAuthFailedEvent {
+  instanceId: string;
+  protocol: ProtocolType;
+  account: string;
+  remoteIp: string;
+  statusCode: number;
+  reason: string;
+}
+
 export class StubEngine {
   private accounts: StubAccount[] = [];
   private rules: StubRule[] = [];
@@ -191,6 +200,11 @@ export class StubEngine {
     string,
     { sec: number; secCount: number; dayKey: string; dayCount: number }
   >();
+  private onAuthFailed?: (evt: StubAuthFailedEvent) => void;
+
+  setAuthFailedListener(fn?: (evt: StubAuthFailedEvent) => void): void {
+    this.onAuthFailed = fn;
+  }
 
   checkAccountRateAndQuota(
     instanceId: string,
@@ -406,31 +420,42 @@ export class StubEngine {
   }): StubAuthResult {
     const entry = this.findAccount(params.instanceId, params.protocol, params.account);
     const normIp = normalizeRemoteIp(params.remoteIp);
+    const fail = (res: StubAuthResult): StubAuthResult => {
+      this.onAuthFailed?.({
+        instanceId: params.instanceId,
+        protocol: params.protocol,
+        account: params.account,
+        remoteIp: normIp,
+        statusCode: res.statusCode,
+        reason: res.reason ?? 'Authentication failed',
+      });
+      return res;
+    };
 
     if (params.authMode === 'permissive') {
       if (entry && !entry.enabled) {
-        return {
+        return fail({
           ok: false,
           statusCode: authRejectedCode(params.protocol, 'bad_account'),
           reason: `Account "${params.account}" is disabled`,
           secretUsed: entry.password,
-        };
+        });
       }
       if (entry && entry.allowedIps.length > 0 && !entry.allowedIps.includes(normIp)) {
-        return {
+        return fail({
           ok: false,
           statusCode: authRejectedCode(params.protocol, 'bad_account'),
           reason: `IP ${normIp} is not in allowlist`,
           secretUsed: entry.password,
-        };
+        });
       }
       if (entry && entry.maxConnections > 0 && params.activeAccountConnections >= entry.maxConnections) {
-        return {
+        return fail({
           ok: false,
           statusCode: authRejectedCode(params.protocol, 'max_conn'),
           reason: `Account "${params.account}" reached maxConnections (${entry.maxConnections})`,
           secretUsed: entry.password,
-        };
+        });
       }
       return {
         ok: true,
@@ -442,36 +467,36 @@ export class StubEngine {
 
     // Strict auth mode
     if (!entry || !entry.enabled) {
-      return {
+      return fail({
         ok: false,
         statusCode: authRejectedCode(params.protocol, 'bad_account'),
         reason: `Unknown or disabled SP account "${params.account}"`,
         secretUsed: params.defaultSecret ?? 'mock-secret',
-      };
+      });
     }
     if (entry.allowedIps.length > 0 && !entry.allowedIps.includes(normIp)) {
-      return {
+      return fail({
         ok: false,
         statusCode: authRejectedCode(params.protocol, 'bad_account'),
         reason: `Client IP ${normIp} denied by SP allowlist`,
         secretUsed: entry.password,
-      };
+      });
     }
     if (!params.verifyCredentials(entry.password)) {
-      return {
+      return fail({
         ok: false,
         statusCode: authRejectedCode(params.protocol, 'bad_auth'),
         reason: `Invalid credentials for account "${params.account}"`,
         secretUsed: entry.password,
-      };
+      });
     }
     if (entry.maxConnections > 0 && params.activeAccountConnections >= entry.maxConnections) {
-      return {
+      return fail({
         ok: false,
         statusCode: authRejectedCode(params.protocol, 'max_conn'),
         reason: `Account "${params.account}" exceeded maxConnections=${entry.maxConnections}`,
         secretUsed: entry.password,
-      };
+      });
     }
 
     return {

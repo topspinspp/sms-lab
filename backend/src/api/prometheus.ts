@@ -44,6 +44,30 @@ export function formatPrometheusMetrics(deps: {
     lines.push(`sms_lab_stub_outbound_report_tps{${stubLabels(m)}} ${m.outboundReportTps ?? 0}`);
   }
 
+  lines.push('# HELP sms_lab_stub_report_resp_latency_avg_ms Average client RESP latency (ms) for pushed delivery reports');
+  lines.push('# TYPE sms_lab_stub_report_resp_latency_avg_ms gauge');
+  for (const m of statuses) {
+    lines.push(`sms_lab_stub_report_resp_latency_avg_ms{${stubLabels(m)}} ${m.reportRespLatency?.avgMs ?? 0}`);
+  }
+
+  lines.push('# HELP sms_lab_stub_report_resp_latency_p95_ms P95 client RESP latency (ms) for pushed delivery reports');
+  lines.push('# TYPE sms_lab_stub_report_resp_latency_p95_ms gauge');
+  for (const m of statuses) {
+    lines.push(`sms_lab_stub_report_resp_latency_p95_ms{${stubLabels(m)}} ${m.reportRespLatency?.p95Ms ?? 0}`);
+  }
+
+  lines.push('# HELP sms_lab_stub_report_resp_latency_max_ms Max client RESP latency (ms) for pushed delivery reports');
+  lines.push('# TYPE sms_lab_stub_report_resp_latency_max_ms gauge');
+  for (const m of statuses) {
+    lines.push(`sms_lab_stub_report_resp_latency_max_ms{${stubLabels(m)}} ${m.reportRespLatency?.maxMs ?? 0}`);
+  }
+
+  lines.push('# HELP sms_lab_stub_report_resp_pending In-flight pushed delivery reports awaiting client RESP');
+  lines.push('# TYPE sms_lab_stub_report_resp_pending gauge');
+  for (const m of statuses) {
+    lines.push(`sms_lab_stub_report_resp_pending{${stubLabels(m)}} ${m.reportRespPending ?? 0}`);
+  }
+
   lines.push('# HELP sms_lab_stub_active_sessions Active client TCP sessions per stub instance');
   lines.push('# TYPE sms_lab_stub_active_sessions gauge');
   for (const m of statuses) {

@@ -1,4 +1,4 @@
-# SMS-Lab 运维手册 (`v1.4.0`)
+# SMS-Lab 运维手册 (`v1.4.1`)
 
 本文档面向平台管理员与测试运维人员，涵盖 SMS-Lab 的多核并发架构与有界资源模型（含 **发压/挡板双侧 Worker 线程隔离**、`DelayWheel` 时间轮与客户端抓包抽样）、Prometheus `/metrics` 监控与日常巡检、SQLite 数据库备份/迁移/容灾恢复、30,000+ PDU/s 高并发调优、安全基线、三大运营商协议错误码及故障排查 SOP。
 
@@ -49,7 +49,7 @@ curl -sf http://127.0.0.1:3100/api/health
 ```json
 {
   "ok": true,
-  "version": "1.4.0",
+  "version": "1.4.1",
   "mode": "full",
   "timestamp": "2026-12-01T10:00:00.000Z",
   "runningLoadTest": false,
@@ -73,6 +73,10 @@ curl -sf http://127.0.0.1:3100/api/health
 | `sms_lab_mock_reports_sent_total` | `counter` | `id`, `protocol`, `port` | 挡板累计发送状态回执总数 |
 | `sms_lab_stub_inbound_submit_tps` | `gauge` | `id`, `protocol`, `port` | 挡板实时入站 `SUBMIT` TPS |
 | `sms_lab_stub_outbound_report_tps` | `gauge` | `id`, `protocol`, `port` | 挡板实时出站 `REPORT/DELIVER` TPS |
+| `sms_lab_stub_report_resp_latency_avg_ms` | `gauge` | `id`, `protocol`, `port` | 挡板状态推送客户端 `RESP` 响应均值延迟（`ms`） |
+| `sms_lab_stub_report_resp_latency_p95_ms` | `gauge` | `id`, `protocol`, `port` | 挡板状态推送客户端 `RESP` 响应 P95 延迟（`ms`） |
+| `sms_lab_stub_report_resp_latency_max_ms` | `gauge` | `id`, `protocol`, `port` | 挡板状态推送客户端 `RESP` 响应峰值延迟（`ms`） |
+| `sms_lab_stub_report_resp_pending` | `gauge` | `id`, `protocol`, `port` | 挡板已推送回执中尚未收到客户端 `RESP` 的在途积压数 |
 | `sms_lab_stub_active_sessions` | `gauge` | `id`, `protocol`, `port` | 挡板当前活跃外部客户端 TCP 会话数 |
 | `sms_lab_stub_throttled_total` | `counter` | `id`, `protocol`, `port` | 挡板因 `maxTps` 触发流控拒收总数 |
 | `sms_lab_stub_dropped_total` | `counter` | `id`, `protocol`, `port` | 挡板超时不回包/丢弃回执/背压丢弃总数 |
