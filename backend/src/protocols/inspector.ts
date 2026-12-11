@@ -4,6 +4,8 @@ import { CmppClient } from './cmpp/client.js';
 import { inspectCmppPacket } from './cmpp/codec.js';
 import { HttpGwClient } from './http-gw/client.js';
 import { inspectHttpGwPacket } from './http-gw/codec.js';
+import { HttpV3Client } from './http-v3/client.js';
+import { inspectHttpV3Packet } from './http-v3/codec.js';
 import { SgipClient } from './sgip/client.js';
 import { inspectSgipPacket } from './sgip/codec.js';
 import { SmgpClient } from './smgp/client.js';
@@ -24,6 +26,8 @@ export function createSmsClient(channel: ChannelConfig): ISmsClient {
       return new SmppClient(channel);
     case 'http_gw':
       return new HttpGwClient(channel);
+    case 'http_v3':
+      return new HttpV3Client(channel);
   }
 }
 
@@ -43,5 +47,7 @@ export function inspectProtocolPacket(
       return inspectSmppPacket(frame);
     case 'http_gw':
       return inspectHttpGwPacket(frame);
+    case 'http_v3':
+      return inspectHttpV3Packet(frame);
   }
 }

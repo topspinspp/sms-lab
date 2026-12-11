@@ -42,6 +42,13 @@ export function PacketInspectorPage({
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [expandedScope, setExpandedScope] = useState(false);
   const [channelFilterOpen, setChannelFilterOpen] = useState(false);
+  const [armClear, setArmClear] = useState(false);
+
+  useEffect(() => {
+    if (!armClear) return;
+    const t = window.setTimeout(() => setArmClear(false), 3500);
+    return () => window.clearTimeout(t);
+  }, [armClear]);
 
   const toggleChannelId = (id: string) => {
     setSelectedChannelIds((prev) =>
@@ -142,38 +149,50 @@ export function PacketInspectorPage({
 
   return (
     <div className="space-y-4">
-      {/* Filter Toolbar */}
-      <div className="space-y-2.5 rounded-[10px] border border-line bg-panel px-4 py-3 shadow-panel">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2.5">
-            <div className="flex h-8 shrink-0 items-center rounded-[6px] border border-line bg-well p-0.5 text-xs">
-              {[
-                { id: 'all', label: '全部' },
-                { id: 'cmpp2', label: 'CMPP2' },
-                { id: 'cmpp3', label: 'CMPP3' },
-                { id: 'sgip12', label: 'SGIP1.2' },
-                { id: 'smgp3', label: 'SMGP3' },
-                { id: 'smpp34', label: 'SMPP3.4' },
-                { id: 'http_gw', label: 'HTTP' },
-              ].map((item) => (
-                <button
-                  key={item.id}
-                  onClick={() => setProtoFilter(item.id)}
-                  className={`h-full rounded-[4px] px-2.5 font-medium transition-colors ${
-                    protoFilter === item.id
-                      ? 'bg-panel text-ink shadow-xs'
-                      : 'text-ink-2 hover:text-ink'
-                  }`}
-                >
-                  {item.label}
-                </button>
-              ))}
-            </div>
+      {/* Structured 2-Row Filter & Stream Toolbar */}
+      <div className="overflow-hidden rounded-[12px] border border-line bg-panel shadow-panel">
+        {/* Row 1: Protocol Switcher + Breathable Full-Text Search */}
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-4 py-3">
+          <div className="flex h-8 shrink-0 flex-wrap items-center rounded-[6px] border border-line bg-well p-0.5 text-xs">
+            {[
+              { id: 'all', label: '全部' },
+              { id: 'cmpp2', label: 'CMPP2' },
+              { id: 'cmpp3', label: 'CMPP3' },
+              { id: 'sgip12', label: 'SGIP1.2' },
+              { id: 'smgp3', label: 'SMGP3' },
+              { id: 'smpp34', label: 'SMPP3.4' },
+              { id: 'http_gw', label: 'HTTP' },
+              { id: 'http_v3', label: 'HTTP V3' },
+            ].map((item) => (
+              <button
+                key={item.id}
+                onClick={() => setProtoFilter(item.id)}
+                className={`h-full rounded-[4px] px-2.5 font-medium transition-colors ${
+                  protoFilter === item.id
+                    ? 'bg-panel text-ink shadow-xs'
+                    : 'text-ink-2 hover:text-ink'
+                }`}
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
 
+          <input
+            value={cmdSearch}
+            onChange={(e) => setCmdSearch(e.target.value)}
+            placeholder="全链路追踪：手机号 / MsgID / Sequence / 命令 / Hex (↑/↓切帧)"
+            className="h-8 min-w-[260px] flex-1 rounded-[6px] border border-line-strong bg-bench px-3 text-[13px] text-ink focus:border-brand focus:bg-panel focus:outline-none lg:max-w-lg"
+          />
+        </div>
+
+        {/* Row 2: Direction & Channel Filters on Left + Frame Count, Export & Stream Controls on Right */}
+        <div className="flex flex-wrap items-center justify-between gap-3 bg-bench/50 px-4 py-2.5">
+          <div className="flex flex-wrap items-center gap-2">
             <select
               value={dirFilter}
               onChange={(e) => setDirFilter(e.target.value)}
-              className="h-8 shrink-0 rounded-[5px] border border-line-strong bg-panel px-2.5 text-xs text-ink"
+              className="h-8 shrink-0 rounded-[6px] border border-line-strong bg-panel px-2.5 text-xs text-ink"
             >
               <option value="all">全部方向</option>
               <option value="outbound">发送 (OUT)</option>
@@ -183,10 +202,10 @@ export function PacketInspectorPage({
             <button
               type="button"
               onClick={() => setChannelFilterOpen((v) => !v)}
-              className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-[5px] border px-2.5 text-xs font-medium transition-colors ${
+              className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-[6px] border px-3 text-xs font-medium transition-colors ${
                 selectedChannelIds.length > 0 || channelFilterOpen
                   ? 'border-brand/40 bg-brand/10 text-brand'
-                  : 'border-line-strong bg-panel text-ink-2 hover:bg-bench hover:text-ink'
+                  : 'border-line-strong bg-panel text-ink-2 hover:bg-hover hover:text-ink'
               }`}
             >
               <Filter className="h-3.5 w-3.5" />
@@ -201,20 +220,13 @@ export function PacketInspectorPage({
                 }`}
               />
             </button>
-
-            <input
-              value={cmdSearch}
-              onChange={(e) => setCmdSearch(e.target.value)}
-              placeholder="全链路追踪：手机号 / MsgID / Sequence / 命令 / Hex (↑/↓切帧)"
-              className="h-8 min-w-[220px] max-w-md flex-1 rounded-[5px] border border-line-strong bg-panel px-3 text-[13px] text-ink focus:border-brand focus:outline-none"
-            />
           </div>
 
-          <div className="flex shrink-0 items-center gap-2">
-            <span className="text-xs font-medium text-ink-3 tabular-nums">
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
+            <span className="text-xs font-medium text-ink-2 tabular-nums">
               {filtered.length} 帧
             </span>
-            <div className="inline-flex h-8 divide-x divide-line overflow-hidden rounded-[5px] border border-line-strong bg-bench">
+            <div className="inline-flex h-8 divide-x divide-line overflow-hidden rounded-[6px] border border-line-strong bg-panel">
               {(['json', 'txt'] as const).map((fmt) => {
                 const exportUrl = api.getPacketsExportUrl(fmt, {
                   protocol: protoFilter !== 'all' ? protoFilter : undefined,
@@ -233,7 +245,7 @@ export function PacketInspectorPage({
                         pushToast('error', err instanceof Error ? err.message : String(err))
                       );
                     }}
-                    className="inline-flex items-center gap-1 px-2.5 text-xs font-medium uppercase text-ink transition-colors hover:bg-panel hover:text-brand"
+                    className="inline-flex items-center gap-1 px-2.5 text-xs font-medium uppercase text-ink transition-colors hover:bg-hover hover:text-brand"
                   >
                     <Download className="h-3 w-3" />
                     <span>{fmt}</span>
@@ -243,10 +255,10 @@ export function PacketInspectorPage({
             </div>
             <button
               onClick={onTogglePause}
-              className={`inline-flex h-8 items-center gap-1.5 rounded-[5px] border px-3 text-xs font-medium ${
+              className={`inline-flex h-8 items-center gap-1.5 rounded-[6px] border px-3 text-xs font-medium transition-colors ${
                 paused
                   ? 'border-warn/40 bg-warn/10 text-warn'
-                  : 'border-line-strong bg-panel text-ink hover:bg-bench'
+                  : 'border-line-strong bg-panel text-ink hover:bg-hover'
               }`}
             >
               {paused ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
@@ -254,6 +266,11 @@ export function PacketInspectorPage({
             </button>
             <button
               onClick={async () => {
+                if (!armClear) {
+                  setArmClear(true);
+                  return;
+                }
+                setArmClear(false);
                 try {
                   await api.clearPackets();
                   setSelectedId(null);
@@ -263,17 +280,21 @@ export function PacketInspectorPage({
                   pushToast('error', err instanceof Error ? err.message : String(err));
                 }
               }}
-              className="inline-flex h-8 items-center gap-1.5 rounded-[5px] border border-line-strong bg-panel px-3 text-xs text-ink-2 hover:bg-bench"
+              className={`inline-flex h-8 items-center gap-1.5 rounded-[6px] border px-3 text-xs font-medium transition-colors ${
+                armClear
+                  ? 'border-danger/50 bg-danger/10 text-danger'
+                  : 'border-line-strong bg-panel text-ink-2 hover:bg-hover hover:text-ink'
+              }`}
             >
               <Trash2 className="h-3.5 w-3.5" />
-              <span>清空缓存</span>
+              <span>{armClear ? '确认清空?' : '清空缓存'}</span>
             </button>
           </div>
         </div>
 
         {/* Collapsible Multi-select Channel Filter Row */}
         {channelFilterOpen && (
-          <div className="flex flex-wrap items-center gap-1.5 border-t border-line/70 pt-2.5 text-xs">
+          <div className="flex flex-wrap items-center gap-1.5 border-t border-line px-4 py-2.5 text-xs">
             <button
               type="button"
               onClick={() => setSelectedChannelIds([])}
@@ -346,9 +367,9 @@ export function PacketInspectorPage({
         )}
       </div>
 
-      {/* Persistent Wireshark-style Split Pane (supports full-width scope expand) */}
+      {/* Balanced Height-Matched Wireshark-style Split Pane */}
       <div
-        className={`grid grid-cols-1 items-start gap-4 ${
+        className={`grid grid-cols-1 items-stretch gap-4 ${
           expandedScope
             ? 'lg:grid-cols-1'
             : 'lg:grid-cols-[minmax(0,1.15fr)_minmax(0,0.95fr)]'
@@ -356,7 +377,7 @@ export function PacketInspectorPage({
       >
         {/* Left Packet Stream */}
         {!expandedScope && (
-          <section className="flex h-[calc(100vh-236px)] min-h-[500px] flex-col overflow-hidden rounded-[10px] border border-line bg-panel shadow-panel">
+          <section className="flex h-[calc(100vh-256px)] min-h-[520px] max-h-[760px] flex-col overflow-hidden rounded-[12px] border border-line bg-panel shadow-panel">
             <div className="flex-1 overflow-y-auto">
               <table className="w-full text-left text-[13px]">
                 <thead className="sticky top-0 z-10 border-b border-line bg-bench text-xs text-ink-2">
@@ -438,8 +459,8 @@ export function PacketInspectorPage({
           </section>
         )}
 
-        {/* Right Sticky Dark Scope Inspector */}
-        <section className="sticky top-20 max-h-[calc(100vh-196px)] overflow-hidden">
+        {/* Right Height-Matched Dark Scope Inspector */}
+        <section className="h-[calc(100vh-256px)] min-h-[520px] max-h-[760px] overflow-hidden">
           <PacketInspectorPanel
             packet={activePacket}
             expanded={expandedScope}

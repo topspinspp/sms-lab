@@ -45,6 +45,12 @@ export const PROTOCOL_META: Record<
     color: '#D97706',
     tintCls: 'border-[#D97706]/30 bg-[#D97706]/10 text-[#D97706]',
   },
+  http_v3: {
+    label: 'HTTP V3',
+    carrier: '新短信平台',
+    color: '#0891B2',
+    tintCls: 'border-[#0891B2]/30 bg-[#0891B2]/10 text-[#0891B2]',
+  },
 };
 
 export function ProtocolBadge({

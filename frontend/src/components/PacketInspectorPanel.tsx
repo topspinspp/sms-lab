@@ -77,10 +77,10 @@ export function PacketInspectorPanel({
 
   if (!packet) {
     return (
-      <div className="scope-surface flex h-full min-h-[420px] flex-col items-center justify-center rounded-[8px] border border-scope-line bg-scope p-6 text-center">
-        <p className="text-sm font-medium text-scope-ink-2">未选择协议报文</p>
-        <p className="mt-1 text-xs text-scope-ink-3">
-          在左侧报文流中点击任意帧（支持键盘 ↑/↓ 切换），此处将显示字段解码树与原始十六进制转储
+      <div className="scope-surface flex h-full min-h-[500px] flex-col items-center justify-center rounded-[12px] border border-scope-line bg-scope p-8 text-center">
+        <p className="text-sm font-semibold text-scope-ink">未选择协议报文</p>
+        <p className="mt-1.5 max-w-sm text-xs leading-relaxed text-scope-ink-3">
+          在左侧报文流中点击任意帧（支持键盘 ↑/↓ 切换），此处将展示字段解码树与原始十六进制转储。
         </p>
       </div>
     );
@@ -98,7 +98,7 @@ export function PacketInspectorPanel({
   };
 
   return (
-    <div className="scope-surface flex max-h-full flex-col overflow-hidden rounded-[8px] border border-scope-line bg-scope text-scope-ink">
+    <div className="scope-surface flex h-full flex-col overflow-hidden rounded-[12px] border border-scope-line bg-scope text-scope-ink">
       {/* Scope Header */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-scope-line bg-scope-bar px-4 py-3">
         <div className="flex items-center gap-2.5">

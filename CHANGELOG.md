@@ -1,6 +1,29 @@
 # 更新日志 (Changelog)
 
-本文件记录 **SMS-Lab（中国三大运营商短信协议压力测试与挡板服务平台）** 各版本的核心变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
+本文件记录 **SMS-Lab · Ant Edition（运营商短信协议压力测试与挡板服务平台 · 定制版）** 各版本的核心变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
+
+---
+
+## [1.5.0] - 2026-12-11 (Ant Edition 定制版封版：HTTP V3 新短信平台全栈、20,000 条/s 混合压测方案与前沿 UI 全局重构 Release)
+
+### 新增与升级 (Added & Improved)
+- **项目定制化重命名与品牌升级 (`SMS-Lab · Ant Edition`)**：
+  - 控制台顶栏、页面标题、访问解锁浮窗、HTML 压测报告、服务端日志及离线封版包统一升级为 **`SMS-Lab · Ant Edition`**（产物命名 `sms-lab-ant-edition-v1.5.0.{tar.gz,zip}`）。
+- **HTTP V3 新短信平台协议全栈客户端与服务端挡板 (`http_v3`, `:8089`)**：
+  - 完整实现 `/inter/sms/V3/send`（模板发送）、`/inter/sms/V3/sendPersonality`（个性化群发，单请求支持 1~1000 号码与每号码动态变量 `{{phone}}`/`{{rand6}}`/`{{seq}}`）、`/inter/sms/V3/querySmsTemplate`、`/inter/sms/V3/querySmsTemplateByCode` 及状态报告 / 上行 MO JSONArray 异步回调（严格校验 `SUCCESS` 响应）。
+  - 支持 `HMAC-SHA1` 多编码（`hex` / `hex_upper` / `base64`）、双时间戳格式（13 位 UNIX 毫秒 / 14 位 `yyyyMMddHHmmss`）、代理前缀 `httpBasePath`、自签名 HTTPS 放行 `httpAllowInsecureTls`、纯净请求头模式 `httpV3StrictHeaders`、长短信 ≤1000 字整包直发 `httpV3NoSplitLongSms` 与 `bizProperties` 原样透传。
+  - 通道管理新增 **一键部署 HTTP V3 自测套件** 与 **4 标签 HTTP V3 客户联调工作台**（一键签名探测 & 实时 curl 生成、远端模板拉取与回填、`requestId` 幂等重放与定时校验、独立固定端口常驻回调接收器）。
+- **万级高并发 HTTP V3 性能深度调优（本机环回 0 错误跑满 20,000+ 条/s）**：
+  - 客户端引入线程级共享 Keep-Alive 连接池（单 Worker 上限 24 连接适配 Windows `SOMAXCONN=200` 约束）、`LIFO` 调度、`TCP_NODELAY`、陈旧连接瞬断 1 次透明重试、无抓包零序列化快路径及毫秒级 HMAC 签名缓存。
+  - 挡板侧修复多 Worker 回调 URL 覆盖问题，引入 500 条自适应 JSONArray 微批回调器、Socket 对端地址 `WeakMap` 缓存与高负载抓包/收件箱采样保护，回调延迟由 36s 降至 `10–35ms`、0 报错。
+- **异构混合压测引擎、性能数据分析看板与 10 项达标自动验收矩阵**：
+  - 新增 `rateLimitUnit: 'sms'`（按折合下发短信条/秒限速）与异构每场景 `batchSize`（`500 / 10 / 1` 批量/通知/验证码精确请求权重换算）；压测编排内置 4 套混合压测方案一键预设与 5 档 60 分钟阶梯加压开关，SLA 新增越界自动降速 50% 与最大回执积压熔断。
+  - 新增 `PerformanceAnalysisPanel` 性能数据分析看板：涵盖速率性能、4 类失败剖析、Submit/回执延迟分布直方图与 CDF、成功率与每秒失败趋势、分业务类型统计（号码返回率 / 状态率 / 10s·30s 到达率 / 双代 `smsId` 去重重推率 / 计费 `cost`）及 10 项自动验收矩阵（同步导出至 CSV 与 HTML 报告）。
+- **全站 7 大页面前沿 UI 与交互深度重构**：
+  - 去除嵌套卡片冗余边框、修正切页滚动未复位、统一 `tabular-nums` 排版层次；重构监控大盘（首屏直显双口径速率）、压测编排（合并预设栏、4 列对称方案、去孤卡通道列表、2×2 基线对齐）、运营商挡板（2 层顶栏、4 列运营商卡片、2×3 等高网关卡片 + 奇数末尾通栏、规则引擎双行表单）、通道管理（6 格汇总、按协议分节抽屉、操作列对齐）、抓包审计（双行宽敞筛选 + 左右等高分屏）、历史报告与追溯面板（左侧 `sticky` 吸附 + 时间轴防重叠）；新增 `<768px` 移动端折叠导航菜单、全站弹窗 `Esc`/遮罩关闭及高危操作原地二次确认。
+
+### 验证 (Verified)
+- 后端 **16 套 / 88 项单元与集成测试**（含 `http-v3.test.ts`）全部通过；Playwright Chromium **2 套 / 13 项全栈 E2E** 全部通过（含 8 套主题无溢出校验）；桌面 `1440×900` 与移动端 `390×844` 双视口浏览器视觉复核全部通过；本地 4 场景 + 5 档阶梯 20,000 条/s 模拟压测 10/10 验收全部 PASS。
 
 ---
 

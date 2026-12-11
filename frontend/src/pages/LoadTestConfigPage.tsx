@@ -10,6 +10,7 @@ import type {
   PacketCaptureMode,
   PhoneMode,
   RateLimitUnit,
+  ScenarioWeight,
   SmsTemplate,
   UdhMode,
 } from '@sms-lab/shared';
@@ -309,6 +310,10 @@ export function LoadTestConfigPage({
   const [autoStopOnBreach, setAutoStopOnBreach] = useState(
     draft?.autoStopOnBreach ?? true
   );
+  const [autoThrottleOnBreach, setAutoThrottleOnBreach] = useState(false);
+  const [maxPendingReports, setMaxPendingReports] = useState(50000);
+  const [customMixedScenarios, setCustomMixedScenarios] = useState<ScenarioWeight[] | null>(null);
+  const [schemeUse5Stage, setSchemeUse5Stage] = useState(false);
   const [webhookUrl, setWebhookUrl] = useState(draft?.webhookUrl ?? '');
 
   const [plans, setPlans] = useState<LoadTestPlan[]>([]);
@@ -487,6 +492,8 @@ export function LoadTestConfigPage({
       setMaxP99LatencyMs(cfg.sla.maxP99LatencyMs);
       setMaxConsecutiveFailures(cfg.sla.maxConsecutiveFailures);
       setAutoStopOnBreach(cfg.sla.autoStopOnBreach);
+      setAutoThrottleOnBreach(Boolean(cfg.sla.autoThrottleOnBreach));
+      setMaxPendingReports(cfg.sla.maxPendingReports ?? 50000);
       if (cfg.sla.enabled) setAdvancedOpen(true);
     } else {
       setSlaEnabled(false);
@@ -569,10 +576,86 @@ export function LoadTestConfigPage({
   const parsedCsv = parseCsvDataPool(csvText);
   const overlappingSelected = selectedChannels.filter((id) => occupiedChannelIds.includes(id));
 
+  const applyHttpV3MixedPreset = (scene: 1 | 2 | 3 | 4) => {
+    const v3Ids = channels
+      .filter((c) => c.protocol === 'http_v3' && c.enabled !== false)
+      .map((c) => c.id);
+    if (v3Ids.length > 0) setSelectedChannels(v3Ids);
+
+    const batchItem: ScenarioWeight = {
+      templateId: 'v3-batch',
+      label: '批量营销 (500号/req)',
+      category: 'batch',
+      batchSize: 500,
+      weight: scene === 1 ? 100 : scene === 2 ? 50 : scene === 3 ? 50 : 40,
+      customContent: '【SMS-Lab】尊敬的会员，年中大促全场满减限时开启，详情点击活动页，退订回T',
+    };
+    const notifyItem: ScenarioWeight = {
+      templateId: 'v3-notify',
+      label: '动参通知 (10号/req)',
+      category: 'notify',
+      batchSize: 10,
+      weight: scene === 1 ? 0 : scene === 2 ? 50 : scene === 3 ? 30 : 55,
+      customContent:
+        '【SMS-Lab】尾号{{phone}}客户您好，您的订单ORD{{seq}}已于{{timestamp}}发货，取件码{{rand6}}。',
+    };
+    const otpItem: ScenarioWeight = {
+      templateId: 'v3-otp',
+      label: '验证码 (1号/req)',
+      category: 'otp',
+      batchSize: 1,
+      weight: scene === 1 ? 0 : scene === 2 ? 0 : scene === 3 ? 20 : 5,
+      customContent: '【SMS-Lab】您的登录验证码为{{rand6}}，5分钟内有效，请勿向他人泄露。',
+    };
+    const activeScenarios = [batchItem, notifyItem, otpItem].filter((s) => s.weight > 0);
+    setCustomMixedScenarios(activeScenarios);
+    setRateLimitUnit('sms');
+    setBatchPhonesPerSubmit(1);
+    setConnectionsPerChannel(16);
+    setWindowSize(64);
+    setEnableReportTracking(true);
+    setDrainTimeoutSec(5);
+    setPacketCaptureMode('off');
+    setSlaEnabled(true);
+    setMinSuccessRatePct(95);
+    setMaxP99LatencyMs(800);
+    setMaxPendingReports(50000);
+    setAutoThrottleOnBreach(true);
+    setAutoStopOnBreach(false);
+    setAdvancedOpen(true);
+
+    const names: Record<1 | 2 | 3 | 4, string> = {
+      1: 'HTTP V3 场景一：纯批量群发 (100%批量·500号/req)',
+      2: 'HTTP V3 场景二：批量+动参通知 (50%/50%)',
+      3: 'HTTP V3 场景三：三类全量混合 (50%批/30%通/20%验)',
+      4: 'HTTP V3 场景四：通知为主混合 (40%批/55%通/5%验)',
+    };
+    setName(names[scene]);
+
+    if (schemeUse5Stage) {
+      setLoadMode('stages');
+      setStages([
+        { label: '预热 10% (2000条/s)', durationSec: 300, startQps: 2000, endQps: 2000 },
+        { label: '第1档 25% (5000条/s)', durationSec: 300, startQps: 5000, endQps: 5000 },
+        { label: '第2档 50% (10000条/s)', durationSec: 600, startQps: 10000, endQps: 10000 },
+        { label: '第3档 75% (15000条/s)', durationSec: 600, startQps: 15000, endQps: 15000 },
+        { label: '第4档 100% (20000条/s)', durationSec: 1800, startQps: 20000, endQps: 20000 },
+      ]);
+    } else {
+      setLoadMode('constant');
+      setTargetQps(20000);
+      setDurationSec(60);
+    }
+    pushToast('success', `已载入 ${names[scene]}（按条/秒限速）`);
+  };
+
   const buildConfig = (): LoadTestConfig | null => {
-    const scenarios = Object.entries(weights)
-      .filter(([, w]) => w > 0)
-      .map(([templateId, weight]) => ({ templateId, weight }));
+    const scenarios: ScenarioWeight[] =
+      customMixedScenarios && customMixedScenarios.length > 0
+        ? customMixedScenarios.filter((s) => s.weight > 0)
+        : Object.entries(weights)
+            .filter(([, w]) => w > 0)
+            .map(([templateId, weight]) => ({ templateId, weight }));
 
     if (selectedChannels.length === 0) {
       setError('请至少选择一个目标协议通道');
@@ -655,7 +738,9 @@ export function LoadTestConfigPage({
             minSuccessRatePct,
             maxP99LatencyMs,
             maxConsecutiveFailures,
+            maxPendingReports: maxPendingReports > 0 ? maxPendingReports : undefined,
             autoStopOnBreach,
+            autoThrottleOnBreach,
           }
         : undefined,
       webhookUrl: webhookUrl.trim() || undefined,
@@ -743,87 +828,181 @@ export function LoadTestConfigPage({
   };
 
   return (
-    <div className="grid grid-cols-1 items-start gap-5 lg:grid-cols-[minmax(0,1fr)_320px]">
+    <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-[minmax(0,1fr)_328px]">
       {/* Left Main 3-Step Configuration */}
       <div className="min-w-0 space-y-5">
         {error && (
-          <div className="rounded-[8px] border border-danger/40 bg-danger/10 px-4 py-3 text-sm text-danger">
+          <div className="rounded-[10px] border border-danger/40 bg-danger/10 px-4 py-3 text-sm text-danger">
             {error}
           </div>
         )}
 
-        {/* Saved Plans Bar */}
-        <section className="flex flex-wrap items-center justify-between gap-2.5 rounded-[10px] border border-line bg-panel px-4 py-3 shadow-panel">
-          <div className="flex flex-wrap items-center gap-2 text-xs">
-            <span className="font-semibold text-ink-2">压测方案模板</span>
-            <select
-              value={selectedPlanId}
-              onChange={(e) => {
-                const pid = e.target.value;
-                setSelectedPlanId(pid);
-                const found = plans.find((p) => p.id === pid);
-                if (found) {
-                  applyConfig(found.config);
-                  setPlanNameInput(found.name);
-                  pushToast('info', `已加载方案「${found.name}」`);
-                }
-              }}
-              className="h-8 min-w-[180px] rounded-[5px] border border-line-strong bg-panel px-2.5 text-xs text-ink"
-            >
-              <option value="">-- 选择已存方案 ({plans.length}) --</option>
-              {plans.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
-              ))}
-            </select>
-            {selectedPlanId && (
+        {/* Unified Plans & HTTP V3 Scheme Presets Container */}
+        <section className="overflow-hidden rounded-[12px] border border-line bg-panel shadow-panel">
+          {/* Row 1: Saved Plans Bar */}
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-5 py-3">
+            <div className="flex flex-wrap items-center gap-2.5 text-xs">
+              <span className="font-semibold text-ink">压测方案模板</span>
+              <select
+                value={selectedPlanId}
+                onChange={(e) => {
+                  const pid = e.target.value;
+                  setSelectedPlanId(pid);
+                  const found = plans.find((p) => p.id === pid);
+                  if (found) {
+                    applyConfig(found.config);
+                    setPlanNameInput(found.name);
+                    pushToast('info', `已加载方案「${found.name}」`);
+                  }
+                }}
+                className="h-8 min-w-[190px] rounded-[6px] border border-line-strong bg-bench px-2.5 text-xs text-ink focus:border-brand focus:bg-panel focus:outline-none"
+              >
+                <option value="">-- 选择已存方案 ({plans.length}) --</option>
+                {plans.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                  </option>
+                ))}
+              </select>
+              {selectedPlanId && (
+                <button
+                  type="button"
+                  onClick={handleDeletePlan}
+                  title="删除所选方案"
+                  className="inline-flex h-8 items-center gap-1 rounded-[6px] border border-line-strong bg-bench px-2.5 text-xs text-ink-2 transition-colors hover:border-danger hover:text-danger"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  <span>删除</span>
+                </button>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2">
+              <input
+                value={planNameInput}
+                onChange={(e) => setPlanNameInput(e.target.value)}
+                placeholder="方案名称（默认同任务名）"
+                className="h-8 w-44 rounded-[6px] border border-line-strong bg-bench px-2.5 text-xs text-ink focus:border-brand focus:bg-panel focus:outline-none"
+              />
               <button
                 type="button"
-                onClick={handleDeletePlan}
-                title="删除所选方案"
-                className="inline-flex h-8 items-center gap-1 rounded-[5px] border border-line-strong bg-bench px-2.5 text-xs text-ink-2 hover:border-danger hover:text-danger"
+                onClick={handleSavePlan}
+                className="inline-flex h-8 items-center gap-1.5 rounded-[6px] border border-brand/40 bg-brand/10 px-3 text-xs font-medium text-brand transition-colors hover:bg-brand/15"
               >
-                <Trash2 className="h-3.5 w-3.5" />
-                <span>删除</span>
+                <BookmarkPlus className="h-3.5 w-3.5" />
+                <span>{selectedPlanId ? '更新方案' : '保存当前方案'}</span>
               </button>
-            )}
+            </div>
           </div>
 
-          <div className="flex items-center gap-2">
-            <input
-              value={planNameInput}
-              onChange={(e) => setPlanNameInput(e.target.value)}
-              placeholder="方案名称（默认同任务名）"
-              className="h-8 w-44 rounded-[5px] border border-line-strong bg-panel px-2.5 text-xs text-ink"
-            />
-            <button
-              type="button"
-              onClick={handleSavePlan}
-              className="inline-flex h-8 items-center gap-1.5 rounded-[5px] border border-brand/40 bg-brand/10 px-3 text-xs font-medium text-brand hover:bg-brand/15"
-            >
-              <BookmarkPlus className="h-3.5 w-3.5" />
-              <span>{selectedPlanId ? '更新方案' : '保存当前方案'}</span>
-            </button>
+          {/* Row 2: HTTP V3 Mixed Load Test Scheme Presets (Balanced 4-Col Grid) */}
+          <div className="space-y-3 bg-bench/45 px-5 py-3.5 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-semibold text-ink">
+                <span className="inline-flex items-center gap-1.5">
+                  <Sparkles className="h-3.5 w-3.5 text-[#0891B2]" />
+                  <span>HTTP V3 混合压测一键预设</span>
+                </span>
+                <span className="whitespace-nowrap font-normal text-ink-3">
+                  20,000 条/s · 批500 / 通10 / 验1
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-3">
+                <label className="inline-flex cursor-pointer items-center gap-1.5 text-ink-2 hover:text-ink">
+                  <input
+                    type="checkbox"
+                    checked={schemeUse5Stage}
+                    onChange={(e) => setSchemeUse5Stage(e.target.checked)}
+                    className="accent-brand"
+                  />
+                  <span>5 档阶梯加压 (60 分钟)</span>
+                </label>
+                {customMixedScenarios && (
+                  <button
+                    type="button"
+                    onClick={() => setCustomMixedScenarios(null)}
+                    className="font-medium text-danger hover:underline"
+                  >
+                    退出异构混合模式
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-4">
+              {(
+                [
+                  { id: 1, title: '场景一 · 纯批量', meta: '100% 批量 · 40 req/s' },
+                  { id: 2, title: '场景二 · 批+通', meta: '50% 批 + 50% 通 · 1,020 req/s' },
+                  { id: 3, title: '场景三 · 主容量全混', meta: '50% 批 + 30% 通 + 20% 验 · 4,620 req/s' },
+                  { id: 4, title: '场景四 · 通知为主', meta: '40% 批 + 55% 通 + 5% 验 · 2,116 req/s' },
+                ] as const
+              ).map((sc) => (
+                <button
+                  key={sc.id}
+                  type="button"
+                  onClick={() => applyHttpV3MixedPreset(sc.id)}
+                  className="flex flex-col items-start rounded-[8px] border border-line bg-panel px-3 py-2 text-left transition-colors hover:border-[#0891B2] hover:bg-[#0891B2]/6"
+                >
+                  <span className="font-semibold text-ink">{sc.title}</span>
+                  <span className="mt-0.5 text-[11px] text-ink-3 tabular-nums">{sc.meta}</span>
+                </button>
+              ))}
+            </div>
+
+            {customMixedScenarios && (
+              <div className="grid grid-cols-1 gap-2 pt-1 sm:grid-cols-3">
+                {customMixedScenarios.map((sc, idx) => (
+                  <div
+                    key={sc.templateId}
+                    className="flex items-center justify-between gap-2 rounded-[8px] border border-line bg-panel px-3 py-2"
+                  >
+                    <div className="min-w-0">
+                      <div className="truncate font-medium text-ink">{sc.label || sc.category}</div>
+                      <div className="text-[11px] text-ink-3 tabular-nums">
+                        占比 {sc.weight}% · {sc.batchSize ?? 1} 号/req
+                      </div>
+                    </div>
+                    <input
+                      type="number"
+                      min={1}
+                      max={1000}
+                      value={sc.batchSize ?? 1}
+                      onChange={(e) => {
+                        const v = Math.max(1, Math.min(1000, Number(e.target.value) || 1));
+                        setCustomMixedScenarios((prev) =>
+                          prev ? prev.map((it, i) => (i === idx ? { ...it, batchSize: v } : it)) : prev
+                        );
+                      }}
+                      title="单请求号码数"
+                      className="h-7 w-16 rounded-[5px] border border-line-strong bg-bench px-2 text-right font-mono text-xs text-ink tabular-nums"
+                    />
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </section>
 
-        {/* Step 1: Channels */}
-        <section className="min-w-0 overflow-hidden rounded-[10px] border border-line bg-panel shadow-panel">
+        {/* Step 1: Channels (Structured Hairline List — Zero Orphan Cards for Any Channel Count) */}
+        <section className="min-w-0 overflow-hidden rounded-[12px] border border-line bg-panel shadow-panel">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-5 py-3.5">
             <div className="flex items-center gap-2.5">
-              <span className="flex h-5 w-5 items-center justify-center rounded-[4px] bg-ink font-mono text-[11px] font-semibold text-panel">
+              <span className="flex h-5 w-5 items-center justify-center rounded-[5px] bg-ink text-[11px] font-semibold text-panel tabular-nums">
                 1
               </span>
               <h2 className="text-sm font-semibold text-ink">选择压测目标通道</h2>
+              <span className="text-xs text-ink-3 tabular-nums">
+                已选 {selectedChannels.length}/{channels.filter((c) => c.enabled !== false).length}
+              </span>
             </div>
-            <div className="inline-flex items-center divide-x divide-line overflow-hidden rounded-[5px] border border-line bg-bench text-xs">
+            <div className="inline-flex items-center divide-x divide-line overflow-hidden rounded-[6px] border border-line bg-bench text-xs">
               <button
                 type="button"
                 onClick={() =>
                   setSelectedChannels(channels.filter((c) => c.enabled !== false).map((c) => c.id))
                 }
-                className="h-7 px-2.5 text-ink-2 transition-colors hover:bg-panel hover:text-brand"
+                className="h-7 px-3 text-ink-2 transition-colors hover:bg-panel hover:text-brand"
               >
                 全选
               </button>
@@ -836,21 +1015,21 @@ export function LoadTestConfigPage({
                       .map((c) => c.id)
                   )
                 }
-                className="h-7 px-2.5 text-ink-2 transition-colors hover:bg-panel hover:text-brand"
+                className="h-7 px-3 text-ink-2 transition-colors hover:bg-panel hover:text-brand"
               >
                 仅内置 Mock
               </button>
               <button
                 type="button"
                 onClick={() => setSelectedChannels([])}
-                className="h-7 px-2.5 text-ink-2 transition-colors hover:bg-panel hover:text-danger"
+                className="h-7 px-3 text-ink-2 transition-colors hover:bg-panel hover:text-danger"
               >
                 清空
               </button>
             </div>
           </div>
 
-          <div className="grid grid-cols-1 gap-2.5 p-4 sm:grid-cols-2">
+          <div className="divide-y divide-line">
             {channels.map((ch) => {
               const isEnabled = ch.enabled !== false;
               const checked = isEnabled && selectedChannels.includes(ch.id);
@@ -858,14 +1037,14 @@ export function LoadTestConfigPage({
               return (
                 <div
                   key={ch.id}
-                  className={`flex items-center justify-between gap-2 rounded-[6px] border px-3.5 py-2.5 transition-colors ${
+                  className={`flex items-center justify-between gap-3 px-5 py-3 transition-colors ${
                     !isEnabled
-                      ? 'border-line bg-bench/40 opacity-55'
+                      ? 'bg-bench/40 opacity-55'
                       : checked
-                        ? 'border-brand bg-brand/8'
-                        : 'border-line bg-bench/70 hover:border-line-strong hover:bg-hover'
+                        ? 'bg-brand/7'
+                        : 'hover:bg-hover'
                   }`}
-                  style={{ borderLeftWidth: '3px', borderLeftColor: meta.color }}
+                  style={{ borderLeft: `3px solid ${checked ? meta.color : 'transparent'}` }}
                 >
                   <label
                     className={`flex min-w-0 flex-1 items-center gap-3 ${
@@ -879,9 +1058,9 @@ export function LoadTestConfigPage({
                       onChange={() => isEnabled && toggleChannel(ch.id)}
                       className="h-4 w-4 shrink-0 accent-brand disabled:cursor-not-allowed"
                     />
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1.5">
-                        <span className="truncate text-sm font-medium text-ink">
+                    <div className="flex min-w-0 flex-1 flex-wrap items-center justify-between gap-x-4 gap-y-1">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <span className="truncate text-[13px] font-medium text-ink">
                           {ch.name}
                         </span>
                         {!isEnabled && (
@@ -890,13 +1069,13 @@ export function LoadTestConfigPage({
                           </span>
                         )}
                         {isEnabled && occupiedChannelIds.includes(ch.id) && (
-                          <span className="shrink-0 rounded bg-warn/15 px-1.5 py-0.5 text-[10px] font-medium text-warn">
+                          <span className="shrink-0 rounded bg-warn/15 px-1.5 py-0.5 text-[11px] font-medium text-warn">
                             压测占用中
                           </span>
                         )}
                       </div>
-                      <div className="mt-0.5 flex flex-wrap gap-3 text-xs text-ink-3 tabular-nums">
-                        <span className="font-mono">
+                      <div className="flex flex-wrap items-center gap-x-4 gap-y-0.5 text-xs text-ink-3 tabular-nums">
+                        <span className="font-mono text-ink-2">
                           {ch.host}:{ch.port}
                         </span>
                         <span>账号 {ch.account}</span>
@@ -904,9 +1083,9 @@ export function LoadTestConfigPage({
                       </div>
                     </div>
                   </label>
-                  <div className="flex shrink-0 items-center gap-2">
+                  <div className="flex shrink-0 items-center gap-2.5">
                     {checked && channelDispatchMode === 'weighted' && (
-                      <div className="flex items-center gap-1 text-xs text-ink-2">
+                      <div className="flex items-center gap-1.5 text-xs text-ink-2">
                         <span>权重</span>
                         <input
                           type="number"
@@ -920,7 +1099,7 @@ export function LoadTestConfigPage({
                               [ch.id]: Math.max(1, Math.min(100, Number(e.target.value) || 1)),
                             }))
                           }
-                          className="h-7 w-14 rounded-[4px] border border-line-strong bg-panel px-1.5 text-right font-mono text-xs text-ink tabular-nums"
+                          className="h-7 w-14 rounded-[5px] border border-line-strong bg-panel px-1.5 text-right font-mono text-xs text-ink tabular-nums"
                         />
                       </div>
                     )}
@@ -933,7 +1112,7 @@ export function LoadTestConfigPage({
         </section>
 
         {/* Step 2: Load Mode & Protocol Options */}
-        <section className="min-w-0 overflow-hidden rounded-[10px] border border-line bg-panel shadow-panel">
+        <section className="min-w-0 overflow-hidden rounded-[12px] border border-line bg-panel shadow-panel">
           <div className="flex items-center justify-between border-b border-line px-5 py-3.5">
             <div className="flex items-center gap-2.5">
               <span className="flex h-5 w-5 items-center justify-center rounded-[4px] bg-ink font-mono text-[11px] font-semibold text-panel">
@@ -1268,15 +1447,15 @@ export function LoadTestConfigPage({
               </div>
             </div>
 
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div>
-                <label className="mb-1 block text-xs text-ink-2">字符编码策略</label>
+                <label className="mb-1.5 block text-xs font-medium text-ink-2">字符编码策略</label>
                 <select
                   value={encodingMode}
                   onChange={(e) => setEncodingMode(e.target.value as EncodingMode)}
-                  className="h-9 w-full rounded-[6px] border border-line-strong bg-panel px-2.5 text-[13px] text-ink"
+                  className="h-9 w-full rounded-[6px] border border-line-strong bg-panel px-2.5 text-[13px] text-ink focus:border-brand focus:outline-none"
                 >
-                  <option value="auto">Auto（纯ASCII用0，其余UCS-2）</option>
+                  <option value="auto">Auto (纯ASCII用0 / 其余UCS-2)</option>
                   <option value="ucs2">强制 UCS-2 / UTF-16BE</option>
                   <option value="gb18030">GB18030 (MsgFmt=15)</option>
                   <option value="gbk">GBK (MsgFmt=15)</option>
@@ -1284,24 +1463,24 @@ export function LoadTestConfigPage({
                 </select>
               </div>
               <div>
-                <label className="mb-1 block text-xs text-ink-2">长短信 UDH 模式</label>
+                <label className="mb-1.5 block text-xs font-medium text-ink-2">长短信 UDH 模式</label>
                 <select
                   value={udhMode}
                   onChange={(e) => setUdhMode(e.target.value as UdhMode)}
-                  className="h-9 w-full rounded-[6px] border border-line-strong bg-panel px-2.5 text-[13px] text-ink"
+                  className="h-9 w-full rounded-[6px] border border-line-strong bg-panel px-2.5 text-[13px] text-ink focus:border-brand focus:outline-none"
                 >
                   <option value="6byte">6 字节 UDH (134B/片)</option>
                   <option value="7byte">7 字节 UDH (132B/片)</option>
                 </select>
               </div>
               <div>
-                <label className="mb-1 block text-xs text-ink-2">限速控制口径</label>
-                <div className="grid h-9 grid-cols-2 rounded-[6px] border border-line bg-well p-0.5 text-xs">
+                <label className="mb-1.5 block text-xs font-medium text-ink-2">限速控制口径</label>
+                <div className="grid h-9 grid-cols-3 rounded-[6px] border border-line bg-well p-0.5 text-xs">
                   <button
                     type="button"
                     onClick={() => setRateLimitUnit('logical')}
-                    className={`rounded-[4px] font-medium ${
-                      rateLimitUnit === 'logical' ? 'bg-panel text-ink shadow-xs' : 'text-ink-2'
+                    className={`rounded-[4px] font-medium transition-colors ${
+                      rateLimitUnit === 'logical' ? 'bg-panel text-ink shadow-xs' : 'text-ink-2 hover:text-ink'
                     }`}
                   >
                     逻辑短信/s
@@ -1309,27 +1488,39 @@ export function LoadTestConfigPage({
                   <button
                     type="button"
                     onClick={() => setRateLimitUnit('pdu')}
-                    className={`rounded-[4px] font-medium ${
-                      rateLimitUnit === 'pdu' ? 'bg-panel text-ink shadow-xs' : 'text-ink-2'
+                    className={`rounded-[4px] font-medium transition-colors ${
+                      rateLimitUnit === 'pdu' ? 'bg-panel text-ink shadow-xs' : 'text-ink-2 hover:text-ink'
                     }`}
                   >
                     底层 PDU/s
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => setRateLimitUnit('sms')}
+                    className={`rounded-[4px] font-medium transition-colors ${
+                      rateLimitUnit === 'sms' ? 'bg-panel text-ink shadow-xs' : 'text-ink-2 hover:text-ink'
+                    }`}
+                  >
+                    下发条/s
+                  </button>
                 </div>
               </div>
               <div>
-                <label className="mb-1 block text-xs text-ink-2">
-                  单包群发人数 (1..100)
-                </label>
+                <div className="mb-1.5 flex items-center justify-between gap-2">
+                  <label className="text-xs font-medium text-ink-2">单包群发人数 (1-1000)</label>
+                  <span className="truncate text-[11px] text-ink-3" title="HTTP V3 支持批量动态变量 {{phone}}/{{rand6}}">
+                    HTTP V3 支持 &#123;&#123;phone&#125;&#125;/&#123;&#123;rand6&#125;&#125;
+                  </span>
+                </div>
                 <input
                   type="number"
                   min={1}
-                  max={100}
+                  max={1000}
                   value={batchPhonesPerSubmit}
                   onChange={(e) =>
-                    setBatchPhonesPerSubmit(Math.max(1, Math.min(100, Number(e.target.value))))
+                    setBatchPhonesPerSubmit(Math.max(1, Math.min(1000, Number(e.target.value))))
                   }
-                  className="h-9 w-full rounded-[6px] border border-line-strong bg-panel px-2.5 font-mono text-[13px] tabular-nums"
+                  className="h-9 w-full rounded-[6px] border border-line-strong bg-panel px-2.5 font-mono text-[13px] tabular-nums focus:border-brand focus:outline-none"
                 />
               </div>
             </div>
@@ -1632,20 +1823,38 @@ export function LoadTestConfigPage({
                     />
                     <span>启用 SLA 断言与自动熔断</span>
                   </label>
-                  <label className="flex cursor-pointer items-center gap-2 text-ink-2">
-                    <input
-                      type="checkbox"
-                      checked={autoStopOnBreach}
-                      disabled={!slaEnabled}
-                      onChange={(e) => setAutoStopOnBreach(e.target.checked)}
-                      className="accent-brand"
-                    />
-                    <span>越界后自动停止施压</span>
-                  </label>
+                  <div className="flex flex-wrap items-center gap-4">
+                    <label className="flex cursor-pointer items-center gap-2 text-ink-2">
+                      <input
+                        type="checkbox"
+                        checked={autoStopOnBreach}
+                        disabled={!slaEnabled}
+                        onChange={(e) => {
+                          setAutoStopOnBreach(e.target.checked);
+                          if (e.target.checked) setAutoThrottleOnBreach(false);
+                        }}
+                        className="accent-brand"
+                      />
+                      <span>越界后自动停止施压</span>
+                    </label>
+                    <label className="flex cursor-pointer items-center gap-2 text-ink-2">
+                      <input
+                        type="checkbox"
+                        checked={autoThrottleOnBreach}
+                        disabled={!slaEnabled}
+                        onChange={(e) => {
+                          setAutoThrottleOnBreach(e.target.checked);
+                          if (e.target.checked) setAutoStopOnBreach(false);
+                        }}
+                        className="accent-brand"
+                      />
+                      <span>越界后自动降速 50% 保护客户环境</span>
+                    </label>
+                  </div>
                 </div>
 
                 {slaEnabled && (
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
                     <div>
                       <label className="mb-1 block text-ink-2">最低提交成功率 (%)</label>
                       <input
@@ -1674,6 +1883,16 @@ export function LoadTestConfigPage({
                         min={0}
                         value={maxConsecutiveFailures}
                         onChange={(e) => setMaxConsecutiveFailures(Number(e.target.value))}
+                        className="w-full rounded-[5px] border border-line-strong bg-panel px-2.5 py-1.5 font-mono text-sm tabular-nums"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-ink-2">最大回执积压数 (0=不限)</label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={maxPendingReports}
+                        onChange={(e) => setMaxPendingReports(Math.max(0, Number(e.target.value) || 0))}
                         className="w-full rounded-[5px] border border-line-strong bg-panel px-2.5 py-1.5 font-mono text-sm tabular-nums"
                       />
                     </div>
@@ -1837,10 +2056,10 @@ export function LoadTestConfigPage({
       </div>
 
       {/* Right Sticky Launch & Telemetry Estimator Bay */}
-      <aside className="sticky top-20 rounded-[10px] border border-line bg-panel p-4 shadow-panel space-y-4">
+      <aside className="sticky top-20 rounded-[12px] border border-line bg-panel p-5 shadow-panel space-y-4">
         <div className="flex items-center justify-between border-b border-line pb-3">
           <h2 className="text-sm font-semibold text-ink">发压预估与启动舱</h2>
-          <span className="rounded-[4px] bg-brand/10 px-2 py-0.5 text-xs font-medium text-brand">
+          <span className="rounded-[5px] bg-brand/10 px-2 py-0.5 text-xs font-medium text-brand">
             {loadMode === 'constant'
               ? '恒定施压'
               : loadMode === 'step'
@@ -1872,31 +2091,35 @@ export function LoadTestConfigPage({
         </div>
 
         <dl className="divide-y divide-line/70 border-y border-line/70 text-xs">
-          <div className="flex items-center justify-between py-2">
+          <div className="flex items-center justify-between py-2.5">
             <dt className="text-ink-2">选中协议通道</dt>
             <dd className="font-semibold text-ink tabular-nums">
               {selectedChannels.length} 个
             </dd>
           </div>
-          <div className="flex items-center justify-between py-2">
+          <div className="flex items-center justify-between py-2.5">
             <dt className="text-ink-2">TCP 长连接总计</dt>
             <dd className="font-semibold text-ink tabular-nums">
               {totalConnections} 条
             </dd>
           </div>
-          <div className="flex items-center justify-between py-2">
+          <div className="flex items-center justify-between py-2.5">
             <dt className="text-ink-2">总并发滑动窗口槽位</dt>
             <dd className="font-semibold text-brand tabular-nums">
               {totalWindowSlots}
             </dd>
           </div>
-          <div className="flex items-center justify-between py-2">
+          <div className="flex items-center justify-between py-2.5">
             <dt className="text-ink-2">限速控制口径</dt>
             <dd className="font-semibold text-ink tabular-nums">
-              {rateLimitUnit === 'pdu' ? '底层 PDU/s' : '逻辑短信/s'}
+              {rateLimitUnit === 'pdu'
+                ? '底层 PDU/s'
+                : rateLimitUnit === 'sms'
+                  ? '下发条/s'
+                  : '逻辑短信/s'}
             </dd>
           </div>
-          <div className="flex items-center justify-between py-2">
+          <div className="flex items-center justify-between py-2.5">
             <dt className="text-ink-2">客户端抓包 / 引擎</dt>
             <dd className="font-semibold text-ink tabular-nums">
               {packetCaptureMode === 'off'
@@ -1904,16 +2127,40 @@ export function LoadTestConfigPage({
                 : packetCaptureMode === 'sample'
                   ? `1/${packetSampleRate} 抽样`
                   : '全量'}{' '}
-              · {loadWorkers === 0 ? '自动核' : `${loadWorkers} 核`}
+              · {loadWorkers === 0 ? '自动多核' : `${loadWorkers} 核`}
             </dd>
           </div>
-          <div className="flex items-center justify-between py-2">
+          <div className="flex items-center justify-between py-2.5">
             <dt className="text-ink-2">参与混压场景</dt>
             <dd className="font-semibold text-ink tabular-nums">
-              {activeScenariosCount} 套
+              {customMixedScenarios ? `${customMixedScenarios.length} 类异构` : `${activeScenariosCount} 套`}
             </dd>
           </div>
         </dl>
+
+        {selectedChannels.length > 0 && (
+          <div className="space-y-1.5">
+            <div className="text-[11px] font-medium text-ink-3">目标通道清单</div>
+            <div className="flex flex-wrap gap-1.5">
+              {selectedChannels.map((cid) => {
+                const ch = channels.find((c) => c.id === cid);
+                if (!ch) return null;
+                return (
+                  <span
+                    key={cid}
+                    className="inline-flex max-w-full items-center gap-1.5 rounded-[5px] border border-line bg-bench px-2 py-0.5 text-[11px] text-ink-2"
+                  >
+                    <span
+                      className="h-1.5 w-1.5 shrink-0 rounded-full"
+                      style={{ backgroundColor: PROTOCOL_META[ch.protocol].color }}
+                    />
+                    <span className="truncate">{ch.name}</span>
+                  </span>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         <div className="space-y-2.5 pt-1">
           <button

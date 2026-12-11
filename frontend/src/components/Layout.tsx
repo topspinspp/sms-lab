@@ -7,6 +7,7 @@ import {
   Contrast,
   FileBarChart2,
   FlaskConical,
+  Menu,
   Monitor,
   Moon,
   Network,
@@ -18,6 +19,7 @@ import {
   Sparkles,
   Sun,
   Terminal,
+  X,
 } from 'lucide-react';
 import { PROTOCOL_META } from './StatusBadge.tsx';
 
@@ -220,17 +222,22 @@ export function Layout({
   children: ReactNode;
 }) {
   const [themeMenuOpen, setThemeMenuOpen] = useState(false);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const themeMenuRef = useRef<HTMLDivElement | null>(null);
+  const activeNavMeta = NAV_ITEMS.find((n) => n.id === activeTab) ?? NAV_ITEMS[0];
 
   useEffect(() => {
-    if (!themeMenuOpen) return;
+    if (!themeMenuOpen && !mobileNavOpen) return;
     const onPointerDown = (e: MouseEvent) => {
-      if (themeMenuRef.current && !themeMenuRef.current.contains(e.target as Node)) {
+      if (themeMenuOpen && themeMenuRef.current && !themeMenuRef.current.contains(e.target as Node)) {
         setThemeMenuOpen(false);
       }
     };
     const onEsc = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setThemeMenuOpen(false);
+      if (e.key === 'Escape') {
+        setThemeMenuOpen(false);
+        setMobileNavOpen(false);
+      }
     };
     document.addEventListener('mousedown', onPointerDown);
     window.addEventListener('keydown', onEsc);
@@ -238,7 +245,7 @@ export function Layout({
       document.removeEventListener('mousedown', onPointerDown);
       window.removeEventListener('keydown', onEsc);
     };
-  }, [themeMenuOpen]);
+  }, [themeMenuOpen, mobileNavOpen]);
 
   const activeThemeMeta =
     THEME_OPTIONS.find((t) => t.id === themePref) ?? THEME_OPTIONS[0];
@@ -260,7 +267,7 @@ export function Layout({
   return (
     <div className="flex min-h-screen flex-col bg-bench text-ink transition-colors duration-150">
       {/* Top Precision Instrument Bar (56px) */}
-      <header className="sticky top-0 z-30 border-b border-line bg-panel">
+      <header className="sticky top-0 z-30 border-b border-line bg-panel/95 backdrop-blur-md">
         {envBanner.mode !== 'none' && (
           <div
             aria-label={`环境警示条: ${activeEnvText}`}
@@ -268,24 +275,27 @@ export function Layout({
             style={{ backgroundColor: activeEnvMeta.barColor }}
           />
         )}
-        <div className="mx-auto flex h-14 max-w-[1440px] items-center justify-between gap-4 px-5">
+        <div className="mx-auto flex h-14 max-w-[1440px] items-center justify-between gap-4 px-5 lg:px-6">
           {/* Brand + Single-row Tab Navigation */}
           <div className="flex min-w-0 items-center gap-5">
-            <div className="flex shrink-0 items-center gap-2">
+            <div className="flex shrink-0 items-center gap-2.5">
               <button
                 onClick={() => onTabChange('dashboard')}
-                className="flex shrink-0 items-center gap-2 text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-brand"
+                className="flex shrink-0 items-center gap-2.5 text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-brand rounded-[6px]"
               >
-                <span className="flex h-7 w-7 items-center justify-center rounded-[6px] bg-brand font-mono text-[11px] font-semibold text-white ring-1 ring-brand/30">
+                <span className="flex h-7 w-7 items-center justify-center rounded-[7px] bg-brand font-mono text-[11px] font-bold tracking-tight text-white shadow-xs">
                   SL
                 </span>
-                <span className="hidden text-sm font-semibold tracking-tight text-ink md:inline">
+                <span className="hidden text-[15px] font-bold tracking-[-0.025em] text-ink md:inline">
                   SMS-Lab
+                </span>
+                <span className="hidden items-center rounded-[4px] border border-brand/30 bg-brand/10 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-brand lg:inline-flex">
+                  Ant Edition
                 </span>
               </button>
               {envBanner.mode !== 'none' && activeEnvText && (
                 <span
-                  className={`hidden items-center gap-1 rounded-[4px] border px-1.5 py-0.5 text-[10px] font-semibold xl:inline-flex ${activeEnvMeta.badgeCls}`}
+                  className={`hidden items-center gap-1 rounded-[4px] border px-1.5 py-0.5 text-[11px] font-semibold xl:inline-flex ${activeEnvMeta.badgeCls}`}
                 >
                   {envBanner.mode === 'prod' && <ShieldAlert className="h-3 w-3" />}
                   <span>{activeEnvText}</span>
@@ -293,11 +303,23 @@ export function Layout({
               )}
             </div>
 
-            <span className="hidden h-5 w-px bg-line md:block" />
+            <span className="hidden h-4 w-px bg-line md:block" />
+
+            {/* Mobile Compact Page Switcher Trigger (< 768px) */}
+            <button
+              type="button"
+              onClick={() => setMobileNavOpen((v) => !v)}
+              aria-label="打开导航菜单"
+              aria-expanded={mobileNavOpen}
+              className="inline-flex h-8 items-center gap-1.5 rounded-[6px] border border-line bg-bench px-2.5 text-xs font-semibold text-ink transition-colors hover:border-line-strong md:hidden"
+            >
+              {mobileNavOpen ? <X className="h-3.5 w-3.5 text-brand" /> : <Menu className="h-3.5 w-3.5 text-brand" />}
+              <span>{activeNavMeta.label}</span>
+            </button>
 
             <nav
               aria-label="主导航"
-              className="no-scrollbar flex items-center gap-1 overflow-x-auto"
+              className="no-scrollbar hidden items-center gap-0.5 overflow-x-auto md:flex"
             >
               {NAV_ITEMS.map((item, idx) => {
                 const Icon = item.icon;
@@ -307,12 +329,12 @@ export function Layout({
                     key={item.id}
                     onClick={() => onTabChange(item.id)}
                     title={`${item.label} (Alt+${idx + 1})`}
-                    className={`relative flex h-14 shrink-0 items-center gap-1.5 px-3 text-[13px] font-medium whitespace-nowrap transition-colors focus:outline-none focus-visible:bg-well ${
-                      active ? 'text-ink' : 'text-ink-2 hover:text-ink'
+                    className={`relative flex h-14 shrink-0 items-center gap-1.5 px-3 text-[13px] whitespace-nowrap transition-colors duration-150 focus:outline-none focus-visible:bg-well ${
+                      active ? 'font-semibold text-ink' : 'font-medium text-ink-2 hover:text-ink'
                     }`}
                   >
                     <Icon
-                      className={`h-3.5 w-3.5 ${
+                      className={`h-3.5 w-3.5 transition-colors duration-150 ${
                         active ? 'text-brand' : 'text-ink-3'
                       }`}
                     />
@@ -324,7 +346,7 @@ export function Layout({
                       />
                     )}
                     {active && (
-                      <span className="absolute right-2.5 bottom-0 left-2.5 h-[2px] bg-brand" />
+                      <span className="absolute right-2.5 bottom-0 left-2.5 h-[2px] rounded-full bg-brand" />
                     )}
                   </button>
                 );
@@ -568,14 +590,50 @@ export function Layout({
                       />
                     )}
                   </div>
+
+                  {/* Keyboard Shortcuts Hint */}
+                  <div className="flex items-center justify-between border-t border-line pt-2 text-[11px] text-ink-3">
+                    <span>快捷操作</span>
+                    <span className="font-mono">Alt+1~7 切页 · Esc 关弹窗</span>
+                  </div>
                 </div>
               )}
             </div>
           </div>
         </div>
+
+        {/* Mobile Expandable 7-Page Navigation Panel */}
+        {mobileNavOpen && (
+          <div className="border-t border-line bg-panel px-4 py-3 shadow-lg md:hidden">
+            <div className="grid grid-cols-2 gap-1.5">
+              {NAV_ITEMS.map((item) => {
+                const Icon = item.icon;
+                const active = activeTab === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      onTabChange(item.id);
+                      setMobileNavOpen(false);
+                    }}
+                    className={`flex items-center gap-2 rounded-[6px] border px-3 py-2 text-xs font-medium transition-colors ${
+                      active
+                        ? 'border-brand/40 bg-brand/10 text-brand'
+                        : 'border-line bg-bench text-ink-2 hover:text-ink'
+                    }`}
+                  >
+                    <Icon className="h-3.5 w-3.5 shrink-0" />
+                    <span className="truncate">{item.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </header>
 
-      <main className="mx-auto w-full max-w-[1440px] flex-1 px-5 py-6">
+      <main className="mx-auto w-full max-w-[1440px] flex-1 px-5 py-6 lg:px-6">
         {children}
       </main>
     </div>

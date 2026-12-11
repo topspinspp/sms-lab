@@ -93,7 +93,7 @@ function protocolCarrier(proto: MockGatewayConfig['protocol']): CarrierKey {
   if (proto === 'sgip12') return 'cucc';
   if (proto === 'smgp3') return 'ctcc';
   if (proto === 'smpp34') return 'intl';
-  if (proto === 'http_gw') return 'http';
+  if (proto === 'http_gw' || proto === 'http_v3') return 'http';
   return 'cmcc';
 }
 
@@ -198,6 +198,7 @@ function buildFallbackTelemetry(
     smgp3: { inboundTps: 0, reportTps: 0, sessions: 0 },
     smpp34: { inboundTps: 0, reportTps: 0, sessions: 0 },
     http_gw: { inboundTps: 0, reportTps: 0, sessions: 0 },
+    http_v3: { inboundTps: 0, reportTps: 0, sessions: 0 },
   };
   for (const m of mocks) {
     const slot = perProtocol[m.protocol];
@@ -796,7 +797,7 @@ export function StubMonitorPanel({
               </div>
             </div>
 
-            <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_310px]">
+            <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_336px]">
               {/* Left Chart Area */}
               <div className="min-w-0 p-4">
                 {longTermRange ? (
@@ -813,7 +814,7 @@ export function StubMonitorPanel({
                       <ResponsiveContainer width="100%" height="100%">
                         <AreaChart data={longTermSeries}>
                           <CartesianGrid strokeDasharray="2 4" stroke="var(--scope-grid)" />
-                          <XAxis dataKey="t" stroke="var(--scope-axis)" fontSize={11} />
+                          <XAxis dataKey="t" stroke="var(--scope-axis)" fontSize={11} minTickGap={36} interval="preserveStartEnd" />
                           <YAxis stroke="var(--scope-axis)" fontSize={11} />
                           <Tooltip
                             contentStyle={{
@@ -875,7 +876,7 @@ export function StubMonitorPanel({
                               </linearGradient>
                             </defs>
                             <CartesianGrid strokeDasharray="2 4" stroke="var(--scope-grid)" />
-                            <XAxis dataKey="t" stroke="var(--scope-axis)" fontSize={11} />
+                            <XAxis dataKey="t" stroke="var(--scope-axis)" fontSize={11} minTickGap={36} interval="preserveStartEnd" />
                             <YAxis stroke="var(--scope-axis)" fontSize={11} />
                             <Tooltip
                               contentStyle={{
@@ -915,7 +916,7 @@ export function StubMonitorPanel({
                         <ResponsiveContainer width="100%" height="100%">
                           <LineChart data={chartSeries}>
                             <CartesianGrid strokeDasharray="2 4" stroke="var(--scope-grid)" />
-                            <XAxis dataKey="t" stroke="var(--scope-axis)" fontSize={11} />
+                            <XAxis dataKey="t" stroke="var(--scope-axis)" fontSize={11} minTickGap={36} interval="preserveStartEnd" />
                             <YAxis stroke="var(--scope-axis)" fontSize={11} />
                             <Tooltip
                               contentStyle={{
@@ -978,7 +979,7 @@ export function StubMonitorPanel({
                           </linearGradient>
                         </defs>
                         <CartesianGrid strokeDasharray="2 4" stroke="var(--scope-grid)" />
-                        <XAxis dataKey="t" stroke="var(--scope-axis)" fontSize={11} />
+                        <XAxis dataKey="t" stroke="var(--scope-axis)" fontSize={11} minTickGap={36} interval="preserveStartEnd" />
                         <YAxis stroke="var(--scope-axis)" fontSize={11} />
                         <Tooltip
                           contentStyle={{
@@ -1348,38 +1349,38 @@ export function StubMonitorPanel({
               </div>
 
               {/* Right Telemetry Bay */}
-              <div className="flex flex-col justify-between gap-3 border-t border-scope-line bg-scope-bar p-4 lg:border-t-0 lg:border-l">
-                <div className="grid grid-cols-2 gap-3 text-xs">
-                  <div className="rounded-[6px] border border-scope-line bg-scope p-2.5">
+              <div className="flex flex-col gap-4 border-t border-scope-line bg-scope-bar p-4 lg:border-t-0 lg:border-l">
+                <div className="grid grid-cols-2 gap-px overflow-hidden rounded-[8px] border border-scope-line bg-scope-line text-xs">
+                  <div className="bg-scope p-3">
                     <div className="text-[11px] text-scope-ink-3">实时入站 SUBMIT</div>
-                    <div className="mt-1 font-mono text-lg font-semibold text-scope-sky tabular-nums">
+                    <div className="mt-1 text-xl font-bold text-scope-sky tabular-nums">
                       {scope === 'all'
                         ? data.totalInboundTps
                         : activeCarrier?.inboundSubmitTps ?? 0}
                       <span className="ml-1 text-[11px] font-normal text-scope-ink-3">/s</span>
                     </div>
                   </div>
-                  <div className="rounded-[6px] border border-scope-line bg-scope p-2.5">
+                  <div className="bg-scope p-3">
                     <div className="text-[11px] text-scope-ink-3">峰值入站 Peak</div>
-                    <div className="mt-1 font-mono text-lg font-semibold text-scope-warn tabular-nums">
+                    <div className="mt-1 text-xl font-bold text-scope-warn tabular-nums">
                       {scope === 'all'
                         ? data.peakInboundTps
                         : activeCarrier?.peakInboundTps ?? 0}
                       <span className="ml-1 text-[11px] font-normal text-scope-ink-3">/s</span>
                     </div>
                   </div>
-                  <div className="rounded-[6px] border border-scope-line bg-scope p-2.5">
+                  <div className="bg-scope p-3">
                     <div className="text-[11px] text-scope-ink-3">出站回执 REPORT</div>
-                    <div className="mt-1 font-mono text-lg font-semibold text-scope-ok tabular-nums">
+                    <div className="mt-1 text-xl font-bold text-scope-ok tabular-nums">
                       {scope === 'all'
                         ? data.totalOutboundReportTps
                         : activeCarrier?.outboundReportTps ?? 0}
                       <span className="ml-1 text-[11px] font-normal text-scope-ink-3">/s</span>
                     </div>
                   </div>
-                  <div className="rounded-[6px] border border-scope-line bg-scope p-2.5">
+                  <div className="bg-scope p-3">
                     <div className="text-[11px] text-scope-ink-3">受理成功率</div>
-                    <div className="mt-1 font-mono text-lg font-semibold text-scope-ink tabular-nums">
+                    <div className="mt-1 text-xl font-bold text-scope-ink tabular-nums">
                       {scope === 'all'
                         ? data.acceptRatePct
                         : activeCarrier?.acceptRatePct ?? 100}
@@ -1388,45 +1389,45 @@ export function StubMonitorPanel({
                   </div>
                 </div>
 
-                <dl className="divide-y divide-scope-line rounded-[6px] border border-scope-line bg-scope px-3 text-xs tabular-nums">
-                  <div className="flex items-center justify-between py-2">
-                    <dt className="text-scope-ink-3">外部客户端连接</dt>
-                    <dd className="font-mono font-semibold text-scope-ink">
+                <dl className="divide-y divide-scope-line rounded-[8px] border border-scope-line bg-scope px-3.5 text-xs tabular-nums">
+                  <div className="flex items-center justify-between gap-2 py-2.5">
+                    <dt className="whitespace-nowrap text-scope-ink-3">外部客户端连接</dt>
+                    <dd className="whitespace-nowrap font-semibold text-scope-ink">
                       {scope === 'all' ? data.totalSessions : activeCarrier?.activeSessions ?? 0}{' '}
                       会话
                     </dd>
                   </div>
-                  <div className="flex items-center justify-between py-2">
-                    <dt className="text-scope-ink-3">累计接收 / 异常</dt>
-                    <dd className="font-mono">
+                  <div className="flex items-center justify-between gap-2 py-2.5">
+                    <dt className="whitespace-nowrap text-scope-ink-3">累计接收 / 异常</dt>
+                    <dd className="whitespace-nowrap font-medium">
                       <span className="text-scope-ok">
-                        {scope === 'all' ? data.totalReceived : activeCarrier?.totalReceived ?? 0}
+                        {(scope === 'all' ? data.totalReceived : activeCarrier?.totalReceived ?? 0).toLocaleString()}
                       </span>
                       <span className="mx-1 text-scope-ink-3">/</span>
                       <span className="text-scope-danger">
-                        {scope === 'all' ? data.totalFailed : activeCarrier?.totalFailed ?? 0}
+                        {(scope === 'all' ? data.totalFailed : activeCarrier?.totalFailed ?? 0).toLocaleString()}
                       </span>
                     </dd>
                   </div>
-                  <div className="flex items-center justify-between py-2">
-                    <dt className="text-scope-ink-3">回执 RESP 延迟 (均/P95)</dt>
-                    <dd className="font-mono text-scope-sky">
+                  <div className="flex items-center justify-between gap-2 py-2.5">
+                    <dt className="whitespace-nowrap text-scope-ink-3">回执 RESP (均/P95)</dt>
+                    <dd className="whitespace-nowrap font-medium text-scope-sky">
                       {scope === 'all'
-                        ? `${data.reportRespAvgMs ?? 0}ms / ${data.reportRespP95Ms ?? 0}ms`
-                        : `${activeCarrier?.reportRespAvgMs ?? 0}ms / ${activeCarrier?.reportRespP95Ms ?? 0}ms`}
+                        ? `${data.reportRespAvgMs ?? 0} / ${data.reportRespP95Ms ?? 0}ms`
+                        : `${activeCarrier?.reportRespAvgMs ?? 0} / ${activeCarrier?.reportRespP95Ms ?? 0}ms`}
                     </dd>
                   </div>
-                  <div className="flex items-center justify-between py-2">
-                    <dt className="text-scope-ink-3">流控触发 / 超时丢弃</dt>
-                    <dd className="font-mono text-scope-ink-2">
+                  <div className="flex items-center justify-between gap-2 py-2.5">
+                    <dt className="whitespace-nowrap text-scope-ink-3">流控 / 超时丢弃</dt>
+                    <dd className="whitespace-nowrap text-scope-ink-2">
                       {scope === 'all'
                         ? `${data.totalThrottled} / ${data.totalDropped}`
                         : `${activeCarrier?.totalThrottled ?? 0} / ${activeCarrier?.totalDropped ?? 0}`}
                     </dd>
                   </div>
-                  <div className="flex items-center justify-between py-2">
-                    <dt className="text-scope-ink-3">规则引擎 / SP 账号</dt>
-                    <dd className="font-mono text-scope-ink-2">
+                  <div className="flex items-center justify-between gap-2 py-2.5">
+                    <dt className="whitespace-nowrap text-scope-ink-3">规则 / 账号</dt>
+                    <dd className="whitespace-nowrap text-scope-ink-2">
                       {data.rulesCount} 规则 ({data.totalRuleHits} 命中) · {data.accountsCount} 账号
                     </dd>
                   </div>
@@ -1435,9 +1436,13 @@ export function StubMonitorPanel({
             </div>
           </div>
 
-          {/* All-Carrier Overview: 3-Carrier Matrix Cards */}
+          {/* All-Carrier Overview: Balanced Carrier Matrix Cards */}
           {scope === 'all' && (
-            <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+            <div
+              className={`grid grid-cols-1 gap-4 sm:grid-cols-2 ${
+                data.carriers.length >= 4 ? 'xl:grid-cols-4' : 'lg:grid-cols-3'
+              }`}
+            >
               {data.carriers.map((c) => {
                 const ui = CARRIER_UI[c.carrier];
                 const sparkKey =
@@ -1453,16 +1458,16 @@ export function StubMonitorPanel({
                 return (
                   <div
                     key={c.carrier}
-                    className="rounded-[8px] border border-line bg-bench p-4 space-y-3"
+                    className="flex flex-col justify-between rounded-[10px] border border-line bg-bench/70 p-4 space-y-3"
                     style={{ borderTopWidth: '3px', borderTopColor: ui.color }}
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      <div>
-                        <div className="text-sm font-semibold text-ink">{c.label}</div>
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="truncate text-sm font-semibold text-ink">{c.label}</div>
                         <div className="text-xs text-ink-3">{ui.protocolText}</div>
                       </div>
                       <span
-                        className={`inline-flex items-center gap-1.5 rounded-[5px] px-2 py-0.5 text-xs font-medium tabular-nums ${
+                        className={`inline-flex shrink-0 items-center gap-1.5 rounded-[5px] px-2 py-0.5 text-xs font-medium tabular-nums ${
                           c.runningInstances > 0
                             ? 'bg-ok/10 text-ok'
                             : 'bg-well text-ink-3'
@@ -1479,23 +1484,23 @@ export function StubMonitorPanel({
 
                     <div className="grid grid-cols-3 divide-x divide-line/70 border-y border-line/70 py-2 text-center tabular-nums">
                       <div>
-                        <div className="text-xs text-ink-3">入站 TPS</div>
+                        <div className="text-[11px] text-ink-3">入站 TPS</div>
                         <div className="mt-0.5 text-sm font-semibold text-brand">
                           {c.inboundSubmitTps}
                         </div>
                       </div>
                       <div>
-                        <div className="text-xs text-ink-3">峰值 Peak</div>
+                        <div className="text-[11px] text-ink-3">峰值 Peak</div>
                         <div className="mt-0.5 text-sm font-semibold text-ink">{c.peakInboundTps}</div>
                       </div>
                       <div>
-                        <div className="text-xs text-ink-3">回执 TPS</div>
+                        <div className="text-[11px] text-ink-3">回执 TPS</div>
                         <div className="mt-0.5 text-sm font-semibold text-ok">{c.outboundReportTps}</div>
                       </div>
                     </div>
 
                     {/* Mini Sparkline */}
-                    <div className="h-[60px] rounded-[6px] bg-panel/75 px-1.5 py-1">
+                    <div className="h-[52px] rounded-[6px] bg-panel/80 px-1.5 py-1">
                       <ResponsiveContainer width="100%" height="100%">
                         <AreaChart data={sparkSeries}>
                           <Area
@@ -1512,9 +1517,9 @@ export function StubMonitorPanel({
                     </div>
 
                     <div className="space-y-1.5 text-xs">
-                      <div className="flex items-center justify-between tabular-nums">
-                        <span className="text-ink-3">受理率 {c.acceptRatePct}%</span>
-                        <span className="text-ink-2">
+                      <div className="flex items-center justify-between gap-2 tabular-nums">
+                        <span className="shrink-0 text-ink-3">受理率 {c.acceptRatePct}%</span>
+                        <span className="truncate text-ink-2">
                           收 {c.totalReceived} / 拒 {c.totalFailed} / 会话 {c.activeSessions}
                         </span>
                       </div>
@@ -1529,16 +1534,16 @@ export function StubMonitorPanel({
                       </div>
                     </div>
 
-                    <div className="flex items-center justify-between border-t border-line/70 pt-2.5 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line/70 pt-2.5 text-xs">
                       <span className="text-ink-3 tabular-nums">
-                        流控 {c.totalThrottled} · 丢弃 {c.totalDropped} · 回执 {c.totalReportsSent}
+                        流控 {c.totalThrottled} · 回执 {c.totalReportsSent}
                       </span>
                       <button
                         type="button"
                         onClick={() => setScope(c.carrier)}
-                        className="inline-flex items-center gap-1 font-medium text-brand hover:underline"
+                        className="inline-flex shrink-0 items-center gap-1 font-medium text-brand hover:underline"
                       >
-                        <span>进入专属监控</span>
+                        <span>专属监控</span>
                         <ArrowRight className="h-3 w-3" />
                       </button>
                     </div>

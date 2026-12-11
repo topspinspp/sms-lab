@@ -1,4 +1,4 @@
-import type { MetricsSnapshot, TestRunRecord } from '@sms-lab/shared';
+import type { LatencyBucket, MetricsSnapshot, TestRunRecord } from '@sms-lab/shared';
 
 export interface RunDetailExport {
   run: TestRunRecord;
@@ -44,26 +44,113 @@ export function exportRunAsCsv(detail: RunDetailExport): string {
 
   if (run.summary) {
     const s = run.summary;
+    const elapsedSec = Math.max(0.001, (s.elapsedMs || 0) / 1000);
+    const avgPduTps = s.avgPduTps ?? Number((s.totalPduSent / elapsedSec).toFixed(1));
+    const peakPduTps =
+      s.peakPduTps ??
+      snapshots.reduce((max, item) => (item.pduTps > max ? item.pduTps : max), s.pduTps || 0);
+    const totalSmsCount = s.totalSmsCount ?? s.totalPduSent;
+    const avgSmsTps = s.avgSmsTps ?? Number((totalSmsCount / elapsedSec).toFixed(1));
+    const peakSmsTps = s.peakSmsTps ?? peakPduTps;
+    const failRate = Number((100 - s.submitSuccessRate).toFixed(2));
     lines.push('');
-    lines.push('总逻辑短信,总PDU提交,提交成功,提交失败,提交成功率(%),回执接收,回执送达,回执送达率(%),Submit_P50(ms),Submit_P95(ms),Submit_P99(ms),回执平均耗时(ms)');
+    lines.push(
+      '总逻辑短信,总PDU/HTTP提交,折合短信总条数,提交成功,提交失败,提交超时,提交成功率(%),提交失败率(%),平均请求TPS,峰值请求TPS,平均折合短信TPS,峰值折合短信TPS,回执接收,回执送达,回执失败,回执送达率(%),Submit_Min(ms),Submit_Avg(ms),Submit_P50(ms),Submit_P75(ms),Submit_P90(ms),Submit_P95(ms),Submit_P99(ms),Submit_Max(ms),Submit_StdDev(ms),回执平均耗时(ms),回执P95(ms),回执P99(ms)'
+    );
     lines.push(
       [
         s.totalLogicalSent,
         s.totalPduSent,
+        totalSmsCount,
         s.totalPduSuccess,
         s.totalPduFailed,
+        s.totalSubmitTimeout,
         s.submitSuccessRate,
+        failRate,
+        avgPduTps,
+        peakPduTps,
+        avgSmsTps,
+        peakSmsTps,
         s.totalReportsReceived,
         s.totalReportsDelivered,
+        s.totalReportsFailed,
         s.reportDeliveryRate,
+        s.submitLatency.min,
+        s.submitLatency.avg,
         s.submitLatency.p50,
+        s.submitLatency.p75 ?? '',
+        s.submitLatency.p90,
         s.submitLatency.p95,
         s.submitLatency.p99,
+        s.submitLatency.max,
+        s.submitLatency.stdDev ?? '',
         s.reportLatency.avg,
+        s.reportLatency.p95,
+        s.reportLatency.p99,
       ]
         .map(escapeCsv)
         .join(',')
     );
+
+    const appendBucketsCsv = (title: string, buckets?: LatencyBucket[]) => {
+      if (!buckets || buckets.length === 0) return;
+      lines.push('');
+      lines.push(`=== ${title} ===`);
+      lines.push('延迟区间,笔数,占比(%),累计占比(%)');
+      let cum = 0;
+      for (const b of buckets) {
+        cum = Math.min(100, Number((cum + b.pct).toFixed(2)));
+        lines.push([b.label, b.count, b.pct, cum].map(escapeCsv).join(','));
+      }
+    };
+    appendBucketsCsv('Submit 响应延迟分布', s.submitLatency.buckets);
+    appendBucketsCsv('状态回执延迟分布', s.reportLatency.buckets);
+
+    if (s.categoryMetrics && s.categoryMetrics.length > 0) {
+      lines.push('');
+      lines.push('=== 分业务类型指标对比 ===');
+      lines.push(
+        '消息类型,提交请求数,成功请求数,接口成功率(%),提交号码数,返回smsId数,号码返回率(%),Submit均耗(ms),Submit_P95(ms),Submit_P99(ms),去重回执数,回执回收率(%),状态率DELIVRD(%),10s到达率(%),30s到达率(%),重复推送率(%),计费条数(cost)'
+      );
+      for (const cm of s.categoryMetrics) {
+        lines.push(
+          [
+            cm.category,
+            cm.requestsSent,
+            cm.requestsSuccess,
+            cm.submitSuccessRate,
+            cm.submittedPhones,
+            cm.returnedSmsIds,
+            cm.phoneReturnRate,
+            cm.submitAvgMs,
+            cm.submitP95Ms,
+            cm.submitP99Ms,
+            cm.reportsUnique,
+            cm.reportRecoveryRate,
+            cm.deliveryRate,
+            cm.within10sRate,
+            cm.within30sRate,
+            cm.duplicateRate,
+            cm.billedCost,
+          ]
+            .map(escapeCsv)
+            .join(',')
+        );
+      }
+    }
+
+    if (s.acceptanceChecks && s.acceptanceChecks.length > 0) {
+      lines.push('');
+      lines.push('=== 压测方案合格标准自动验收 ===');
+      lines.push('验收项,标准阈值,实测值,结论');
+      for (const ck of s.acceptanceChecks) {
+        lines.push(
+          [ck.name, ck.target, ck.actual, ck.passed ? 'PASS' : 'FAIL']
+            .map(escapeCsv)
+            .join(',')
+        );
+      }
+    }
   }
 
   lines.push('');
@@ -156,16 +243,57 @@ function buildSvgLineChart(snapshots: MetricsSnapshot[]): string {
   </div>`;
 }
 
+function buildLatencyBucketsHtml(title: string, buckets?: LatencyBucket[]): string {
+  if (!buckets || buckets.length === 0) return '';
+  let maxPct = 1;
+  for (const b of buckets) {
+    if (b.pct > maxPct) maxPct = b.pct;
+  }
+  let cum = 0;
+  const rows = buckets
+    .map((b, idx) => {
+      cum = Math.min(100, Number((cum + b.pct).toFixed(2)));
+      const ratio = Math.max(0, Math.min(100, (b.pct / maxPct) * 100));
+      const color = idx <= 2 ? '#34d399' : idx <= 5 ? '#38bdf8' : idx <= 6 ? '#fbbf24' : '#f87171';
+      return `<tr>
+        <td style="font-family:monospace;white-space:nowrap">${escapeHtml(b.label)}</td>
+        <td style="width:45%"><div style="background:#1e293b;border-radius:4px;height:12px;overflow:hidden"><div style="width:${ratio.toFixed(1)}%;height:100%;background:${color}"></div></div></td>
+        <td style="font-family:monospace;text-align:right">${b.count}</td>
+        <td style="font-family:monospace;text-align:right;color:${color}">${b.pct.toFixed(2)}%</td>
+        <td style="font-family:monospace;text-align:right;color:#94a3b8">${cum.toFixed(2)}%</td>
+      </tr>`;
+    })
+    .join('');
+  return `<div class="section">
+    <h2>${escapeHtml(title)}</h2>
+    <table>
+      <thead><tr><th>时间区间</th><th>分布占比</th><th style="text-align:right">笔数</th><th style="text-align:right">占比</th><th style="text-align:right">累计占比</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table>
+  </div>`;
+}
+
 export function exportRunAsHtml(detail: RunDetailExport): string {
   const { run, snapshots } = detail;
   const s = run.summary;
   const errEntries = Object.entries(s?.errorCodes ?? {});
+  const elapsedSec = Math.max(0.001, (s?.elapsedMs ?? 0) / 1000);
+  const avgPduTps = s?.avgPduTps ?? Number(((s?.totalPduSent ?? 0) / elapsedSec).toFixed(1));
+  const peakPduTps =
+    s?.peakPduTps ??
+    snapshots.reduce((max, item) => (item.pduTps > max ? item.pduTps : max), s?.pduTps ?? 0);
+  const totalSmsCount = s?.totalSmsCount ?? s?.totalPduSent ?? 0;
+  const avgSmsTps = s?.avgSmsTps ?? Number((totalSmsCount / elapsedSec).toFixed(1));
+  const peakSmsTps = s?.peakSmsTps ?? peakPduTps;
+  const hasBatchedSms = totalSmsCount > (s?.totalPduSent ?? 0);
+  const failRate = Number((100 - (s?.submitSuccessRate ?? 100)).toFixed(2));
+  const totalErrCount = errEntries.reduce((acc, [, v]) => acc + v, 0);
 
   return `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
-  <title>SMS-Lab 压测报告 - ${escapeHtml(run.name)}</title>
+  <title>SMS-Lab · Ant Edition 压测报告 - ${escapeHtml(run.name)}</title>
   <style>
     body { font-family: system-ui, -apple-system, sans-serif; background:#020617; color:#e2e8f0; margin:0; padding:32px; }
     .wrap { max-width:960px; margin:0 auto; }
@@ -184,20 +312,61 @@ export function exportRunAsHtml(detail: RunDetailExport): string {
 </head>
 <body>
   <div class="wrap">
-    <h1>SMS-Lab 三大运营商短信协议压测报告</h1>
+    <h1>SMS-Lab 三大运营商短信协议压测报告 <span style="font-size:11px;font-weight:700;color:#38bdf8;background:#0c4a6e;border:1px solid #0284c7;padding:2px 8px;border-radius:4px;vertical-align:middle;margin-left:8px;letter-spacing:0.06em">ANT EDITION</span></h1>
     <div class="meta">任务名称：${escapeHtml(run.name)} &nbsp;|&nbsp; ID：${escapeHtml(run.id)} &nbsp;|&nbsp; 状态：${escapeHtml(run.status)} &nbsp;|&nbsp; 时间：${escapeHtml(run.startedAt)} ~ ${escapeHtml(run.finishedAt ?? '')}</div>
 
     <div class="grid">
-      <div class="card"><div class="label">总 PDU 提交 / 逻辑短信</div><div class="val">${s?.totalPduSent ?? 0} / ${s?.totalLogicalSent ?? 0}</div></div>
-      <div class="card"><div class="label">提交成功率</div><div class="val" style="color:#34d399">${s?.submitSuccessRate ?? 100}%</div></div>
-      <div class="card"><div class="label">Submit P95 / P99 延迟</div><div class="val" style="color:#fbbf24">${s?.submitLatency.p95 ?? 0} / ${s?.submitLatency.p99 ?? 0} ms</div></div>
-      <div class="card"><div class="label">回执送达率 (${s?.totalReportsReceived ?? 0}条)</div><div class="val" style="color:#a78bfa">${s?.reportDeliveryRate ?? 100}%</div></div>
+      <div class="card"><div class="label">平均 / 峰值速率 (请求/s${hasBatchedSms ? ' · 折合短信/s' : ''})</div><div class="val">${avgPduTps} / ${peakPduTps}</div><div class="label" style="margin-top:6px">${hasBatchedSms ? `折合短信 ${avgSmsTps} / ${peakSmsTps} 条/s · 共 ${totalSmsCount} 条` : `总提交 ${s?.totalPduSent ?? 0} PDU · 逻辑 ${s?.totalLogicalSent ?? 0} 条`}</div></div>
+      <div class="card"><div class="label">提交成功率 / 失败率</div><div class="val" style="color:${failRate > 0 ? '#fbbf24' : '#34d399'}">${s?.submitSuccessRate ?? 100}% / ${failRate}%</div><div class="label" style="margin-top:6px">成功 ${s?.totalPduSuccess ?? 0} · 失败 ${s?.totalPduFailed ?? 0} · 超时 ${s?.totalSubmitTimeout ?? 0}</div></div>
+      <div class="card"><div class="label">Submit 延迟 (P50 / P95 / P99)</div><div class="val" style="color:#fbbf24">${s?.submitLatency.p50 ?? 0} / ${s?.submitLatency.p95 ?? 0} / ${s?.submitLatency.p99 ?? 0} ms</div><div class="label" style="margin-top:6px">Min ${s?.submitLatency.min ?? 0} · Avg ${s?.submitLatency.avg ?? 0} · Max ${s?.submitLatency.max ?? 0} ms</div></div>
+      <div class="card"><div class="label">回执送达率 (${s?.totalReportsReceived ?? 0}条)</div><div class="val" style="color:#a78bfa">${s?.reportDeliveryRate ?? 100}%</div><div class="label" style="margin-top:6px">送达 ${s?.totalReportsDelivered ?? 0} · 异常 ${s?.totalReportsFailed ?? 0} · 均耗 ${s?.reportLatency.avg ?? 0}ms</div></div>
     </div>
 
     <div class="section">
       <h2>TPS 吞吐趋势</h2>
       ${buildSvgLineChart(snapshots)}
     </div>
+
+    ${buildLatencyBucketsHtml('Submit 响应各时间延迟分布', s?.submitLatency.buckets)}
+    ${buildLatencyBucketsHtml('状态回执各时间延迟分布', s?.reportLatency.buckets)}
+
+    ${
+      s?.categoryMetrics && s.categoryMetrics.length > 0
+        ? `<div class="section">
+      <h2>分业务类型指标对比（批量 / 动参通知 / 验证码）</h2>
+      <table>
+        <thead><tr><th>类型</th><th>请求数</th><th>下发smsId</th><th>号码返回率</th><th>接口成功率</th><th>Submit Avg/P95/P99</th><th>状态率</th><th>10s / 30s到达率</th><th>重推率</th><th>计费cost</th></tr></thead>
+        <tbody>
+          ${s.categoryMetrics
+            .map(
+              (c) =>
+                `<tr><td>${escapeHtml(c.category)}</td><td>${c.requestsSent}</td><td>${c.returnedSmsIds}</td><td>${c.phoneReturnRate}%</td><td>${c.submitSuccessRate}%</td><td>${c.submitAvgMs} / ${c.submitP95Ms} / ${c.submitP99Ms} ms</td><td>${c.deliveryRate}%</td><td>${c.within10sRate}% / ${c.within30sRate}%</td><td>${c.duplicateRate}%</td><td>${c.billedCost}</td></tr>`
+            )
+            .join('')}
+        </tbody>
+      </table>
+    </div>`
+        : ''
+    }
+
+    ${
+      s?.acceptanceChecks && s.acceptanceChecks.length > 0
+        ? `<div class="section">
+      <h2>压测方案合格标准自动验收</h2>
+      <table>
+        <thead><tr><th>验收项</th><th>标准阈值</th><th>实测结果</th><th>结论</th></tr></thead>
+        <tbody>
+          ${s.acceptanceChecks
+            .map(
+              (ck) =>
+                `<tr><td>${escapeHtml(ck.name)}</td><td>${escapeHtml(ck.target)}</td><td>${escapeHtml(ck.actual)}</td><td style="font-weight:700;color:${ck.passed ? '#34d399' : '#f87171'}">${ck.passed ? 'PASS' : 'FAIL'}</td></tr>`
+            )
+            .join('')}
+        </tbody>
+      </table>
+    </div>`
+        : ''
+    }
 
     <div class="section">
       <h2>分通道统计</h2>
@@ -224,8 +393,12 @@ export function exportRunAsHtml(detail: RunDetailExport): string {
       ${
         errEntries.length === 0
           ? '<p style="color:#34d399;margin:0">全程无错误码产生 (0 errors)</p>'
-          : `<table><thead><tr><th>错误码</th><th>次数</th></tr></thead><tbody>${errEntries
-              .map(([k, v]) => `<tr><td>${escapeHtml(k)}</td><td>${v}</td></tr>`)
+          : `<table><thead><tr><th>错误码</th><th style="text-align:right">次数</th><th style="text-align:right">占失败比例</th></tr></thead><tbody>${errEntries
+              .sort((a, b) => b[1] - a[1])
+              .map(
+                ([k, v]) =>
+                  `<tr><td>${escapeHtml(k)}</td><td style="text-align:right">${v}</td><td style="text-align:right">${totalErrCount > 0 ? ((v / totalErrCount) * 100).toFixed(2) : '0.00'}%</td></tr>`
+              )
               .join('')}</tbody></table>`
       }
     </div>

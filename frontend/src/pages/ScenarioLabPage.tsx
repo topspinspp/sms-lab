@@ -99,6 +99,17 @@ export function ScenarioLabPage({
   const [conformanceResult, setConformanceResult] = useState<ConformanceSuiteResult | null>(null);
 
   useEffect(() => {
+    if (!tplDrawerOpen && !conformanceResult) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (conformanceResult) setConformanceResult(null);
+      else if (tplDrawerOpen) setTplDrawerOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [tplDrawerOpen, conformanceResult]);
+
+  useEffect(() => {
     const validCurrent = channels.some((c) => c.id === channelId && c.enabled !== false);
     if (!validCurrent) {
       const firstEnabled = channels.find((c) => c.enabled !== false);
@@ -252,12 +263,12 @@ export function ScenarioLabPage({
     quickTemplates.length > 0 ? quickTemplates : templates.slice(0, 4);
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-5">
       {/* Compact Scenario Preset Strip (expands on demand to show all templates) */}
-      <section className="rounded-[10px] border border-line bg-panel px-4 py-3 shadow-panel">
-        <div className="flex flex-wrap items-center justify-between gap-2.5">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-xs font-semibold text-ink-2">常用场景</span>
+      <section className="rounded-[12px] border border-line bg-panel px-5 py-3.5 shadow-panel">
+        <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2.5">
+          <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+            <span className="shrink-0 text-xs font-semibold text-ink">常用场景</span>
             <div className="inline-flex flex-wrap divide-x divide-line overflow-hidden rounded-[6px] border border-line bg-bench">
               {compactList.map((tpl) => {
                 const isSelected = activePresetId === tpl.id;
@@ -268,7 +279,7 @@ export function ScenarioLabPage({
                     title={tpl.description}
                     className={`h-8 px-3 text-xs transition-colors ${
                       isSelected
-                        ? 'bg-brand/12 font-medium text-brand'
+                        ? 'bg-brand/12 font-semibold text-brand'
                         : 'text-ink-2 hover:bg-panel hover:text-ink'
                     }`}
                   >
@@ -279,12 +290,12 @@ export function ScenarioLabPage({
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
             <button
               type="button"
               onClick={handleRunConformance}
               disabled={conformanceRunning || !channelId}
-              className="inline-flex h-8 items-center gap-1.5 rounded-[5px] border border-brand/40 bg-brand/10 px-2.5 text-xs font-medium text-brand hover:bg-brand/15 disabled:opacity-50"
+              className="inline-flex h-8 items-center gap-1.5 rounded-[6px] border border-brand/40 bg-brand/10 px-3 text-xs font-medium text-brand transition-colors hover:bg-brand/15 disabled:opacity-50"
             >
               <ClipboardCheck className="h-3.5 w-3.5" />
               <span>{conformanceRunning ? '验收巡检中...' : '一键全场景合规验收'}</span>
@@ -292,7 +303,7 @@ export function ScenarioLabPage({
             <button
               type="button"
               onClick={() => setTplDrawerOpen(true)}
-              className="inline-flex h-8 items-center gap-1 rounded-[5px] border border-line-strong bg-panel px-2.5 text-xs font-medium text-ink-2 hover:bg-bench hover:text-ink"
+              className="inline-flex h-8 items-center gap-1.5 rounded-[6px] border border-line-strong bg-panel px-3 text-xs font-medium text-ink-2 transition-colors hover:bg-bench hover:text-ink"
             >
               <Settings2 className="h-3.5 w-3.5" />
               <span>模板管理</span>
@@ -300,7 +311,7 @@ export function ScenarioLabPage({
             <button
               type="button"
               onClick={() => setPresetsExpanded((v) => !v)}
-              className="inline-flex h-8 items-center gap-1 rounded-[5px] border border-line-strong bg-panel px-2.5 text-xs font-medium text-ink-2 hover:bg-bench hover:text-ink"
+              className="inline-flex h-8 items-center gap-1 rounded-[6px] border border-line-strong bg-panel px-3 text-xs font-medium text-ink-2 transition-colors hover:bg-bench hover:text-ink"
             >
               <span>
                 {presetsExpanded ? '收起场景库' : `展开全部 ${templates.length} 套场景`}
@@ -355,18 +366,18 @@ export function ScenarioLabPage({
       </section>
 
       {/* Dual Workbench */}
-      <div className="grid grid-cols-1 items-start gap-5 xl:grid-cols-12">
+      <div className="grid grid-cols-1 items-start gap-5 xl:grid-cols-[480px_minmax(0,1fr)]">
         {/* Left Bench */}
-        <div className="space-y-4 xl:col-span-5">
-          <section className="rounded-[10px] border border-line bg-panel p-4 shadow-panel space-y-4">
-            <div className="flex items-center justify-between">
+        <div className="space-y-4">
+          <section className="rounded-[12px] border border-line bg-panel p-5 shadow-panel space-y-4">
+            <div className="flex items-center justify-between gap-2">
               <h2 className="text-sm font-semibold text-ink">短信正文与编码策略</h2>
               {preview && (
-                <div className="flex items-center gap-3 font-mono text-xs text-ink-2 tabular-nums">
+                <div className="flex items-center gap-3 text-xs text-ink-2 tabular-nums">
                   <span>{preview.totalGraphemes} 字素</span>
                   <span>{preview.totalCodePoints} 码点</span>
                   <span className="font-semibold text-ink">{preview.totalBytes} B</span>
-                  <span className="rounded bg-brand/10 px-1.5 py-0.5 font-semibold text-brand">
+                  <span className="rounded-[5px] bg-brand/10 px-2 py-0.5 font-semibold text-brand">
                     计费 {preview.billingUnits} 条
                   </span>
                 </div>
@@ -374,14 +385,14 @@ export function ScenarioLabPage({
             </div>
 
             <textarea
-              rows={6}
+              rows={4}
               value={content}
               onChange={(e) => {
                 setActivePresetId(null);
                 setContent(e.target.value);
               }}
               placeholder="输入长短信、复合 Emoji、生僻字或特殊符号进行拆分与协议实发校验..."
-              className="w-full rounded-[6px] border border-line-strong bg-bench p-3 text-sm leading-relaxed text-ink focus:border-brand focus:bg-panel focus:outline-none"
+              className="w-full rounded-[8px] border border-line-strong bg-bench p-3 text-sm leading-relaxed text-ink focus:border-brand focus:bg-panel focus:outline-none"
             />
 
             {/* Segmented Encoding Control */}
@@ -477,7 +488,7 @@ export function ScenarioLabPage({
 
             <div className="space-y-3 border-t border-line pt-4">
               <h3 className="text-xs font-semibold text-ink">链路实发与重组核验</h3>
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-[1.4fr_1fr]">
                 <div>
                   <label className="mb-1 block text-xs text-ink-2">发送通道</label>
                   <select
@@ -519,8 +530,8 @@ export function ScenarioLabPage({
         </div>
 
         {/* Right Bench: 140-Byte Scale PDU Segment Ruler & Reassembly Result */}
-        <div className="space-y-4 xl:col-span-7">
-          <section className="overflow-hidden rounded-[10px] border border-line bg-panel shadow-panel">
+        <div className="min-w-0 space-y-4">
+          <section className="overflow-hidden rounded-[12px] border border-line bg-panel shadow-panel">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-3">
               <div>
                 <h2 className="text-sm font-semibold text-ink">
@@ -755,8 +766,13 @@ export function ScenarioLabPage({
 
       {/* Conformance Result Modal */}
       {conformanceResult && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[1px]">
-          <div className="flex max-h-[85vh] w-full max-w-4xl flex-col overflow-hidden rounded-[10px] border border-line bg-panel shadow-2xl">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[1px]"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setConformanceResult(null);
+          }}
+        >
+          <div className="flex max-h-[85vh] w-full max-w-4xl flex-col overflow-hidden rounded-[12px] border border-line bg-panel shadow-2xl">
             <div className="flex items-center justify-between border-b border-line px-5 py-4">
               <div className="flex items-center gap-3">
                 <ProtocolBadge protocol={conformanceResult.protocol} />
@@ -842,7 +858,12 @@ export function ScenarioLabPage({
 
       {/* Template CRUD Drawer */}
       {tplDrawerOpen && (
-        <div className="fixed inset-0 z-50 flex justify-end bg-black/45 backdrop-blur-[1px]">
+        <div
+          className="fixed inset-0 z-50 flex justify-end bg-black/45 backdrop-blur-[1px]"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setTplDrawerOpen(false);
+          }}
+        >
           <div className="flex h-full w-full max-w-xl flex-col border-l border-line bg-panel shadow-2xl">
             <div className="flex items-center justify-between border-b border-line px-5 py-4">
               <h2 className="text-base font-semibold text-ink">短信场景模板管理</h2>

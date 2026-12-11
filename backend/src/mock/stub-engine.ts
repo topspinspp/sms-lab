@@ -118,7 +118,7 @@ function authRejectedCode(protocol: ProtocolType, kind: 'bad_account' | 'bad_aut
     if (kind === 'bad_auth') return 0x0000000e; // ESME_RINVPASWD
     return 0x0000000d; // ESME_RBINDFAIL
   }
-  if (protocol === 'http_gw') {
+  if (protocol === 'http_gw' || protocol === 'http_v3') {
     if (kind === 'max_conn') return 429;
     return 401;
   }
@@ -200,7 +200,18 @@ export class StubEngine {
     string,
     { sec: number; secCount: number; dayKey: string; dayCount: number }
   >();
+  private cachedDayNum = -1;
+  private cachedDayKey = '';
   private onAuthFailed?: (evt: StubAuthFailedEvent) => void;
+
+  private getDayKey(nowMs: number): string {
+    const dayNum = Math.floor(nowMs / 86_400_000);
+    if (dayNum !== this.cachedDayNum) {
+      this.cachedDayNum = dayNum;
+      this.cachedDayKey = new Date(nowMs).toISOString().slice(0, 10);
+    }
+    return this.cachedDayKey;
+  }
 
   setAuthFailedListener(fn?: (evt: StubAuthFailedEvent) => void): void {
     this.onAuthFailed = fn;
@@ -215,7 +226,7 @@ export class StubEngine {
     const acc = this.findAccount(instanceId, protocol, accountName);
     const key = `${instanceId}\0${accountName}`;
     const sec = Math.floor(nowMs / 1000);
-    const dayKey = new Date(nowMs).toISOString().slice(0, 10);
+    const dayKey = this.getDayKey(nowMs);
     let bucket = this.accountRateBuckets.get(key);
     if (!bucket) {
       bucket = { sec, secCount: 0, dayKey, dayCount: 0 };

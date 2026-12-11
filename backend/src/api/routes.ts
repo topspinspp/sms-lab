@@ -14,13 +14,23 @@ import type { PacketCaptureBuffer } from '../engine/packet-capture.js';
 import type { MockManager } from '../mock/mock-manager.js';
 import { isSafeRegexPattern } from '../mock/stub-engine.js';
 import { prepareSmsSegments } from '../protocols/codec-helper.js';
+import type { HttpV3CallbackReceiver } from '../protocols/http-v3/callback-receiver.js';
+import {
+  diagnoseHttpV3Channel,
+  HttpV3Client,
+  testHttpV3Idempotency,
+} from '../protocols/http-v3/client.js';
+import { listHttpV3ErrorCodes } from '../protocols/http-v3/codec.js';
 import {
   exportRunAsCsv,
   exportRunAsHtml,
   exportRunAsJson,
 } from './report-exporter.js';
 
-const ProtocolSchema = z.enum(['cmpp2', 'cmpp3', 'sgip12', 'smgp3', 'smpp34', 'http_gw']);
+const ProtocolSchema = z.enum(['cmpp2', 'cmpp3', 'sgip12', 'smgp3', 'smpp34', 'http_gw', 'http_v3']);
+const HttpV3SendModeSchema = z.enum(['personality', 'template']);
+const HttpV3SignFormatSchema = z.enum(['hex', 'hex_upper', 'base64']);
+const HttpV3TimestampFormatSchema = z.enum(['ms13', 'dt14']);
 const EncodingSchema = z.enum(['auto', 'ucs2', 'gbk', 'gb18030', 'ascii']);
 const UdhSchema = z.enum(['6byte', '7byte']);
 
@@ -99,6 +109,20 @@ const ChannelSchema = z.object({
   smppSystemType: z.string().max(16).optional(),
   httpSendPath: z.string().max(200).optional(),
   httpCallbackUrl: z.string().max(500).optional(),
+  httpMoCallbackUrl: z.string().max(500).optional(),
+  httpCallbackHost: z.string().max(128).optional(),
+  httpCallbackPort: z.number().int().min(0).max(65535).optional(),
+  httpV3SendMode: HttpV3SendModeSchema.optional(),
+  httpV3TemplateCode: z.string().max(128).optional(),
+  httpV3SignName: z.string().max(64).optional(),
+  httpV3TemplateParamKey: z.string().max(64).optional(),
+  httpV3SignFormat: HttpV3SignFormatSchema.optional(),
+  httpBasePath: z.string().max(200).optional(),
+  httpAllowInsecureTls: z.boolean().optional(),
+  httpV3StrictHeaders: z.boolean().optional(),
+  httpV3NoSplitLongSms: z.boolean().optional(),
+  httpV3TimestampFormat: HttpV3TimestampFormatSchema.optional(),
+  httpV3BizProperties: z.string().max(256).optional(),
   windowSize: z.number().int().min(1).max(2048).default(32),
   connections: z.number().int().min(1).max(200).default(2),
   enabled: z.boolean().default(true),
@@ -182,14 +206,17 @@ const LoadTestSchema = z.object({
         templateId: z.string(),
         weight: z.number().min(1).default(1),
         customContent: z.string().max(16000).optional(),
+        category: z.enum(['batch', 'notify', 'otp', 'other']).optional(),
+        batchSize: z.number().int().min(1).max(1000).optional(),
+        label: z.string().max(64).optional(),
       })
     )
     .min(1),
   enableReportTracking: z.boolean().default(true),
   drainTimeoutSec: z.number().min(0).max(30).default(3),
   normalizeCrlf: z.boolean().default(false),
-  rateLimitUnit: z.enum(['logical', 'pdu']).default('logical'),
-  batchPhonesPerSubmit: z.number().int().min(1).max(100).default(1),
+  rateLimitUnit: z.enum(['logical', 'pdu', 'sms']).default('logical'),
+  batchPhonesPerSubmit: z.number().int().min(1).max(1000).default(1),
   packetCaptureMode: z.enum(['all', 'sample', 'off']).default('all'),
   packetSampleRate: z.number().int().min(1).max(10000).default(100),
   loadWorkers: z.number().int().min(0).max(16).default(0),
@@ -199,7 +226,9 @@ const LoadTestSchema = z.object({
       minSuccessRatePct: z.number().min(0).max(100).default(95),
       maxP99LatencyMs: z.number().min(0).default(500),
       maxConsecutiveFailures: z.number().int().min(0).default(20),
+      maxPendingReports: z.number().int().min(0).optional(),
       autoStopOnBreach: z.boolean().default(true),
+      autoThrottleOnBreach: z.boolean().default(false),
     })
     .optional(),
   webhookUrl: z
@@ -233,6 +262,7 @@ export function createApiRouter(deps: {
   packetCapture: PacketCaptureBuffer;
   loadRunner: LoadRunner;
   channelPool?: ChannelPoolManager;
+  httpV3CallbackReceiver?: HttpV3CallbackReceiver;
   version?: string;
   mode?: 'full' | 'stub';
   authToken?: string;
@@ -881,6 +911,10 @@ export function createApiRouter(deps: {
     sgipCallbackHost: z.string().optional(),
     sgipCallbackPort: z.number().int().min(0).max(65535).optional(),
     sgipCallbackPoolSize: z.number().int().min(1).max(16).optional(),
+    httpReportCallbackUrl: z.string().max(500).optional(),
+    httpMoCallbackUrl: z.string().max(500).optional(),
+    httpV3SignFormat: HttpV3SignFormatSchema.optional(),
+    httpV3StrictTimestamp: z.boolean().optional(),
     maxWriteBufferBytes: z.number().int().min(0).max(134217728).optional(),
     serverHeartbeatEnabled: z.boolean().optional(),
     serverHeartbeatIntervalMs: z.number().int().min(3000).max(300000).optional(),
@@ -941,6 +975,10 @@ export function createApiRouter(deps: {
       sgipCallbackHost: z.string().optional(),
       sgipCallbackPort: z.number().int().min(0).max(65535).optional(),
       sgipCallbackPoolSize: z.number().int().min(1).max(16).optional(),
+      httpReportCallbackUrl: z.string().max(500).optional(),
+      httpMoCallbackUrl: z.string().max(500).optional(),
+      httpV3SignFormat: HttpV3SignFormatSchema.optional(),
+      httpV3StrictTimestamp: z.boolean().optional(),
       maxWriteBufferBytes: z.number().int().min(0).max(134217728).optional(),
       serverHeartbeatEnabled: z.boolean().optional(),
       serverHeartbeatIntervalMs: z.number().int().min(3000).max(300000).optional(),
@@ -1012,6 +1050,104 @@ export function createApiRouter(deps: {
   router.post('/stub/instances/:id/reset-stats', (req, res) => {
     deps.mockManager.resetStats(req.params.id);
     res.json({ ok: true });
+  });
+
+  // One-click self-test pair for HTTP V3 (creates & starts stub + matching client channel idempotently)
+  router.post('/stub/presets/http-v3-pair', async (req, res) => {
+    const schema = z.object({
+      port: z.number().int().min(1).max(65535).default(8089),
+      appKey: z.string().min(1).max(64).default('100001'),
+      appSecret: z.string().min(1).max(64).default('mock-secret'),
+      sendMode: HttpV3SendModeSchema.default('personality'),
+      signFormat: HttpV3SignFormatSchema.default('hex'),
+    });
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.flatten() });
+      return;
+    }
+    try {
+      const { port, appKey, appSecret, sendMode, signFormat } = parsed.data;
+      const stubId = 'mock-http-v3';
+      let stub = deps.mockManager.getStatuses().find((s) => s.id === stubId);
+      let stubCreated = false;
+      if (!stub) {
+        stub = await deps.mockManager.createInstance({
+          id: stubId,
+          protocol: 'http_v3',
+          name: '新短信平台 HTTP V3 挡板',
+          host: '0.0.0.0',
+          port,
+          enabled: true,
+          authMode: 'permissive',
+          defaultSecret: appSecret,
+          performanceMode: false,
+          submitDelayMs: 5,
+          submitDelayJitterMs: 0,
+          slowResponseRate: 0,
+          slowResponseDelayMs: 0,
+          submitFailRate: 0,
+          reportDelayMs: 50,
+          reportFailRate: 0,
+          reportErrorStat: 'UNDELIV',
+          maxTps: 0,
+          httpV3SignFormat: signFormat,
+          httpV3StrictTimestamp: true,
+        });
+        stubCreated = true;
+      } else if (!stub.running) {
+        stub = await deps.mockManager.startInstance(stubId);
+      }
+
+      const channelId = 'ch-mock-http-v3';
+      let channel = deps.db.getChannel(channelId);
+      let channelCreated = false;
+      if (!channel) {
+        channel = deps.db.upsertChannel({
+          id: channelId,
+          name: '本机 HTTP V3 自测通道',
+          protocol: 'http_v3',
+          host: '127.0.0.1',
+          port: stub.port,
+          account: appKey,
+          password: appSecret,
+          spId: '10690000',
+          serviceId: 'SMSV3',
+          nodeId: 3000000001,
+          sgipCallbackHost: '127.0.0.1',
+          sgipCallbackPort: 0,
+          windowSize: 64,
+          connections: 4,
+          enabled: true,
+          keepConnected: false,
+          heartbeatIntervalMs: 15000,
+          reconnectEnabled: true,
+          isBuiltinMock: false,
+          autoPrefix86: false,
+          extCode: '',
+          httpV3SendMode: sendMode,
+          httpV3TemplateCode: 'SMS_test',
+          httpV3TemplateParamKey: 'custmized',
+          httpV3SignFormat: signFormat,
+        });
+        channelCreated = true;
+      }
+
+      recordAudit(req, 'stub.preset.http_v3_pair', stubId, {
+        port: stub.port,
+        stubCreated,
+        channelCreated,
+      });
+
+      res.status(stubCreated || channelCreated ? 201 : 200).json({
+        stub,
+        channel,
+        stubCreated,
+        channelCreated,
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
   });
 
   // Session-level Ops & Chaos Injection
@@ -2104,6 +2240,201 @@ export function createApiRouter(deps: {
   router.delete('/packets', (_req, res) => {
     deps.packetCapture.clear();
     res.json({ ok: true });
+  });
+
+  // =========================================================================
+  // HTTP V3 Integration Workbench (Diagnostics, Templates, Idempotency, Callback Receiver)
+  // =========================================================================
+  router.get('/http-v3/error-codes', (_req, res) => {
+    res.json(listHttpV3ErrorCodes());
+  });
+
+  router.post('/http-v3/diagnose', async (req, res) => {
+    const schema = z.object({
+      channelId: z.string().min(1).optional(),
+      host: z.string().min(1).optional(),
+      port: z.number().int().min(1).max(65535).optional(),
+      account: z.string().optional(),
+      password: z.string().optional(),
+      httpBasePath: z.string().max(200).optional(),
+      httpSendPath: z.string().max(200).optional(),
+      httpAllowInsecureTls: z.boolean().optional(),
+      httpV3SendMode: HttpV3SendModeSchema.optional(),
+      httpV3TemplateCode: z.string().max(128).optional(),
+      httpV3SignName: z.string().max(64).optional(),
+      httpV3TemplateParamKey: z.string().max(64).optional(),
+      httpV3SignFormat: HttpV3SignFormatSchema.optional(),
+      httpV3TimestampFormat: HttpV3TimestampFormatSchema.optional(),
+      httpV3BizProperties: z.string().max(256).optional(),
+    });
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.flatten() });
+      return;
+    }
+    const base = parsed.data.channelId ? deps.db.getChannel(parsed.data.channelId) : undefined;
+    if (parsed.data.channelId && !base) {
+      res.status(404).json({ error: '通道不存在' });
+      return;
+    }
+    const targetCfg = {
+      id: base?.id ?? 'http-v3-diag',
+      name: base?.name ?? 'HTTP V3 诊断',
+      protocol: 'http_v3' as const,
+      host: parsed.data.host ?? base?.host ?? '127.0.0.1',
+      port: parsed.data.port ?? base?.port ?? 8089,
+      account: parsed.data.account ?? base?.account ?? '',
+      password: parsed.data.password ?? base?.password ?? '',
+      spId: base?.spId ?? '10690000',
+      serviceId: base?.serviceId ?? 'SMSV3',
+      nodeId: base?.nodeId ?? 3000000001,
+      sgipCallbackHost: base?.sgipCallbackHost ?? '127.0.0.1',
+      sgipCallbackPort: base?.sgipCallbackPort ?? 0,
+      windowSize: base?.windowSize ?? 32,
+      heartbeatIntervalMs: base?.heartbeatIntervalMs ?? 15000,
+      reconnectEnabled: false,
+      isBuiltinMock: false,
+      httpBasePath: parsed.data.httpBasePath ?? base?.httpBasePath,
+      httpSendPath: parsed.data.httpSendPath ?? base?.httpSendPath,
+      httpAllowInsecureTls: parsed.data.httpAllowInsecureTls ?? base?.httpAllowInsecureTls,
+      httpV3SendMode: parsed.data.httpV3SendMode ?? base?.httpV3SendMode,
+      httpV3TemplateCode: parsed.data.httpV3TemplateCode ?? base?.httpV3TemplateCode,
+      httpV3SignName: parsed.data.httpV3SignName ?? base?.httpV3SignName,
+      httpV3TemplateParamKey: parsed.data.httpV3TemplateParamKey ?? base?.httpV3TemplateParamKey,
+      httpV3SignFormat: parsed.data.httpV3SignFormat ?? base?.httpV3SignFormat,
+      httpV3TimestampFormat: parsed.data.httpV3TimestampFormat ?? base?.httpV3TimestampFormat,
+      httpV3BizProperties: parsed.data.httpV3BizProperties ?? base?.httpV3BizProperties,
+    };
+    try {
+      const result = await diagnoseHttpV3Channel(targetCfg);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  router.post('/http-v3/channels/:id/templates', async (req, res) => {
+    const ch = deps.db.getChannel(req.params.id);
+    if (!ch || ch.protocol !== 'http_v3') {
+      res.status(404).json({ error: '未找到对应的 HTTP V3 通道' });
+      return;
+    }
+    const pageNum = Math.max(1, Number(req.body?.pageNum ?? 1) || 1);
+    const pageSize = Math.min(100, Math.max(1, Number(req.body?.pageSize ?? 20) || 20));
+    const client = new HttpV3Client(ch);
+    try {
+      const result = await client.queryTemplates(pageNum, pageSize);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    } finally {
+      await client.disconnect().catch(() => {});
+    }
+  });
+
+  router.post('/http-v3/channels/:id/templates/:code', async (req, res) => {
+    const ch = deps.db.getChannel(req.params.id);
+    if (!ch || ch.protocol !== 'http_v3') {
+      res.status(404).json({ error: '未找到对应的 HTTP V3 通道' });
+      return;
+    }
+    const client = new HttpV3Client(ch);
+    try {
+      const result = await client.queryTemplateByCode(req.params.code);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    } finally {
+      await client.disconnect().catch(() => {});
+    }
+  });
+
+  router.post('/http-v3/channels/:id/idempotency-test', async (req, res) => {
+    const ch = deps.db.getChannel(req.params.id);
+    if (!ch || ch.protocol !== 'http_v3') {
+      res.status(404).json({ error: '未找到对应的 HTTP V3 通道' });
+      return;
+    }
+    const schema = z.object({
+      phone: z.string().min(6).max(20).default('13800138000'),
+      content: z.string().min(1).max(1000).default('【SMS-Lab】HTTP V3 幂等与透传联调测试'),
+      requestId: z.string().max(64).optional(),
+      bizProperties: z.string().max(256).optional(),
+      timer: z.string().max(32).optional(),
+    });
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.flatten() });
+      return;
+    }
+    try {
+      const cbStatus = deps.httpV3CallbackReceiver?.getStatus();
+      const reportCallbackUrl =
+        ch.httpCallbackUrl || (cbStatus?.running ? cbStatus.reportUrl : undefined);
+      const result = await testHttpV3Idempotency(ch, {
+        ...parsed.data,
+        reportCallbackUrl,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  router.get('/http-v3/callback-receiver', (_req, res) => {
+    if (!deps.httpV3CallbackReceiver) {
+      res.status(503).json({ error: '回调接收服务不可用' });
+      return;
+    }
+    res.json(deps.httpV3CallbackReceiver.getStatus());
+  });
+
+  router.post('/http-v3/callback-receiver/start', async (req, res) => {
+    if (!deps.httpV3CallbackReceiver) {
+      res.status(503).json({ error: '回调接收服务不可用' });
+      return;
+    }
+    const schema = z.object({
+      listenHost: z.string().min(1).max(128).default('0.0.0.0'),
+      listenPort: z.number().int().min(0).max(65535).default(9090),
+      publicHost: z.string().max(200).optional(),
+      verifySign: z.boolean().default(false),
+      appKey: z.string().max(128).optional(),
+      appSecret: z.string().max(128).optional(),
+      strictTimestamp: z.boolean().default(true),
+    });
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.flatten() });
+      return;
+    }
+    try {
+      const status = await deps.httpV3CallbackReceiver.start(parsed.data);
+      recordAudit(req, 'http_v3.callback_receiver.start', `${status.config.listenHost}:${status.actualPort}`, {
+        verifySign: status.config.verifySign,
+      });
+      res.json(status);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  router.post('/http-v3/callback-receiver/stop', async (req, res) => {
+    if (!deps.httpV3CallbackReceiver) {
+      res.status(503).json({ error: '回调接收服务不可用' });
+      return;
+    }
+    const status = await deps.httpV3CallbackReceiver.stop();
+    recordAudit(req, 'http_v3.callback_receiver.stop', 'receiver', {});
+    res.json(status);
+  });
+
+  router.post('/http-v3/callback-receiver/reset', (_req, res) => {
+    if (!deps.httpV3CallbackReceiver) {
+      res.status(503).json({ error: '回调接收服务不可用' });
+      return;
+    }
+    res.json(deps.httpV3CallbackReceiver.resetStats());
   });
 
   router.use((_req, res) => {

@@ -23,6 +23,7 @@ import {
   YAxis,
 } from 'recharts';
 import { api, downloadAuthenticated } from '../api/client.ts';
+import { PerformanceAnalysisPanel } from '../components/PerformanceAnalysisPanel.tsx';
 import { ProtocolBadge, RunStatusBadge } from '../components/StatusBadge.tsx';
 import { StubTraceabilityPanel } from '../components/StubTraceabilityPanel.tsx';
 import {
@@ -125,7 +126,14 @@ export function ReportsPage({
   const [runs, setRuns] = useState<TestRunRecord[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [compareIds, setCompareIds] = useState<string[]>([]);
+  const [armDeleteId, setArmDeleteId] = useState<string | null>(null);
   const [replayWindowSec, setReplayWindowSec] = useState<TimeWindowSec>(0);
+
+  useEffect(() => {
+    if (!armDeleteId) return;
+    const t = window.setTimeout(() => setArmDeleteId(null), 3500);
+    return () => window.clearTimeout(t);
+  }, [armDeleteId]);
   const [detail, setDetail] = useState<{
     run: TestRunRecord;
     snapshots: MetricsSnapshot[];
@@ -235,9 +243,9 @@ export function ReportsPage({
   );
 
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-[10px] border border-line bg-panel px-4 py-3 shadow-panel">
-        <div className="flex items-center gap-1 rounded-[6px] border border-line bg-well p-1 text-xs">
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-[12px] border border-line bg-panel px-5 py-3 shadow-panel">
+        <div className="flex items-center gap-1 rounded-[6px] border border-line bg-well p-0.5 text-xs">
           <button
             type="button"
             onClick={() => setReportDomain('loadtest')}
@@ -265,7 +273,7 @@ export function ReportsPage({
         </div>
         <span className="text-xs text-ink-3">
           {reportDomain === 'loadtest'
-            ? '回放历史压测曲线、对比双报告指标、导出 JSON/CSV 报告'
+            ? '回放历史压测曲线、对比双报告指标、导出 JSON/CSV/HTML 报告'
             : '查询 SQLite 持久留存的挡板归档快照、MT/MO 短信明细与客户会话审计事件'}
         </span>
       </div>
@@ -273,16 +281,16 @@ export function ReportsPage({
       {reportDomain === 'stub' ? (
         <StubTraceabilityPanel />
       ) : (
-        <div className="grid grid-cols-1 items-start gap-5 lg:grid-cols-[340px_minmax(0,1fr)]">
-      {/* Left Master List */}
-      <aside className="overflow-hidden rounded-[10px] border border-line bg-panel shadow-panel">
-        <div className="flex items-center justify-between border-b border-line px-4 py-3">
+        <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-[332px_minmax(0,1fr)]">
+      {/* Left Sticky Master List */}
+      <aside className="flex flex-col overflow-hidden rounded-[12px] border border-line bg-panel shadow-panel lg:sticky lg:top-20 lg:max-h-[calc(100vh-104px)]">
+        <div className="flex shrink-0 items-center justify-between border-b border-line px-4 py-3.5">
           <div className="flex items-center gap-2">
             <h1 className="text-sm font-semibold text-ink">
               历史压测记录 ({runs.length})
             </h1>
             {compareIds.length > 0 && (
-              <span className="rounded-[4px] bg-brand/12 px-1.5 py-0.5 font-mono text-[11px] font-medium text-brand">
+              <span className="rounded-[4px] bg-brand/12 px-1.5 py-0.5 text-[11px] font-medium text-brand tabular-nums">
                 对比 {compareIds.length}/2
               </span>
             )}
@@ -290,13 +298,13 @@ export function ReportsPage({
           <button
             onClick={loadRuns}
             title="刷新列表"
-            className="rounded-[5px] p-1 text-ink-2 hover:bg-well hover:text-ink"
+            className="rounded-[5px] p-1 text-ink-2 transition-colors hover:bg-well hover:text-ink"
           >
             <RefreshCw className="h-3.5 w-3.5" />
           </button>
         </div>
 
-        <div className="max-h-[680px] divide-y divide-line overflow-y-auto">
+        <div className="flex-1 divide-y divide-line overflow-y-auto">
           {runs.length === 0 ? (
             <div className="px-4 py-12 text-center text-xs text-ink-3">
               暂无历史压测报告
@@ -310,34 +318,43 @@ export function ReportsPage({
                   key={r.id}
                   onClick={() => setSelectedId(r.id)}
                   className={`cursor-pointer px-4 py-3 transition-colors ${
-                    active ? 'bg-brand/10' : 'hover:bg-hover'
+                    active ? 'bg-brand/10 border-l-2 border-l-brand' : 'hover:bg-hover'
                   }`}
                 >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex min-w-0 flex-1 items-center gap-2">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex min-w-0 flex-1 items-start gap-2">
                       <input
                         type="checkbox"
                         checked={checkedCompare}
                         onClick={(e) => e.stopPropagation()}
                         onChange={() => toggleCompare(r.id)}
                         title="勾选加入双报告对比"
-                        className="h-3.5 w-3.5 shrink-0 accent-brand"
+                        className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-brand"
                       />
-                      <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-ink">
+                      <span className="line-clamp-2 min-w-0 flex-1 text-[13px] font-medium leading-snug text-ink">
                         {r.name}
                       </span>
                     </div>
-                    <div className="flex shrink-0 items-center gap-1.5">
+                    <div className="flex shrink-0 items-center gap-1">
                       <RunStatusBadge status={r.status} />
                       <button
                         onClick={(e) => {
                           e.stopPropagation();
-                          handleDelete(r.id, r.name);
+                          if (armDeleteId !== r.id) {
+                            setArmDeleteId(r.id);
+                            return;
+                          }
+                          setArmDeleteId(null);
+                          void handleDelete(r.id, r.name);
                         }}
-                        title="删除报告"
-                        className="rounded-[4px] p-1 text-ink-3 hover:bg-danger/10 hover:text-danger"
+                        title={armDeleteId === r.id ? '再次点击确认删除报告' : '删除报告'}
+                        className={`rounded-[4px] transition-colors ${
+                          armDeleteId === r.id
+                            ? 'bg-danger px-1.5 py-0.5 text-[11px] font-medium text-white'
+                            : 'p-1 text-ink-3 hover:bg-danger/10 hover:text-danger'
+                        }`}
                       >
-                        <Trash2 className="h-3.5 w-3.5" />
+                        {armDeleteId === r.id ? '确认?' : <Trash2 className="h-3.5 w-3.5" />}
                       </button>
                     </div>
                   </div>
@@ -346,8 +363,8 @@ export function ReportsPage({
                     {new Date(r.startedAt).toLocaleString('zh-CN')}
                   </div>
 
-                  <div className="mt-2 flex items-center justify-between pl-5.5 text-xs text-ink-2 tabular-nums">
-                    <span>{r.summary?.totalPduSent ?? 0} PDU</span>
+                  <div className="mt-1.5 flex items-center justify-between pl-5.5 text-xs text-ink-2 tabular-nums">
+                    <span>{(r.summary?.totalPduSent ?? 0).toLocaleString()} PDU</span>
                     <span className="font-medium text-ok">
                       成功率 {r.summary?.submitSuccessRate ?? 100}%
                     </span>
@@ -517,17 +534,17 @@ export function ReportsPage({
           </div>
         ) : (
           <>
-            {/* Top Bar + Exports */}
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-[10px] border border-line bg-panel px-5 py-4 shadow-panel">
-              <div>
+            {/* Top Bar + Exports (Clean Single-Row Desktop Alignment) */}
+            <div className="flex flex-col gap-3 rounded-[12px] border border-line bg-panel px-5 py-4 shadow-panel xl:flex-row xl:items-center xl:justify-between">
+              <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-center gap-2.5">
-                  <h2 className="text-base font-semibold text-ink">
+                  <h2 className="truncate text-[15px] font-semibold text-ink">
                     {detail.run.name}
                   </h2>
                   <RunStatusBadge status={detail.run.status} />
                   {summary?.sla?.enabled && (
                     <span
-                      className={`inline-flex items-center gap-1 rounded-[4px] border px-2 py-0.5 text-[11px] font-medium ${
+                      className={`inline-flex items-center gap-1 rounded-[5px] border px-2 py-0.5 text-xs font-medium ${
                         summary.sla.breached
                           ? 'border-danger/35 bg-danger/10 text-danger'
                           : 'border-ok/35 bg-ok/10 text-ok'
@@ -542,47 +559,49 @@ export function ReportsPage({
                     </span>
                   )}
                 </div>
-                <div className="mt-1 flex flex-wrap gap-4 font-mono text-xs text-ink-3 tabular-nums">
-                  <span>ID {detail.run.id}</span>
+                <div className="mt-1 flex flex-wrap gap-x-4 gap-y-0.5 text-xs text-ink-3 tabular-nums">
+                  <span className="font-mono">ID {detail.run.id}</span>
                   <span>采样 {detail.snapshots.length} 点</span>
                   <span>{new Date(detail.run.startedAt).toLocaleString('zh-CN')}</span>
                 </div>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2">
+              <div className="flex shrink-0 flex-wrap items-center gap-2">
                 {onRerunConfig && (
                   <button
                     type="button"
                     onClick={() => onRerunConfig(detail.run.config)}
-                    className="inline-flex h-8 items-center gap-1.5 rounded-[5px] border border-brand/40 bg-brand/10 px-3 text-xs font-medium text-brand hover:bg-brand/15"
+                    className="inline-flex h-8 items-center gap-1.5 rounded-[6px] border border-brand/40 bg-brand/10 px-3 text-xs font-medium text-brand transition-colors hover:bg-brand/15"
                   >
                     <RotateCcw className="h-3.5 w-3.5" />
                     <span>以此配置复压</span>
                   </button>
                 )}
-                {(['json', 'csv', 'html'] as const).map((fmt) => {
-                  const exportUrl = api.getRunExportUrl(detail.run.id, fmt);
-                  return (
-                    <a
-                      key={fmt}
-                      href={exportUrl}
-                      download
-                      onClick={(e) => {
-                        e.preventDefault();
-                        downloadAuthenticated(
-                          exportUrl,
-                          `sms-lab-report-${detail.run.id}.${fmt}`
-                        ).catch((err) =>
-                          pushToast('error', err instanceof Error ? err.message : String(err))
-                        );
-                      }}
-                      className="inline-flex h-8 items-center gap-1.5 rounded-[5px] border border-line-strong bg-bench px-3 text-xs font-medium uppercase text-ink hover:border-brand hover:bg-panel hover:text-brand"
-                    >
-                      <Download className="h-3.5 w-3.5" />
-                      <span>导出 {fmt}</span>
-                    </a>
-                  );
-                })}
+                <div className="inline-flex h-8 divide-x divide-line overflow-hidden rounded-[6px] border border-line-strong bg-bench">
+                  {(['json', 'csv', 'html'] as const).map((fmt) => {
+                    const exportUrl = api.getRunExportUrl(detail.run.id, fmt);
+                    return (
+                      <a
+                        key={fmt}
+                        href={exportUrl}
+                        download
+                        onClick={(e) => {
+                          e.preventDefault();
+                          downloadAuthenticated(
+                            exportUrl,
+                            `sms-lab-report-${detail.run.id}.${fmt}`
+                          ).catch((err) =>
+                            pushToast('error', err instanceof Error ? err.message : String(err))
+                          );
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 text-xs font-medium uppercase text-ink transition-colors hover:bg-panel hover:text-brand"
+                      >
+                        <Download className="h-3 w-3" />
+                        <span>导出 {fmt}</span>
+                      </a>
+                    );
+                  })}
+                </div>
               </div>
             </div>
 
@@ -653,6 +672,7 @@ export function ReportsPage({
                       tickFormatter={(v) => formatElapsedAxis(Number(v), useClockAxis)}
                       stroke="var(--scope-axis)"
                       fontSize={11}
+                      minTickGap={32}
                     />
                     <YAxis stroke="var(--scope-axis)" fontSize={11} />
                     <Tooltip
@@ -700,6 +720,13 @@ export function ReportsPage({
                 )}
               </div>
             </div>
+
+            {/* Deep Performance Analytics (Throughput, Success/Failure & Latency Distribution) */}
+            <PerformanceAnalysisPanel
+              snapshot={summary ?? null}
+              snapshots={windowedSnapshots}
+              live={false}
+            />
 
             {/* Per-Channel Summary + Error Code Breakdown */}
             <div className="grid grid-cols-1 gap-5 xl:grid-cols-[1.7fr_1fr]">

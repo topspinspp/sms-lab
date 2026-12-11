@@ -11,6 +11,10 @@ export interface SubmitSegmentInput {
   pkNumber: number;
   payloadBytes: Uint8Array;
   linkId?: string;
+  rawText?: string; // Optional full unsplit UTF-8 text (e.g. HTTP V3 <=1000-char single-request send)
+  customRequestId?: string; // Optional explicit requestId (e.g. idempotency replay test)
+  timer?: string; // Optional scheduled time yyyy-MM-dd HH:mm:ss
+  bizProperties?: string; // Optional passthrough bizProperties
 }
 
 export function normalizeDestPhone(phone: string, autoPrefix86?: boolean): string {
@@ -33,17 +37,21 @@ export interface SubmitAck {
   result: number;
   resultMessage: string;
   latencyMs: number;
+  returnedSmsCount?: number; // Actual smsId count returned in customerResults (for 100% phone return check)
 }
 
 export interface DeliveryReportEvent {
   protocol: ProtocolType;
   channelId: string;
   msgId: string;
+  smsId?: string; // Per-recipient smsId (for deduplication & duplicate-push rate)
   destPhone: string;
   srcId: string;
   stat: string;
   errCode: number;
   isDelivered: boolean;
+  isDuplicate?: boolean;
+  cost?: number; // Billing units from HTTP V3 callback `cost` field
   submitTime?: string;
   doneTime?: string;
 }

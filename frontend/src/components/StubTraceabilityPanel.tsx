@@ -349,7 +349,7 @@ export function StubTraceabilityPanel() {
   return (
     <div className="space-y-4">
       {/* Sub-navigation & Storage Quick Summary */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-[10px] border border-line bg-panel px-4 py-3 shadow-panel">
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-[12px] border border-line bg-panel px-5 py-3 shadow-panel">
         <div className="flex flex-wrap items-center gap-1 rounded-[6px] border border-line bg-well p-1 text-xs">
           {(
             [
@@ -401,34 +401,34 @@ export function StubTraceabilityPanel() {
       {subTab === 'archives' && (
         <div className="space-y-4">
           {/* Manual archive creator bar */}
-          <div className="flex flex-wrap items-center gap-2 rounded-[10px] border border-line bg-panel p-4 shadow-panel text-xs">
+          <div className="flex flex-wrap items-center gap-2 rounded-[12px] border border-line bg-panel p-4 text-xs shadow-panel">
             <input
               value={archiveName}
               onChange={(e) => setArchiveName(e.target.value)}
               placeholder="归档名称（留空默认按当前时间命名，例如：XX客户联调验收留存）"
-              className="h-8 min-w-[240px] flex-1 rounded-[5px] border border-line-strong bg-bench px-2.5 text-ink"
+              className="h-8 min-w-[240px] flex-1 rounded-[6px] border border-line-strong bg-bench px-2.5 text-ink focus:border-brand focus:bg-panel focus:outline-none"
             />
             <input
               value={archiveNote}
               onChange={(e) => setArchiveNote(e.target.value)}
               placeholder="备注说明（可选：客户名称、测试场景、结论）"
-              className="h-8 min-w-[200px] flex-1 rounded-[5px] border border-line-strong bg-bench px-2.5 text-ink"
+              className="h-8 min-w-[200px] flex-1 rounded-[6px] border border-line-strong bg-bench px-2.5 text-ink focus:border-brand focus:bg-panel focus:outline-none"
             />
             <button
               type="button"
               disabled={archiving}
               onClick={handleCreateArchive}
-              className="inline-flex h-8 items-center gap-1.5 rounded-[5px] bg-brand px-3.5 font-semibold text-white hover:bg-brand-hover disabled:opacity-50"
+              className="inline-flex h-8 items-center gap-1.5 rounded-[6px] bg-brand px-3.5 font-semibold text-white transition-colors hover:bg-brand-hover disabled:opacity-50"
             >
               <Archive className="h-3.5 w-3.5" />
               <span>{archiving ? '归档中...' : '立即归档当前统计'}</span>
             </button>
           </div>
 
-          <div className="grid grid-cols-1 items-start gap-5 lg:grid-cols-[340px_minmax(0,1fr)]">
-            {/* Left Archive List */}
-            <aside className="overflow-hidden rounded-[10px] border border-line bg-panel shadow-panel">
-              <div className="flex items-center justify-between border-b border-line px-4 py-3">
+          <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-[332px_minmax(0,1fr)]">
+            {/* Left Sticky Archive List */}
+            <aside className="flex flex-col overflow-hidden rounded-[12px] border border-line bg-panel shadow-panel lg:sticky lg:top-20 lg:max-h-[calc(100vh-104px)]">
+              <div className="flex shrink-0 items-center justify-between border-b border-line px-4 py-3.5">
                 <h2 className="text-sm font-semibold text-ink">
                   挡板历史归档 ({archives.length})
                 </h2>
@@ -436,12 +436,12 @@ export function StubTraceabilityPanel() {
                   type="button"
                   onClick={() => void loadArchives()}
                   title="刷新归档列表"
-                  className="rounded-[5px] p-1 text-ink-2 hover:bg-well hover:text-ink"
+                  className="rounded-[5px] p-1 text-ink-2 transition-colors hover:bg-well hover:text-ink"
                 >
                   <RefreshCw className="h-3.5 w-3.5" />
                 </button>
               </div>
-              <div className="max-h-[620px] divide-y divide-line overflow-y-auto">
+              <div className="flex-1 divide-y divide-line overflow-y-auto">
                 {archives.length === 0 ? (
                   <div className="px-4 py-12 text-center text-xs text-ink-3">
                     暂无挡板归档快照。可点击上方「立即归档当前统计」，或在清零统计 / 停机时自动留存。
@@ -455,11 +455,11 @@ export function StubTraceabilityPanel() {
                         key={a.id}
                         onClick={() => setSelectedArchiveId(a.id)}
                         className={`cursor-pointer px-4 py-3 transition-colors ${
-                          active ? 'bg-brand/10' : 'hover:bg-hover'
+                          active ? 'border-l-2 border-l-brand bg-brand/10' : 'hover:bg-hover'
                         }`}
                       >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-ink">
+                        <div className="flex items-start justify-between gap-2">
+                          <span className="line-clamp-2 min-w-0 flex-1 text-[13px] font-medium leading-snug text-ink">
                             {a.name}
                           </span>
                           <div className="flex shrink-0 items-center gap-1.5">
@@ -572,7 +572,13 @@ export function StubTraceabilityPanel() {
                           <ResponsiveContainer width="100%" height="100%">
                             <AreaChart data={archiveDetail.snapshot.history}>
                               <CartesianGrid strokeDasharray="3 3" stroke="var(--scope-grid)" />
-                              <XAxis dataKey="timeLabel" tick={{ fill: 'var(--scope-axis)', fontSize: 11 }} stroke="var(--scope-axis-line)" />
+                              <XAxis
+                                dataKey="timeLabel"
+                                tick={{ fill: 'var(--scope-axis)', fontSize: 11 }}
+                                stroke="var(--scope-axis-line)"
+                                minTickGap={36}
+                                interval="preserveStartEnd"
+                              />
                               <YAxis tick={{ fill: 'var(--scope-axis)', fontSize: 11 }} stroke="var(--scope-axis-line)" />
                               <Tooltip
                                 contentStyle={{
@@ -622,7 +628,13 @@ export function StubTraceabilityPanel() {
                           <ResponsiveContainer width="100%" height="100%">
                             <AreaChart data={archiveDetail.snapshot.history}>
                               <CartesianGrid strokeDasharray="3 3" stroke="var(--scope-grid)" />
-                              <XAxis dataKey="timeLabel" tick={{ fill: 'var(--scope-axis)', fontSize: 11 }} stroke="var(--scope-axis-line)" />
+                              <XAxis
+                                dataKey="timeLabel"
+                                tick={{ fill: 'var(--scope-axis)', fontSize: 11 }}
+                                stroke="var(--scope-axis-line)"
+                                minTickGap={36}
+                                interval="preserveStartEnd"
+                              />
                               <YAxis tick={{ fill: 'var(--scope-axis)', fontSize: 11 }} stroke="var(--scope-axis-line)" unit="ms" />
                               <Tooltip
                                 contentStyle={{
@@ -812,6 +824,7 @@ export function StubTraceabilityPanel() {
                 <option value="smgp3">SMGP 3.0</option>
                 <option value="smpp34">SMPP 3.4</option>
                 <option value="http_gw">HTTP 网关</option>
+                <option value="http_v3">HTTP V3 (新短信平台)</option>
               </select>
 
               {msgKind === 'mo' && (
@@ -1082,6 +1095,7 @@ export function StubTraceabilityPanel() {
                 <option value="smgp3">SMGP 3.0</option>
                 <option value="smpp34">SMPP 3.4</option>
                 <option value="http_gw">HTTP 网关</option>
+                <option value="http_v3">HTTP V3 (新短信平台)</option>
               </select>
 
               <input

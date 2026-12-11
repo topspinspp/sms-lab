@@ -39,6 +39,7 @@ import { createSmsClient } from '../protocols/inspector.js';
 import type {
   LoadWorkerChannelShard,
   LoadWorkerInitData,
+  LoadWorkerScenarioInput,
   WorkerMetricsDelta,
 } from './load-worker.js';
 import { MetricsCollector } from './metrics.js';
@@ -421,13 +422,15 @@ class SingleLoadRunner {
     }
 
     const allTemplates = this.deps.db.listTemplates();
-    const scenarios = (config.scenarios ?? [])
+    const scenarios: LoadWorkerScenarioInput[] = (config.scenarios ?? [])
       .map((s) => ({
         weight: Math.max(1, s.weight || 1),
         content:
           s.customContent ||
           allTemplates.find((t: SmsTemplate) => t.id === s.templateId)?.content ||
           '',
+        category: s.category,
+        batchSize: s.batchSize,
       }))
       .filter((s) => s.content.length > 0);
 
@@ -513,7 +516,13 @@ class SingleLoadRunner {
               rpt.msgId,
               rpt.isDelivered,
               rpt.stat,
-              rpt.destPhone
+              rpt.destPhone,
+              {
+                isDuplicate: rpt.isDuplicate,
+                cost: rpt.cost,
+                submitTime: rpt.submitTime,
+                doneTime: rpt.doneTime,
+              }
             );
           }
         : undefined;
@@ -713,8 +722,14 @@ class SingleLoadRunner {
 
     for (const ch of channels) {
       const chConns = this.resolveChannelConnections(ch, config);
-      if (ch.protocol === 'sgip12') {
-        const cbKey = `${ch.sgipCallbackHost || '0.0.0.0'}:${ch.sgipCallbackPort || 8802}`;
+      const hasFixedCallbackPort =
+        ch.protocol === 'sgip12' ||
+        (ch.protocol === 'http_v3' && Number(ch.httpCallbackPort ?? 0) > 0);
+      if (hasFixedCallbackPort) {
+        const cbKey =
+          ch.protocol === 'sgip12'
+            ? `sgip:${ch.sgipCallbackHost || '0.0.0.0'}:${ch.sgipCallbackPort || 8802}`
+            : `v3:${ch.httpCallbackHost || '127.0.0.1'}:${ch.httpCallbackPort}`;
         let targetBucket = sgipPortToBucket.get(cbKey);
         if (targetBucket === undefined) {
           // Pick the lightest bucket so far
@@ -835,7 +850,7 @@ class SingleLoadRunner {
     config: LoadTestConfig;
     metrics: MetricsCollector;
     rateLimiter: DynamicRateLimiter;
-    scenarios: Array<{ weight: number; content: string }>;
+    scenarios: LoadWorkerScenarioInput[];
     workerPlan: Array<{
       shards: LoadWorkerChannelShard[];
       weight: number;
@@ -1027,17 +1042,31 @@ class SingleLoadRunner {
     const stopProbe = this.startCorrectnessProbe(config, selectedChannels);
 
     this.activeLoopPromise = (async () => {
+      let lastSlaThrottleAtMs = 0;
       const snapshotTimer = setInterval(() => {
         const elapsed = performance.now() - startMs;
-        const snap = this.attachProbeStats(
-          metrics.snapshot(rateLimiter.getTargetQps(elapsed), true)
-        );
-        if (snap.sla?.breached && config.sla?.autoStopOnBreach && !this.stopRequested) {
-          metrics.markCircuitBroken();
-          snap.sla.circuitBroken = true;
-          this.stopRequested = true;
-          for (const h of handles) {
-            h.worker.postMessage({ type: 'stop' });
+        const curQps = rateLimiter.getTargetQps(elapsed);
+        const snap = this.attachProbeStats(metrics.snapshot(curQps, true));
+        if (snap.sla?.breached && !this.stopRequested) {
+          if (config.sla?.autoThrottleOnBreach && !config.sla?.autoStopOnBreach) {
+            const nowMs = Date.now();
+            if (nowMs - lastSlaThrottleAtMs >= 5000 && curQps > 10) {
+              lastSlaThrottleAtMs = nowMs;
+              const nextQps = Math.max(10, Math.floor(curQps * 0.5));
+              try {
+                this.updateRunningQps(nextQps);
+                snap.sla.reasons.push(`触发 SLA 自动降速保护：目标 QPS 已从 ${curQps} 降至 ${nextQps}`);
+              } catch {
+                // ignore
+              }
+            }
+          } else if (config.sla?.autoStopOnBreach) {
+            metrics.markCircuitBroken();
+            snap.sla.circuitBroken = true;
+            this.stopRequested = true;
+            for (const h of handles) {
+              h.worker.postMessage({ type: 'stop' });
+            }
           }
         }
         this.pushActiveSnapshot(snap);
@@ -1123,7 +1152,7 @@ class SingleLoadRunner {
     pools: ActiveChannelPool[];
     metrics: MetricsCollector;
     rateLimiter: DynamicRateLimiter;
-    scenarios: Array<{ weight: number; content: string }>;
+    scenarios: LoadWorkerScenarioInput[];
     selectedChannels: ChannelConfig[];
     borrowedByChannel: Map<string, ISmsClient[]>;
     borrowedClientSet: Set<ISmsClient>;
@@ -1154,6 +1183,8 @@ class SingleLoadRunner {
         ? Math.max(1, config.totalMessages || 1000)
         : Number.POSITIVE_INFINITY;
 
+    const hasHeteroBatch =
+      config.rateLimitUnit === 'sms' || scenarios.some((s) => s.batchSize && s.batchSize > 0);
     const compiledScenarios = scenarios.map((s) => {
       const hasPlaceholders = PLACEHOLDER_RE.test(s.content);
       let precompiled: FastPreparedSms | undefined;
@@ -1169,19 +1200,23 @@ class SingleLoadRunner {
           precompiled = undefined;
         }
       }
+      const effBatch = Math.max(1, s.batchSize ?? config.batchPhonesPerSubmit ?? 1);
       return {
         weight: s.weight,
+        pickWeight: hasHeteroBatch ? s.weight / effBatch : s.weight,
         content: s.content,
+        category: s.category,
+        batchSize: s.batchSize,
         hasPlaceholders,
         precompiled,
       };
     });
-    const totalScenarioWeight = compiledScenarios.reduce((acc, s) => acc + s.weight, 0);
+    const totalScenarioWeight = compiledScenarios.reduce((acc, s) => acc + s.pickWeight, 0);
     const pickScenario = () => {
       if (compiledScenarios.length === 1) return compiledScenarios[0];
       let r = Math.random() * totalScenarioWeight;
       for (const s of compiledScenarios) {
-        r -= s.weight;
+        r -= s.pickWeight;
         if (r <= 0) return s;
       }
       return compiledScenarios[0];
@@ -1251,7 +1286,7 @@ class SingleLoadRunner {
       csvRow?: Record<string, string>
     ): string => {
       const rand6 = String(Math.floor(100000 + Math.random() * 900000));
-      return tpl.replace(/\{([a-zA-Z0-9_]+)\}/g, (match, key: string) => {
+      return tpl.replace(/(?<!\{)\{([a-zA-Z0-9_]+)\}(?!\})/g, (match, key: string) => {
         if (key === 'seq') return String(seq);
         if (key === 'rand6') return rand6;
         if (key === 'time') return getTimeStr();
@@ -1265,6 +1300,7 @@ class SingleLoadRunner {
 
     const stopProbe = this.startCorrectnessProbe(config, selectedChannels);
 
+    let lastSlaThrottleAtMs = 0;
     const snapshotTimer = setInterval(() => {
       for (const p of pools) {
         const activeConns = p.clients.filter((c) => c.isConnected()).length;
@@ -1273,13 +1309,26 @@ class SingleLoadRunner {
         metrics.updateChannelPoolState(p.config.id, activeConns, totalInFlight, totalCap);
       }
       const elapsed = performance.now() - startMs;
-      const snap = this.attachProbeStats(
-        metrics.snapshot(rateLimiter.getTargetQps(elapsed), true)
-      );
-      if (snap.sla?.breached && config.sla?.autoStopOnBreach && !this.stopRequested) {
-        metrics.markCircuitBroken();
-        snap.sla.circuitBroken = true;
-        this.stopRequested = true;
+      const curQps = rateLimiter.getTargetQps(elapsed);
+      const snap = this.attachProbeStats(metrics.snapshot(curQps, true));
+      if (snap.sla?.breached && !this.stopRequested) {
+        if (config.sla?.autoThrottleOnBreach && !config.sla?.autoStopOnBreach) {
+          const nowMs = Date.now();
+          if (nowMs - lastSlaThrottleAtMs >= 5000 && curQps > 10) {
+            lastSlaThrottleAtMs = nowMs;
+            const nextQps = Math.max(10, Math.floor(curQps * 0.5));
+            try {
+              this.updateRunningQps(nextQps);
+              snap.sla.reasons.push(`触发 SLA 自动降速保护：目标 QPS 已从 ${curQps} 降至 ${nextQps}`);
+            } catch {
+              // ignore
+            }
+          }
+        } else if (config.sla?.autoStopOnBreach) {
+          metrics.markCircuitBroken();
+          snap.sla.circuitBroken = true;
+          this.stopRequested = true;
+        }
       }
       this.pushActiveSnapshot(snap);
       this.deps.db.appendRunSnapshot(runRecord.id, snap);
@@ -1319,9 +1368,12 @@ class SingleLoadRunner {
         }
 
         const remainingMsgs = targetTotalMsgs - seqCounter;
-        const dynamicBatch = Math.min(512, Math.max(64, Math.ceil(currentQps / 50)));
+        const dynamicBatch =
+          config.rateLimitUnit === 'sms'
+            ? Math.min(4096, Math.max(512, Math.ceil(currentQps / 15)))
+            : Math.min(512, Math.max(64, Math.ceil(currentQps / 50)));
         const batchMax =
-          config.rateLimitUnit === 'pdu'
+          config.rateLimitUnit === 'pdu' || config.rateLimitUnit === 'sms'
             ? dynamicBatch
             : Math.min(dynamicBatch, remainingMsgs);
         const granted = rateLimiter.tryAcquire(elapsed, batchMax);
@@ -1370,7 +1422,12 @@ class SingleLoadRunner {
               pool.rrIndex = (pool.rrIndex + 1) % clientCount;
             }
 
-            const batchSize = Math.max(1, Math.min(100, config.batchPhonesPerSubmit ?? 1));
+            const scenario = pickScenario();
+            const maxBatch = pool.config.protocol === 'http_v3' ? 1000 : 100;
+            const batchSize = Math.max(
+              1,
+              Math.min(maxBatch, scenario.batchSize ?? config.batchPhonesPerSubmit ?? 1)
+            );
             const primaryCsvRow = pickCsvRow(seqCounter);
             const phones: string[] = [];
             for (let b = 0; b < batchSize; b++) {
@@ -1378,12 +1435,32 @@ class SingleLoadRunner {
               phones.push(nextPhone(seqCounter * batchSize + b, row));
             }
             const primaryPhone = phones[0];
-            const scenario = pickScenario();
             const refNum = refNumGen.next(primaryPhone, config.udhMode);
+            const useV3Unsplit =
+              pool.config.protocol === 'http_v3' && Boolean(pool.config.httpV3NoSplitLongSms);
 
-            let chunks: Array<{ index: number; msgFmt: number; payloadBytes: Uint8Array }>;
+            let chunks: Array<{
+              index: number;
+              msgFmt: number;
+              payloadBytes: Uint8Array;
+              rawText?: string;
+            }>;
             try {
-              if (scenario.precompiled) {
+              if (useV3Unsplit) {
+                const rawText = scenario.hasPlaceholders
+                  ? expandTemplate(scenario.content, seqCounter, primaryPhone, primaryCsvRow)
+                  : scenario.content;
+                if (rawText.length <= 1000) {
+                  chunks = [{ index: 1, msgFmt: 8, payloadBytes: new Uint8Array(0), rawText }];
+                } else {
+                  chunks = prepareSmsSegmentsFast(rawText, {
+                    encodingMode: config.encodingMode,
+                    udhMode: config.udhMode,
+                    normalizeCrlf: config.normalizeCrlf,
+                    refNum,
+                  }).chunks;
+                }
+              } else if (scenario.precompiled) {
                 chunks = materializePreparedSms(scenario.precompiled, refNum);
               } else {
                 const rawText = scenario.hasPlaceholders
@@ -1399,7 +1476,7 @@ class SingleLoadRunner {
             } catch (err) {
               budget -= 1;
               metrics.recordLogicalSent(pool.config.id);
-              metrics.recordPduDispatched(pool.config.id);
+              metrics.recordPduDispatched(pool.config.id, phones.length);
               metrics.recordSubmitFailure(
                 pool.config.id,
                 pool.config.protocol,
@@ -1414,7 +1491,11 @@ class SingleLoadRunner {
             }
 
             const tokenCost =
-              config.rateLimitUnit === 'pdu' ? Math.max(1, chunks.length) : 1;
+              config.rateLimitUnit === 'sms'
+                ? phones.length
+                : config.rateLimitUnit === 'pdu'
+                  ? Math.max(1, chunks.length)
+                  : 1;
             budget -= tokenCost;
             if (budget < 0) {
               rateLimiter.consumeExtra(-budget, elapsed);
@@ -1422,12 +1503,13 @@ class SingleLoadRunner {
             }
 
             metrics.recordLogicalSent(pool.config.id);
+            const scCategory = scenario.category;
 
             const task = (async () => {
               const pkTotal = chunks.length;
               const tpUdhi = pkTotal > 1 ? 1 : 0;
               for (const chunk of chunks) {
-                metrics.recordPduDispatched(pool.config.id);
+                metrics.recordPduDispatched(pool.config.id, phones.length, scCategory);
                 try {
                   const ack = await client.submit({
                     destPhone: primaryPhone,
@@ -1439,6 +1521,7 @@ class SingleLoadRunner {
                     pkTotal,
                     pkNumber: chunk.index,
                     payloadBytes: chunk.payloadBytes,
+                    rawText: chunk.rawText,
                   });
                   if (ack.result === 0) {
                     metrics.recordSubmitSuccess(
@@ -1447,7 +1530,9 @@ class SingleLoadRunner {
                       ack.msgId,
                       ack.latencyMs,
                       config.enableReportTracking,
-                      phones.length
+                      phones.length,
+                      ack.returnedSmsCount,
+                      scCategory
                     );
                   } else {
                     metrics.recordSubmitFailure(
@@ -1456,10 +1541,11 @@ class SingleLoadRunner {
                       ack.result,
                       false,
                       {
-                        phone: phones.join(','),
+                        phone: phones.slice(0, 3).join(','),
                         segmentIndex: chunk.index,
                         message: ack.resultMessage,
                         latencyMs: ack.latencyMs,
+                        category: scCategory,
                       }
                     );
                   }
@@ -1472,9 +1558,10 @@ class SingleLoadRunner {
                     isTimeout ? 'TIMEOUT' : 'NET_ERR',
                     isTimeout,
                     {
-                      phone: phones.join(','),
+                      phone: phones.slice(0, 3).join(','),
                       segmentIndex: chunk.index,
                       message: msg,
+                      category: scCategory,
                     }
                   );
                 }
@@ -1790,33 +1877,60 @@ export class LoadRunner {
     };
 
     const segmentResults: SingleSendSegmentResult[] = [];
+    const useV3Unsplit =
+      channel.protocol === 'http_v3' && Boolean(channel.httpV3NoSplitLongSms) && req.content.length <= 1000;
+    const pkTotal = useV3Unsplit ? 1 : split.chunks.length;
     try {
       await client.connect();
-      const pkTotal = split.chunks.length;
-      const tpUdhi = pkTotal > 1 ? 1 : 0;
-
-      for (const chunk of split.chunks) {
+      if (useV3Unsplit) {
         const t0 = performance.now();
         const ack = await client.submit({
           destPhone: req.phone,
           srcId: channel.spId,
           serviceId: channel.serviceId,
-          msgFmt: chunk.msgFmt,
-          tpUdhi,
-          pkTotal,
-          pkNumber: chunk.index,
-          payloadBytes: chunk.payloadBytes,
+          msgFmt: 8,
+          tpUdhi: 0,
+          pkTotal: 1,
+          pkNumber: 1,
+          payloadBytes: new Uint8Array(0),
+          rawText: req.content,
         });
         sentTimes.set(ack.msgId, t0);
         segmentResults.push({
-          index: chunk.index,
-          total: chunk.total,
+          index: 1,
+          total: 1,
           sequenceId: ack.sequenceId,
           msgId: ack.msgId,
           resultCode: ack.result,
           resultMessage: ack.resultMessage,
           latencyMs: Number(ack.latencyMs.toFixed(2)),
         });
+      } else {
+        const tpUdhi = pkTotal > 1 ? 1 : 0;
+
+        for (const chunk of split.chunks) {
+          const t0 = performance.now();
+          const ack = await client.submit({
+            destPhone: req.phone,
+            srcId: channel.spId,
+            serviceId: channel.serviceId,
+            msgFmt: chunk.msgFmt,
+            tpUdhi,
+            pkTotal,
+            pkNumber: chunk.index,
+            payloadBytes: chunk.payloadBytes,
+          });
+          sentTimes.set(ack.msgId, t0);
+          segmentResults.push({
+            index: chunk.index,
+            total: chunk.total,
+            sequenceId: ack.sequenceId,
+            msgId: ack.msgId,
+            resultCode: ack.result,
+            resultMessage: ack.resultMessage,
+            latencyMs: Number(ack.latencyMs.toFixed(2)),
+          });
+        }
       }
 
       const waitMs = Math.min(10_000, Math.max(100, req.waitReportMs ?? 1500));

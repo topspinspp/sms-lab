@@ -50,6 +50,7 @@ const GATEWAY_ROLE_NAME: Record<ProtocolType, string> = {
   smgp3: 'SMGP 3.0 挡板服务',
   smpp34: 'SMPP 3.4 国际挡板',
   http_gw: 'HTTP/Webhook 网关挡板',
+  http_v3: 'HTTP V3 新短信平台挡板',
 };
 
 const REALISTIC_REPORT_DIST = [
@@ -89,6 +90,9 @@ interface MockDraft {
   reportFailPct: number; // 0..100
   maxTps: number;
   sgipCallbackPoolSize: number;
+  httpReportCallbackUrl: string;
+  httpMoCallbackUrl: string;
+  httpV3StrictTimestamp: boolean;
   serverHeartbeatEnabled: boolean;
   serverHeartbeatIntervalSec: number;
   serverHeartbeatMaxMissed: number;
@@ -111,6 +115,9 @@ function buildDraftFromMock(m: MockGatewayConfig): MockDraft {
     reportFailPct: Math.round((m.reportFailRate ?? 0) * 100),
     maxTps: m.maxTps ?? 0,
     sgipCallbackPoolSize: m.sgipCallbackPoolSize ?? 1,
+    httpReportCallbackUrl: m.httpReportCallbackUrl ?? '',
+    httpMoCallbackUrl: m.httpMoCallbackUrl ?? '',
+    httpV3StrictTimestamp: m.httpV3StrictTimestamp !== false,
     serverHeartbeatEnabled: Boolean(m.serverHeartbeatEnabled),
     serverHeartbeatIntervalSec: Math.round((m.serverHeartbeatIntervalMs ?? 30000) / 1000),
     serverHeartbeatMaxMissed: m.serverHeartbeatMaxMissed ?? 3,
@@ -188,6 +195,32 @@ export function MockGatewayPage({
   const [accounts, setAccounts] = useState<StubAccount[]>([]);
   const [guideOpen, setGuideOpen] = useState(false);
   const [newInstanceOpen, setNewInstanceOpen] = useState(false);
+  const [armResetStats, setArmResetStats] = useState(false);
+  const [armClearInbox, setArmClearInbox] = useState(false);
+
+  useEffect(() => {
+    if (!armResetStats) return;
+    const t = window.setTimeout(() => setArmResetStats(false), 3500);
+    return () => window.clearTimeout(t);
+  }, [armResetStats]);
+
+  useEffect(() => {
+    if (!armClearInbox) return;
+    const t = window.setTimeout(() => setArmClearInbox(false), 3500);
+    return () => window.clearTimeout(t);
+  }, [armClearInbox]);
+
+  useEffect(() => {
+    if (!guideOpen && !newInstanceOpen && !importModal) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (importModal) setImportModal(null);
+      else if (newInstanceOpen) setNewInstanceOpen(false);
+      else if (guideOpen) setGuideOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [guideOpen, newInstanceOpen, importModal]);
   const [newInstForm, setNewInstForm] = useState<{
     protocol: ProtocolType;
     name: string;
@@ -374,6 +407,13 @@ export function MockGatewayPage({
                   1,
                   Math.min(16, Math.round(d.sgipCallbackPoolSize || 1))
                 ),
+              }
+            : {}),
+          ...(m.protocol === 'http_v3'
+            ? {
+                httpReportCallbackUrl: d.httpReportCallbackUrl.trim(),
+                httpMoCallbackUrl: d.httpMoCallbackUrl.trim(),
+                httpV3StrictTimestamp: d.httpV3StrictTimestamp,
               }
             : {}),
         };
@@ -748,19 +788,20 @@ export function MockGatewayPage({
     filterProto === 'all' ? moInbox : moInbox.filter((i) => i.protocol === filterProto);
 
   return (
-    <div className="space-y-5">
-      {/* Carrier Stub Service Telemetry & Action Strip */}
-      <section className="rounded-[10px] border border-line bg-panel p-4 shadow-panel space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
+    <div className="space-y-6">
+      {/* Carrier Stub Service Header + Clean Separated Sub-Navigation & Utility Bar */}
+      <section className="overflow-hidden rounded-[12px] border border-line bg-panel shadow-panel">
+        {/* Top Row: Title + Bind Host + Primary CTA */}
+        <div className="flex flex-wrap items-center justify-between gap-4 border-b border-line px-5 py-4">
+          <div className="min-w-0">
             <h1 className="text-base font-semibold text-ink">
               运营商挡板服务工作台
             </h1>
-            <p className="text-xs text-ink-3">
-              内置四大运营商协议端口默认已作为对外 0.0.0.0 规则挡板服务运行，可直接对接外部压测客户端或本平台压测引擎
+            <p className="mt-0.5 text-xs text-ink-3">
+              多协议运营商挡板默认以 0.0.0.0 对外监听运行，可直接对接外部压测客户端或本平台压测引擎
             </p>
           </div>
-          <div className="flex flex-wrap items-center gap-2 text-xs">
+          <div className="flex shrink-0 flex-wrap items-center gap-2 text-xs">
             <div className="inline-flex h-8 items-center divide-x divide-line overflow-hidden rounded-[6px] border border-line-strong bg-bench">
               <span
                 className={`inline-flex h-full items-center gap-1.5 px-2.5 font-medium ${
@@ -794,60 +835,8 @@ export function MockGatewayPage({
             </div>
             <button
               type="button"
-              onClick={handleTogglePerfAll}
-              className={`inline-flex h-8 items-center gap-1.5 rounded-[5px] border px-3 font-medium transition-colors ${
-                allPerf
-                  ? 'border-brand/45 bg-brand/10 text-brand hover:bg-brand/15'
-                  : 'border-line-strong bg-bench text-ink-2 hover:border-brand hover:text-brand'
-              }`}
-            >
-              <Zap className="h-3.5 w-3.5" />
-              <span>{allPerf ? '已开启全量高速模式' : '一键高速挡板模式'}</span>
-            </button>
-            <button
-              type="button"
-              onClick={async () => {
-                try {
-                  const rec = await api.createStubArchive();
-                  pushToast('success', `已归档挡板快照「${rec.name}」`);
-                } catch (err) {
-                  pushToast('error', err instanceof Error ? err.message : String(err));
-                }
-              }}
-              className="inline-flex h-8 items-center gap-1.5 rounded-[5px] border border-line-strong bg-bench px-3 font-medium text-ink-2 hover:border-brand hover:text-brand"
-            >
-              <Archive className="h-3.5 w-3.5" />
-              <span>归档快照</span>
-            </button>
-            <button
-              type="button"
-              onClick={async () => {
-                try {
-                  await api.resetStubStats();
-                  await loadStubGovernance();
-                  onRefresh();
-                  pushToast('info', '已重置全部挡板流量与规则命中计数（清零前已自动留存归档）');
-                } catch (err) {
-                  pushToast('error', err instanceof Error ? err.message : String(err));
-                }
-              }}
-              className="inline-flex h-8 items-center gap-1.5 rounded-[5px] border border-line-strong bg-bench px-3 font-medium text-ink-2 hover:text-ink"
-            >
-              <RotateCcw className="h-3.5 w-3.5" />
-              <span>重置统计</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setGuideOpen(true)}
-              className="inline-flex h-8 items-center gap-1.5 rounded-[5px] border border-line-strong bg-bench px-3 font-medium text-ink-2 hover:border-brand hover:text-brand"
-            >
-              <BookOpen className="h-3.5 w-3.5" />
-              <span>外部接入指南</span>
-            </button>
-            <button
-              type="button"
               onClick={() => setNewInstanceOpen(true)}
-              className="inline-flex h-8 items-center gap-1.5 rounded-[5px] bg-brand px-3 font-semibold text-white hover:bg-brand-hover"
+              className="inline-flex h-8 items-center gap-1.5 rounded-[6px] bg-brand px-3.5 font-semibold text-white transition-colors hover:bg-brand-hover"
             >
               <Plus className="h-3.5 w-3.5" />
               <span>新增挡板端口</span>
@@ -855,68 +844,136 @@ export function MockGatewayPage({
           </div>
         </div>
 
-        {/* Sub-workbench Tabs */}
-        <div className="flex flex-wrap items-center gap-1 rounded-[6px] border border-line bg-well p-1 text-xs w-fit">
-          <button
-            type="button"
-            onClick={() => setWorkspaceTab('instances')}
-            className={`inline-flex items-center gap-1.5 rounded-[4px] px-3 py-1.5 font-medium transition-colors ${
-              workspaceTab === 'instances'
-                ? 'bg-panel text-ink shadow-xs'
-                : 'text-ink-2 hover:text-ink'
-            }`}
-          >
-            <Power className="h-3.5 w-3.5" />
-            <span>挡板实例与收件箱 ({mocks.length})</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setWorkspaceTab('rules')}
-            className={`inline-flex items-center gap-1.5 rounded-[4px] px-3 py-1.5 font-medium transition-colors ${
-              workspaceTab === 'rules'
-                ? 'bg-panel text-ink shadow-xs'
-                : 'text-ink-2 hover:text-ink'
-            }`}
-          >
-            <SlidersHorizontal className="h-3.5 w-3.5" />
-            <span>响应规则引擎 ({rules.length})</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setWorkspaceTab('accounts')}
-            className={`inline-flex items-center gap-1.5 rounded-[4px] px-3 py-1.5 font-medium transition-colors ${
-              workspaceTab === 'accounts'
-                ? 'bg-panel text-ink shadow-xs'
-                : 'text-ink-2 hover:text-ink'
-            }`}
-          >
-            <KeyRound className="h-3.5 w-3.5" />
-            <span>SP 鉴权账号 ({accounts.length})</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setWorkspaceTab('alerts')}
-            className={`inline-flex items-center gap-1.5 rounded-[4px] px-3 py-1.5 font-medium transition-colors ${
-              workspaceTab === 'alerts'
-                ? 'bg-panel text-ink shadow-xs'
-                : 'text-ink-2 hover:text-ink'
-            }`}
-          >
-            <Bell className="h-3.5 w-3.5" />
-            <span>异常告警 {alertCfg.enabled ? '(ON)' : ''}</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setWorkspaceTab('history')}
-            className={`inline-flex items-center gap-1.5 rounded-[4px] px-3 py-1.5 font-medium transition-colors ${
-              workspaceTab === 'history'
-                ? 'bg-panel text-ink shadow-xs'
-                : 'text-ink-2 hover:text-ink'
-            }`}
-          >
-            <Archive className="h-3.5 w-3.5" />
-            <span>数据留存与追溯</span>
-          </button>
+        {/* Bottom Row: Sub-workbench Tabs on Left + Secondary Utilities on Right */}
+        <div className="flex flex-wrap items-center justify-between gap-3 bg-bench/50 px-5 py-2.5 text-xs">
+          <div className="flex flex-wrap items-center gap-1 rounded-[6px] border border-line bg-well p-0.5">
+            <button
+              type="button"
+              onClick={() => setWorkspaceTab('instances')}
+              className={`inline-flex items-center gap-1.5 rounded-[4px] px-3 py-1.5 font-medium transition-colors ${
+                workspaceTab === 'instances'
+                  ? 'bg-panel text-ink shadow-xs'
+                  : 'text-ink-2 hover:text-ink'
+              }`}
+            >
+              <Power className="h-3.5 w-3.5" />
+              <span>挡板实例与收件箱 ({mocks.length})</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setWorkspaceTab('rules')}
+              className={`inline-flex items-center gap-1.5 rounded-[4px] px-3 py-1.5 font-medium transition-colors ${
+                workspaceTab === 'rules'
+                  ? 'bg-panel text-ink shadow-xs'
+                  : 'text-ink-2 hover:text-ink'
+              }`}
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5" />
+              <span>响应规则引擎 ({rules.length})</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setWorkspaceTab('accounts')}
+              className={`inline-flex items-center gap-1.5 rounded-[4px] px-3 py-1.5 font-medium transition-colors ${
+                workspaceTab === 'accounts'
+                  ? 'bg-panel text-ink shadow-xs'
+                  : 'text-ink-2 hover:text-ink'
+              }`}
+            >
+              <KeyRound className="h-3.5 w-3.5" />
+              <span>SP 鉴权账号 ({accounts.length})</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setWorkspaceTab('alerts')}
+              className={`inline-flex items-center gap-1.5 rounded-[4px] px-3 py-1.5 font-medium transition-colors ${
+                workspaceTab === 'alerts'
+                  ? 'bg-panel text-ink shadow-xs'
+                  : 'text-ink-2 hover:text-ink'
+              }`}
+            >
+              <Bell className="h-3.5 w-3.5" />
+              <span>异常告警 {alertCfg.enabled ? '(ON)' : ''}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setWorkspaceTab('history')}
+              className={`inline-flex items-center gap-1.5 rounded-[4px] px-3 py-1.5 font-medium transition-colors ${
+                workspaceTab === 'history'
+                  ? 'bg-panel text-ink shadow-xs'
+                  : 'text-ink-2 hover:text-ink'
+              }`}
+            >
+              <Archive className="h-3.5 w-3.5" />
+              <span>数据留存与追溯</span>
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={handleTogglePerfAll}
+              className={`inline-flex h-8 items-center gap-1.5 rounded-[6px] border px-2.5 font-medium transition-colors ${
+                allPerf
+                  ? 'border-brand/45 bg-brand/10 text-brand hover:bg-brand/15'
+                  : 'border-line bg-panel text-ink-2 hover:border-brand hover:text-brand'
+              }`}
+            >
+              <Zap className="h-3.5 w-3.5" />
+              <span>{allPerf ? '已开启全量高速模式' : '一键高速挡板模式'}</span>
+            </button>
+            <div className="inline-flex h-8 items-center divide-x divide-line overflow-hidden rounded-[6px] border border-line bg-panel">
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    const rec = await api.createStubArchive();
+                    pushToast('success', `已归档挡板快照「${rec.name}」`);
+                  } catch (err) {
+                    pushToast('error', err instanceof Error ? err.message : String(err));
+                  }
+                }}
+                className="inline-flex h-full items-center gap-1 px-2.5 font-medium text-ink-2 transition-colors hover:bg-hover hover:text-brand"
+              >
+                <Archive className="h-3.5 w-3.5" />
+                <span>归档快照</span>
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  if (!armResetStats) {
+                    setArmResetStats(true);
+                    return;
+                  }
+                  setArmResetStats(false);
+                  try {
+                    await api.resetStubStats();
+                    await loadStubGovernance();
+                    onRefresh();
+                    pushToast('info', '已重置全部挡板流量与规则命中计数（清零前已自动留存归档）');
+                  } catch (err) {
+                    pushToast('error', err instanceof Error ? err.message : String(err));
+                  }
+                }}
+                className={`inline-flex h-full items-center gap-1 px-2.5 font-medium transition-colors ${
+                  armResetStats
+                    ? 'bg-danger/15 text-danger'
+                    : 'text-ink-2 hover:bg-hover hover:text-ink'
+                }`}
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                <span>{armResetStats ? '确认重置?' : '重置统计'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setGuideOpen(true)}
+                className="inline-flex h-full items-center gap-1 px-2.5 font-medium text-ink-2 transition-colors hover:bg-hover hover:text-brand"
+              >
+                <BookOpen className="h-3.5 w-3.5" />
+                <span>外部接入指南</span>
+              </button>
+            </div>
+          </div>
         </div>
       </section>
 
@@ -1043,70 +1100,43 @@ export function MockGatewayPage({
       )}
 
       {workspaceTab === 'rules' && (
-        <section className="rounded-[10px] border border-line bg-panel p-5 shadow-panel space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
+        <section className="rounded-[12px] border border-line bg-panel p-5 shadow-panel space-y-4">
+          <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
               <h2 className="text-sm font-semibold text-ink">
                 按手机号 / 关键词 / SP账号规则化挡板引擎
               </h2>
-              <p className="text-xs text-ink-3">
-                支持精确手机号、`138000*` 前缀、`/regex/` 正则及短信关键词匹配，按优先级从小到大匹配第一条生效
+              <p className="mt-0.5 text-xs text-ink-3">
+                支持精确手机号、138000* 前缀、/regex/ 正则及短信关键词匹配，按优先级从小到大命中第一条生效
               </p>
             </div>
-            <div className="flex flex-wrap items-center gap-1.5 text-xs">
-              <span className="text-ink-3">一键注入典型场景：</span>
-              <button
-                type="button"
-                onClick={() => handleQuickRulePreset('throttle')}
-                className="rounded-[4px] border border-line bg-bench px-2.5 py-1 text-ink-2 hover:border-brand hover:text-brand"
-              >
-                流控拒收
-              </button>
-              <button
-                type="button"
-                onClick={() => handleQuickRulePreset('blacklist')}
-                className="rounded-[4px] border border-line bg-bench px-2.5 py-1 text-ink-2 hover:border-brand hover:text-brand"
-              >
-                黑名单回执失败
-              </button>
-              <button
-                type="button"
-                onClick={() => handleQuickRulePreset('timeout')}
-                className="rounded-[4px] border border-line bg-bench px-2.5 py-1 text-ink-2 hover:border-brand hover:text-brand"
-              >
-                提交超时不回包
-              </button>
-              <button
-                type="button"
-                onClick={() => handleQuickRulePreset('drop_report')}
-                className="rounded-[4px] border border-line bg-bench px-2.5 py-1 text-ink-2 hover:border-brand hover:text-brand"
-              >
-                静默丢弃回执
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  downloadAuthenticated('/api/stub/rules/export?format=json', 'sms-lab-stub-rules.json')
-                }
-                className="inline-flex items-center gap-1 rounded-[4px] border border-line-strong bg-panel px-2 py-1 text-ink-2 hover:border-brand hover:text-brand"
-              >
-                <Download className="h-3 w-3" />
-                <span>导出JSON</span>
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  downloadAuthenticated('/api/stub/rules/export?format=csv', 'sms-lab-stub-rules.csv')
-                }
-                className="inline-flex items-center gap-1 rounded-[4px] border border-line-strong bg-panel px-2 py-1 text-ink-2 hover:border-brand hover:text-brand"
-              >
-                <Download className="h-3 w-3" />
-                <span>CSV</span>
-              </button>
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <div className="inline-flex h-8 items-center divide-x divide-line overflow-hidden rounded-[6px] border border-line bg-bench">
+                <button
+                  type="button"
+                  onClick={() =>
+                    downloadAuthenticated('/api/stub/rules/export?format=json', 'sms-lab-stub-rules.json')
+                  }
+                  className="inline-flex h-full items-center gap-1 px-2.5 text-ink-2 transition-colors hover:bg-panel hover:text-brand"
+                >
+                  <Download className="h-3 w-3" />
+                  <span>导出JSON</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    downloadAuthenticated('/api/stub/rules/export?format=csv', 'sms-lab-stub-rules.csv')
+                  }
+                  className="inline-flex h-full items-center gap-1 px-2.5 text-ink-2 transition-colors hover:bg-panel hover:text-brand"
+                >
+                  <Download className="h-3 w-3" />
+                  <span>CSV</span>
+                </button>
+              </div>
               <button
                 type="button"
                 onClick={() => setImportModal({ kind: 'rules', format: 'json', content: '' })}
-                className="inline-flex items-center gap-1 rounded-[4px] border border-brand/40 bg-brand/10 px-2 py-1 font-medium text-brand hover:bg-brand/15"
+                className="inline-flex h-8 items-center gap-1 rounded-[6px] border border-brand/40 bg-brand/10 px-2.5 font-medium text-brand transition-colors hover:bg-brand/15"
               >
                 <Upload className="h-3 w-3" />
                 <span>批量导入</span>
@@ -1122,162 +1152,239 @@ export function MockGatewayPage({
                     pushToast('error', err instanceof Error ? err.message : String(err));
                   }
                 }}
-                className="rounded-[4px] border border-line-strong bg-panel px-2.5 py-1 text-ink-2 hover:text-ink"
+                className="h-8 rounded-[6px] border border-line-strong bg-panel px-2.5 text-ink-2 transition-colors hover:text-ink"
               >
                 清空命中计数
               </button>
             </div>
           </div>
 
-          {/* New Rule Form */}
-          <div className="grid grid-cols-1 gap-3 rounded-[8px] border border-line bg-bench p-4 text-xs sm:grid-cols-2 lg:grid-cols-6">
-            <div>
-              <label className="mb-1 block text-ink-2">规则名称</label>
-              <input
-                value={ruleForm.name}
-                onChange={(e) => setRuleForm((p) => ({ ...p, name: e.target.value }))}
-                placeholder="例如：测试号段必超时"
-                className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2.5 text-ink"
-              />
-            </div>
-            <div>
-              <label className="mb-1 block text-ink-2">作用域 (实例/协议)</label>
-              <select
-                value={ruleForm.instanceId}
-                onChange={(e) => setRuleForm((p) => ({ ...p, instanceId: e.target.value }))}
-                className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2 text-ink"
+          {/* Quick Scenario Presets Strip */}
+          <div className="flex flex-wrap items-center gap-2 rounded-[8px] border border-line bg-bench/50 px-3.5 py-2 text-xs">
+            <span className="font-medium text-ink-2">一键注入典型场景</span>
+            <div className="inline-flex flex-wrap divide-x divide-line overflow-hidden rounded-[6px] border border-line bg-panel">
+              <button
+                type="button"
+                onClick={() => handleQuickRulePreset('throttle')}
+                className="h-7 px-3 text-ink-2 transition-colors hover:bg-hover hover:text-brand"
               >
-                <option value="*">全部挡板 (*)</option>
-                <option value="cmpp2">全部 CMPP 2.0</option>
-                <option value="cmpp3">全部 CMPP 3.0</option>
-                <option value="sgip12">全部 SGIP 1.2</option>
-                <option value="smgp3">全部 SMGP 3.0</option>
-                {mocks.map((m) => (
-                  <option key={m.id ?? m.protocol} value={m.id ?? m.protocol}>
-                    {m.name} (:{m.port})
-                  </option>
-                ))}
-              </select>
+                流控拒收
+              </button>
+              <button
+                type="button"
+                onClick={() => handleQuickRulePreset('blacklist')}
+                className="h-7 px-3 text-ink-2 transition-colors hover:bg-hover hover:text-brand"
+              >
+                黑名单回执失败
+              </button>
+              <button
+                type="button"
+                onClick={() => handleQuickRulePreset('timeout')}
+                className="h-7 px-3 text-ink-2 transition-colors hover:bg-hover hover:text-brand"
+              >
+                提交超时不回包
+              </button>
+              <button
+                type="button"
+                onClick={() => handleQuickRulePreset('drop_report')}
+                className="h-7 px-3 text-ink-2 transition-colors hover:bg-hover hover:text-brand"
+              >
+                静默丢弃回执
+              </button>
             </div>
-            <div>
-              <label className="mb-1 block text-ink-2">手机号匹配 (支持*与正则)</label>
-              <input
-                value={ruleForm.phonePattern}
-                onChange={(e) => setRuleForm((p) => ({ ...p, phonePattern: e.target.value }))}
-                placeholder="1380001* 或精确号码"
-                className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2.5 font-mono text-ink"
-              />
-            </div>
-            <div>
-              <label className="mb-1 block text-ink-2">短信内容关键词</label>
-              <input
-                value={ruleForm.contentKeyword}
-                onChange={(e) => setRuleForm((p) => ({ ...p, contentKeyword: e.target.value }))}
-                placeholder="例如：超时测试"
-                className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2.5 text-ink"
-              />
-            </div>
-            <div>
-              <label className="mb-1 block text-ink-2">提交阶段动作</label>
-              <div className="flex gap-1.5">
+          </div>
+
+          {/* Structured 2-Row Rule Builder Form */}
+          <div className="space-y-3.5 rounded-[10px] border border-line bg-bench/70 p-4 text-xs">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
+              <div>
+                <label className="mb-1 block font-medium text-ink-2">规则名称</label>
+                <input
+                  value={ruleForm.name}
+                  onChange={(e) => setRuleForm((p) => ({ ...p, name: e.target.value }))}
+                  placeholder="例如：测试号段必超时"
+                  className="h-8 w-full rounded-[6px] border border-line-strong bg-panel px-2.5 text-ink focus:border-brand focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block font-medium text-ink-2">作用域 (实例/协议)</label>
                 <select
-                  value={ruleForm.submitAction}
-                  onChange={(e) =>
-                    setRuleForm((p) => ({ ...p, submitAction: e.target.value as StubSubmitAction }))
-                  }
-                  className="h-8 flex-1 rounded-[5px] border border-line-strong bg-panel px-2 text-ink"
+                  value={ruleForm.instanceId}
+                  onChange={(e) => setRuleForm((p) => ({ ...p, instanceId: e.target.value }))}
+                  className="h-8 w-full rounded-[6px] border border-line-strong bg-panel px-2 text-ink"
                 >
-                  <option value="accept">正常受理</option>
-                  <option value="reject">拒收报错</option>
-                  <option value="timeout">不回包(超时)</option>
+                  <option value="*">全部挡板 (*)</option>
+                  <option value="cmpp2">全部 CMPP 2.0</option>
+                  <option value="cmpp3">全部 CMPP 3.0</option>
+                  <option value="sgip12">全部 SGIP 1.2</option>
+                  <option value="smgp3">全部 SMGP 3.0</option>
+                  <option value="http_v3">全部 HTTP V3</option>
+                  {mocks.map((m) => (
+                    <option key={m.id ?? m.protocol} value={m.id ?? m.protocol}>
+                      {m.name} (:{m.port})
+                    </option>
+                  ))}
                 </select>
-                {ruleForm.submitAction === 'reject' && (
-                  <input
-                    type="number"
-                    value={ruleForm.submitErrorCode}
+              </div>
+              <div>
+                <label className="mb-1 block font-medium text-ink-2">手机号匹配 (* / 正则)</label>
+                <input
+                  value={ruleForm.phonePattern}
+                  onChange={(e) => setRuleForm((p) => ({ ...p, phonePattern: e.target.value }))}
+                  placeholder="1380001* 或精确号码"
+                  className="h-8 w-full rounded-[6px] border border-line-strong bg-panel px-2.5 font-mono text-ink focus:border-brand focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block font-medium text-ink-2">短信内容关键词</label>
+                <input
+                  value={ruleForm.contentKeyword}
+                  onChange={(e) => setRuleForm((p) => ({ ...p, contentKeyword: e.target.value }))}
+                  placeholder="例如：超时测试"
+                  className="h-8 w-full rounded-[6px] border border-line-strong bg-panel px-2.5 text-ink focus:border-brand focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block font-medium text-ink-2">SP 账号过滤</label>
+                <input
+                  value={ruleForm.accountPattern}
+                  onChange={(e) => setRuleForm((p) => ({ ...p, accountPattern: e.target.value }))}
+                  placeholder="可选，如 100001*"
+                  className="h-8 w-full rounded-[6px] border border-line-strong bg-panel px-2.5 font-mono text-ink focus:border-brand focus:outline-none"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 items-end gap-3 border-t border-line/70 pt-3 sm:grid-cols-2 lg:grid-cols-[1.5fr_1.1fr_0.6fr_0.9fr_0.9fr_auto]">
+              <div>
+                <label className="mb-1 block font-medium text-ink-2">提交阶段动作</label>
+                <div className="flex flex-wrap gap-1.5">
+                  <select
+                    value={ruleForm.submitAction}
                     onChange={(e) =>
-                      setRuleForm((p) => ({ ...p, submitErrorCode: Number(e.target.value) }))
+                      setRuleForm((p) => ({ ...p, submitAction: e.target.value as StubSubmitAction }))
                     }
-                    title="Submit 错误码"
-                    className="h-8 w-16 rounded-[5px] border border-line-strong bg-panel px-2 font-mono text-ink tabular-nums"
-                  />
-                )}
+                    className="h-8 min-w-[100px] flex-1 rounded-[6px] border border-line-strong bg-panel px-2 text-ink"
+                  >
+                    <option value="accept">正常受理</option>
+                    <option value="reject">拒收报错</option>
+                    <option value="timeout">不回包(超时)</option>
+                  </select>
+                  {ruleForm.submitAction === 'reject' && (
+                    <>
+                      <input
+                        type="number"
+                        value={ruleForm.submitErrorCode}
+                        onChange={(e) =>
+                          setRuleForm((p) => ({ ...p, submitErrorCode: Number(e.target.value) }))
+                        }
+                        title="Submit 错误码"
+                        className="h-8 w-16 rounded-[6px] border border-line-strong bg-panel px-2 font-mono text-ink tabular-nums"
+                      />
+                      {(ruleForm.instanceId === 'http_v3' ||
+                        ruleForm.instanceId.startsWith('mock-http-v3')) && (
+                        <select
+                          value={ruleForm.submitErrorCode}
+                          onChange={(e) =>
+                            setRuleForm((p) => ({ ...p, submitErrorCode: Number(e.target.value) }))
+                          }
+                          title="HTTP V3 标准错误码快速选择"
+                          className="h-8 min-w-[140px] flex-1 rounded-[6px] border border-line-strong bg-panel px-2 text-xs text-ink"
+                        >
+                          <option value={1001}>1001 APP_KEY_ERROR</option>
+                          <option value={1002}>1002 MOBILE_ERROR</option>
+                          <option value={1003}>1003 MOBILE_LARGER</option>
+                          <option value={1004}>1004 CONTENT_EMPTY</option>
+                          <option value={1005}>1005 CONTENT_LARGER</option>
+                          <option value={1006}>1006 EXTENDED_CODE</option>
+                          <option value={1007}>1007 CUSTOM_ID_ERROR</option>
+                          <option value={1008}>1008 JSON_FORMAT</option>
+                          <option value={1009}>1009 TIMER_FORAMT</option>
+                          <option value={1010}>1010 TIMER_OUT</option>
+                          <option value={1011}>1011 IP_ERROR</option>
+                          <option value={1012}>1012 BALANCE_ERROR</option>
+                          <option value={1013}>1013 TIMESTAMP_ERROR</option>
+                          <option value={1014}>1014 SIGN_ERROR</option>
+                          <option value={1015}>1015 OTHER_ERROR</option>
+                          <option value={1016}>1016 PNY_LENGTH</option>
+                          <option value={1017}>1017 PNY_DATA</option>
+                          <option value={1018}>1018 PNY_TEMPLE</option>
+                          <option value={1019}>1019 PNY_TEMPLE_LARGER</option>
+                          <option value={1020}>1020 PNY_TEMPLE_ITEM</option>
+                          <option value={1021}>1021 PNY_TEMPLE_MOBILE</option>
+                          <option value={1022}>1022 PNY_SEND_EMTPTY</option>
+                          <option value={1023}>1023 PNY_SEND_MORE</option>
+                          <option value={1024}>1024 PNY_SEND_DEFECT</option>
+                        </select>
+                      )}
+                    </>
+                  )}
+                </div>
               </div>
-            </div>
-            <div>
-              <label className="mb-1 block text-ink-2">回执阶段动作</label>
-              <div className="flex gap-1.5">
-                <select
-                  value={ruleForm.reportAction}
-                  onChange={(e) =>
-                    setRuleForm((p) => ({ ...p, reportAction: e.target.value as StubReportAction }))
-                  }
-                  className="h-8 flex-1 rounded-[5px] border border-line-strong bg-panel px-2 text-ink"
-                >
-                  <option value="deliver">正常 DELIVRD</option>
-                  <option value="fail">回执失败</option>
-                  <option value="drop">丢弃无回执</option>
-                </select>
-                {ruleForm.reportAction === 'fail' && (
-                  <input
-                    value={ruleForm.reportStat}
-                    maxLength={7}
-                    onChange={(e) => setRuleForm((p) => ({ ...p, reportStat: e.target.value }))}
-                    placeholder="UNDELIV"
-                    className="h-8 w-20 rounded-[5px] border border-line-strong bg-panel px-2 font-mono text-ink"
-                  />
-                )}
+              <div>
+                <label className="mb-1 block font-medium text-ink-2">回执阶段动作</label>
+                <div className="flex gap-1.5">
+                  <select
+                    value={ruleForm.reportAction}
+                    onChange={(e) =>
+                      setRuleForm((p) => ({ ...p, reportAction: e.target.value as StubReportAction }))
+                    }
+                    className="h-8 flex-1 rounded-[6px] border border-line-strong bg-panel px-2 text-ink"
+                  >
+                    <option value="deliver">正常 DELIVRD</option>
+                    <option value="fail">回执失败</option>
+                    <option value="drop">丢弃无回执</option>
+                  </select>
+                  {ruleForm.reportAction === 'fail' && (
+                    <input
+                      value={ruleForm.reportStat}
+                      maxLength={7}
+                      onChange={(e) => setRuleForm((p) => ({ ...p, reportStat: e.target.value }))}
+                      placeholder="UNDELIV"
+                      className="h-8 w-20 rounded-[6px] border border-line-strong bg-panel px-2 font-mono text-ink"
+                    />
+                  )}
+                </div>
               </div>
-            </div>
-            <div>
-              <label className="mb-1 block text-ink-2">优先级 (越小越先)</label>
-              <input
-                type="number"
-                min={1}
-                value={ruleForm.priority}
-                onChange={(e) => setRuleForm((p) => ({ ...p, priority: Number(e.target.value) }))}
-                className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2.5 font-mono text-ink tabular-nums"
-              />
-            </div>
-            <div>
-              <label className="mb-1 block text-ink-2">SP 账号过滤</label>
-              <input
-                value={ruleForm.accountPattern}
-                onChange={(e) => setRuleForm((p) => ({ ...p, accountPattern: e.target.value }))}
-                placeholder="可选，如 100001*"
-                className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2.5 font-mono text-ink"
-              />
-            </div>
-            <div>
-              <label className="mb-1 block text-ink-2">覆盖提交延迟 (ms)</label>
-              <input
-                type="number"
-                min={0}
-                value={ruleForm.submitDelayMs}
-                onChange={(e) => setRuleForm((p) => ({ ...p, submitDelayMs: e.target.value }))}
-                placeholder="留空沿用网关默认"
-                className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2.5 font-mono text-ink"
-              />
-            </div>
-            <div>
-              <label className="mb-1 block text-ink-2">覆盖回执延迟 (ms)</label>
-              <input
-                type="number"
-                min={0}
-                value={ruleForm.reportDelayMs}
-                onChange={(e) => setRuleForm((p) => ({ ...p, reportDelayMs: e.target.value }))}
-                placeholder="留空沿用网关默认"
-                className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2.5 font-mono text-ink"
-              />
-            </div>
-            <div className="flex items-end lg:col-span-2">
+              <div>
+                <label className="mb-1 block font-medium text-ink-2">优先级</label>
+                <input
+                  type="number"
+                  min={1}
+                  value={ruleForm.priority}
+                  onChange={(e) => setRuleForm((p) => ({ ...p, priority: Number(e.target.value) }))}
+                  className="h-8 w-full rounded-[6px] border border-line-strong bg-panel px-2.5 font-mono text-ink tabular-nums"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block font-medium text-ink-2">提交延迟 (ms)</label>
+                <input
+                  type="number"
+                  min={0}
+                  value={ruleForm.submitDelayMs}
+                  onChange={(e) => setRuleForm((p) => ({ ...p, submitDelayMs: e.target.value }))}
+                  placeholder="沿用默认"
+                  className="h-8 w-full rounded-[6px] border border-line-strong bg-panel px-2.5 font-mono text-ink"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block font-medium text-ink-2">回执延迟 (ms)</label>
+                <input
+                  type="number"
+                  min={0}
+                  value={ruleForm.reportDelayMs}
+                  onChange={(e) => setRuleForm((p) => ({ ...p, reportDelayMs: e.target.value }))}
+                  placeholder="沿用默认"
+                  className="h-8 w-full rounded-[6px] border border-line-strong bg-panel px-2.5 font-mono text-ink"
+                />
+              </div>
               <button
                 type="button"
                 onClick={handleCreateRule}
-                className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-[5px] bg-brand px-4 font-semibold text-white hover:bg-brand-hover"
+                className="inline-flex h-8 items-center justify-center gap-1.5 whitespace-nowrap rounded-[6px] bg-brand px-4 font-semibold text-white transition-colors hover:bg-brand-hover"
               >
                 <Plus className="h-3.5 w-3.5" />
-                <span>添加规则到挡板引擎</span>
+                <span>添加规则</span>
               </button>
             </div>
           </div>
@@ -1634,30 +1741,25 @@ export function MockGatewayPage({
 
           {/* Carrier Simulator / Stub Rack Matrix */}
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-            {mocks.map((m) => {
+            {mocks.map((m, idx) => {
               const id = m.id ?? m.protocol;
-              const d = drafts[id] ?? {
-                submitDelayMs: m.submitDelayMs,
-                submitDelayJitterMs: m.submitDelayJitterMs ?? 0,
-                slowResponsePct: Math.round((m.slowResponseRate ?? 0) * 100),
-                slowResponseDelayMs: m.slowResponseDelayMs ?? 300,
-                submitFailPct: Math.round((m.submitFailRate ?? 0) * 100),
-                reportDelayMs: m.reportDelayMs,
-                reportFailPct: Math.round((m.reportFailRate ?? 0) * 100),
-                maxTps: m.maxTps,
-              };
+              const d = drafts[id] ?? buildDraftFromMock(m);
               const meta = PROTOCOL_META[m.protocol];
               const isStrict = m.authMode === 'strict';
               const isPerf = Boolean(m.performanceMode);
               const sessionsOpen = expandedSessionsId === id;
+              const isFullWidthLast = mocks.length % 2 === 1 && idx === mocks.length - 1;
 
               return (
                 <section
                   key={id}
-                  className="rounded-[10px] border border-line bg-panel p-4 shadow-panel space-y-3.5"
+                  className={`flex flex-col justify-between rounded-[12px] border border-line bg-panel p-5 shadow-panel space-y-4 ${
+                    isFullWidthLast ? 'lg:col-span-2' : ''
+                  }`}
                   style={{ borderLeftWidth: '4px', borderLeftColor: meta.color }}
                 >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="space-y-4">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2">
                         <ProtocolBadge protocol={m.protocol} showCarrier />
@@ -1677,12 +1779,16 @@ export function MockGatewayPage({
                           {m.running ? '运行中' : '已停止'}
                         </span>
                       </div>
-                      <div className="mt-1 flex flex-wrap items-center gap-3 font-mono text-xs text-ink-3 tabular-nums">
-                        <span>
+                      <div className="mt-1.5 flex flex-wrap items-center gap-x-3.5 gap-y-1 text-xs text-ink-3 tabular-nums">
+                        <span className="font-mono text-ink-2">
                           监听 {m.host}:{m.port}
                         </span>
+                        <span className="text-ink-2">
+                          入站 <strong className="text-brand">{m.inboundSubmitTps ?? 0}/s</strong> · 回执{' '}
+                          <strong className="text-ok">{m.outboundReportTps ?? 0}/s</strong>
+                        </span>
                         {m.sgipCallbackPort !== undefined && m.sgipCallbackPort > 0 && (
-                          <span>
+                          <span className="font-mono">
                             回调 {m.sgipCallbackHost || '127.0.0.1'}:{m.sgipCallbackPort}
                             {(m.sgipCallbackPoolSize ?? 1) > 1
                               ? ` (池×${m.sgipCallbackPoolSize})`
@@ -1690,7 +1796,7 @@ export function MockGatewayPage({
                           </span>
                         )}
                         {m.workerIsolated && (
-                          <span className="rounded bg-brand/10 px-1.5 py-0.5 text-[10px] font-medium text-brand">
+                          <span className="rounded bg-brand/10 px-1.5 py-0.5 text-[11px] font-medium text-brand">
                             Worker 隔离
                           </span>
                         )}
@@ -1702,20 +1808,20 @@ export function MockGatewayPage({
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex shrink-0 items-center gap-1.5">
                       {!m.isBuiltin && (
                         <button
                           type="button"
                           onClick={() => handleDeleteInstance(m)}
                           title="删除自定义挡板"
-                          className="inline-flex h-8 items-center rounded-[5px] border border-line bg-bench px-2 text-ink-3 hover:border-danger hover:text-danger"
+                          className="inline-flex h-8 items-center rounded-[6px] border border-line bg-bench px-2 text-ink-3 transition-colors hover:border-danger hover:text-danger"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                         </button>
                       )}
                       <button
                         onClick={() => toggleMock(m)}
-                        className={`inline-flex items-center gap-1.5 rounded-[5px] border px-3 py-1.5 text-xs font-medium transition-colors ${
+                        className={`inline-flex h-8 items-center gap-1.5 rounded-[6px] border px-3 text-xs font-medium transition-colors ${
                           m.running
                             ? 'border-line-strong bg-panel text-ink-2 hover:border-danger hover:text-danger'
                             : 'border-brand bg-brand text-white hover:bg-brand-hover'
@@ -1727,26 +1833,26 @@ export function MockGatewayPage({
                     </div>
                   </div>
 
-                  {/* Mode Switches */}
-                  <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                  {/* Mode Switches (Clean Single Row) */}
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs">
                     <button
                       type="button"
                       onClick={() =>
                         saveConfig(m, { authMode: isStrict ? 'permissive' : 'strict' })
                       }
-                      className={`inline-flex items-center gap-1 rounded-[4px] border px-2 py-0.5 font-medium transition-colors ${
+                      className={`inline-flex h-7 items-center gap-1 rounded-[5px] border px-2 font-medium transition-colors ${
                         isStrict
                           ? 'border-warn/45 bg-warn/12 text-warn'
                           : 'border-line bg-bench text-ink-2 hover:border-brand'
                       }`}
                     >
                       <KeyRound className="h-3 w-3" />
-                      <span>{isStrict ? '严格鉴权模式' : '宽松全放行'}</span>
+                      <span>{isStrict ? '严格鉴权' : '宽松放行'}</span>
                     </button>
                     <button
                       type="button"
                       onClick={() => saveConfig(m, { performanceMode: !isPerf })}
-                      className={`inline-flex items-center gap-1 rounded-[4px] border px-2 py-0.5 font-medium transition-colors ${
+                      className={`inline-flex h-7 items-center gap-1 rounded-[5px] border px-2 font-medium transition-colors ${
                         isPerf
                           ? 'border-brand/45 bg-brand/12 text-brand'
                           : 'border-line bg-bench text-ink-2 hover:border-brand'
@@ -1754,20 +1860,20 @@ export function MockGatewayPage({
                       title="关闭逐帧抓包解析与收件箱重组，大幅提升挡板承载外部高并发 TPS"
                     >
                       <Zap className="h-3 w-3" />
-                      <span>{isPerf ? '高速挡板模式 ON' : '全抓包调试模式'}</span>
+                      <span>{isPerf ? '高速模式 ON' : '全抓包调试'}</span>
                     </button>
                     <button
                       type="button"
                       onClick={() => setExpandedSessionsId(sessionsOpen ? null : id)}
-                      className="inline-flex items-center gap-1 rounded-[4px] border border-line bg-bench px-2 py-0.5 font-medium text-ink-2 hover:border-brand hover:text-brand"
+                      className="inline-flex h-7 items-center gap-1 rounded-[5px] border border-line bg-bench px-2 font-medium text-ink-2 transition-colors hover:border-brand hover:text-brand"
                     >
                       <Users className="h-3 w-3" />
-                      <span>客户端会话 ({m.activeSessions})</span>
+                      <span>会话 ({m.activeSessions})</span>
                     </button>
                     <button
                       type="button"
                       onClick={() => saveConfig(m, { blackholeMode: !m.blackholeMode })}
-                      className={`inline-flex items-center gap-1 rounded-[4px] border px-2 py-0.5 font-medium transition-colors ${
+                      className={`inline-flex h-7 items-center gap-1 rounded-[5px] border px-2 font-medium transition-colors ${
                         m.blackholeMode
                           ? 'border-warn bg-warn/20 text-warn'
                           : 'border-line bg-bench text-ink-2 hover:border-warn hover:text-warn'
@@ -1775,27 +1881,24 @@ export function MockGatewayPage({
                       title="实例级黑洞静音：接收报文但不回复任何响应/回执，用于验证客户端超时重连"
                     >
                       <VolumeX className="h-3 w-3" />
-                      <span>{m.blackholeMode ? '黑洞静音 ON' : '黑洞静音'}</span>
+                      <span>{m.blackholeMode ? '黑洞 ON' : '黑洞静音'}</span>
                     </button>
                     <button
                       type="button"
                       onClick={() => setExpandedAdvId(expandedAdvId === id ? null : id)}
-                      className="inline-flex items-center gap-1 rounded-[4px] border border-line bg-bench px-2 py-0.5 font-medium text-ink-2 hover:border-brand hover:text-brand"
+                      className="inline-flex h-7 items-center gap-1 rounded-[5px] border border-line bg-bench px-2 font-medium text-ink-2 transition-colors hover:border-brand hover:text-brand"
                     >
                       <SlidersHorizontal className="h-3 w-3" />
                       <span>{expandedAdvId === id ? '收起高级混沌' : '心跳/分布/分片故障'}</span>
                     </button>
-                    <span className="ml-auto font-mono text-ink-3 tabular-nums">
-                      入站 {m.inboundSubmitTps ?? 0}/s · 回执 {m.outboundReportTps ?? 0}/s
-                    </span>
                   </div>
 
                   {sessionsOpen && (
-                    <div className="rounded-[6px] border border-line bg-bench p-2.5 text-[11px]">
+                    <div className="rounded-[8px] border border-line bg-bench p-3 text-xs">
                       {!m.sessions || m.sessions.length === 0 ? (
                         <div className="text-ink-3">当前无活动客户端 TCP 连接</div>
                       ) : (
-                        <div className="space-y-1 font-mono">
+                        <div className="space-y-1.5 font-mono">
                           {m.sessions.map((s) => (
                             <div
                               key={s.sessionId}
@@ -1816,7 +1919,7 @@ export function MockGatewayPage({
                   )}
 
                   {/* Counters Ledger */}
-                  <div className="grid grid-cols-3 divide-x divide-line/70 border-y border-line/70 bg-bench/50 text-center">
+                  <div className="grid grid-cols-3 divide-x divide-line/70 rounded-[8px] border border-line bg-bench/50 text-center">
                     <div className="py-2">
                       <div className="text-xs text-ink-3">活动会话</div>
                       <div className="mt-0.5 text-sm font-semibold text-brand tabular-nums">
@@ -1826,23 +1929,27 @@ export function MockGatewayPage({
                     <div className="py-2">
                       <div className="text-xs text-ink-3">接收 / 拒收</div>
                       <div className="mt-0.5 text-sm font-semibold tabular-nums">
-                        <span className="text-ok">{m.totalReceived}</span>
+                        <span className="text-ok">{m.totalReceived.toLocaleString()}</span>
                         <span className="mx-1 text-line-strong">/</span>
-                        <span className="text-danger">{m.totalFailed}</span>
+                        <span className="text-danger">{m.totalFailed.toLocaleString()}</span>
                       </div>
                     </div>
                     <div className="py-2">
                       <div className="text-xs text-ink-3">已推回执</div>
                       <div className="mt-0.5 text-sm font-semibold text-ink tabular-nums">
-                        {m.totalReportsSent}
+                        {m.totalReportsSent.toLocaleString()}
                       </div>
                     </div>
                   </div>
 
-                  {/* Parameter Inputs */}
-                  <div className="grid grid-cols-2 items-end gap-2.5 sm:grid-cols-3 xl:grid-cols-6">
+                  {/* Parameter Inputs (Consistent 3-Col Grid for Equal Card Height, 6-Col when Full-Width) */}
+                  <div
+                    className={`grid grid-cols-2 items-end gap-3 sm:grid-cols-3 ${
+                      isFullWidthLast ? 'xl:grid-cols-6' : ''
+                    }`}
+                  >
                     <div>
-                      <label className="mb-1 block text-[11px] text-ink-2">
+                      <label className="mb-1 block text-xs text-ink-2">
                         Submit 延迟 (ms)
                       </label>
                       <input
@@ -1850,11 +1957,11 @@ export function MockGatewayPage({
                         min={0}
                         value={d.submitDelayMs ?? 0}
                         onChange={(e) => patchDraft(m, { submitDelayMs: Number(e.target.value) })}
-                        className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2 font-mono text-[13px] tabular-nums"
+                        className="h-8 w-full rounded-[6px] border border-line-strong bg-panel px-2.5 font-mono text-[13px] tabular-nums"
                       />
                     </div>
                     <div>
-                      <label className="mb-1 block text-[11px] text-ink-2">
+                      <label className="mb-1 block text-xs text-ink-2">
                         延迟抖动 ±(ms)
                       </label>
                       <input
@@ -1864,11 +1971,11 @@ export function MockGatewayPage({
                         onChange={(e) =>
                           patchDraft(m, { submitDelayJitterMs: Number(e.target.value) })
                         }
-                        className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2 font-mono text-[13px] tabular-nums"
+                        className="h-8 w-full rounded-[6px] border border-line-strong bg-panel px-2.5 font-mono text-[13px] tabular-nums"
                       />
                     </div>
                     <div>
-                      <label className="mb-1 block text-[11px] text-ink-2">
+                      <label className="mb-1 block text-xs text-ink-2">
                         Submit 失败率 (%)
                       </label>
                       <input
@@ -1881,11 +1988,11 @@ export function MockGatewayPage({
                             submitFailPct: Math.min(100, Math.max(0, Number(e.target.value))),
                           })
                         }
-                        className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2 font-mono text-[13px] tabular-nums"
+                        className="h-8 w-full rounded-[6px] border border-line-strong bg-panel px-2.5 font-mono text-[13px] tabular-nums"
                       />
                     </div>
                     <div>
-                      <label className="mb-1 block text-[11px] text-ink-2">
+                      <label className="mb-1 block text-xs text-ink-2">
                         回执延迟 (ms)
                       </label>
                       <input
@@ -1893,11 +2000,11 @@ export function MockGatewayPage({
                         min={0}
                         value={d.reportDelayMs ?? 0}
                         onChange={(e) => patchDraft(m, { reportDelayMs: Number(e.target.value) })}
-                        className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2 font-mono text-[13px] tabular-nums"
+                        className="h-8 w-full rounded-[6px] border border-line-strong bg-panel px-2.5 font-mono text-[13px] tabular-nums"
                       />
                     </div>
                     <div>
-                      <label className="mb-1 block text-[11px] text-ink-2">
+                      <label className="mb-1 block text-xs text-ink-2">
                         回执失败率 (%)
                       </label>
                       <input
@@ -1910,11 +2017,11 @@ export function MockGatewayPage({
                             reportFailPct: Math.min(100, Math.max(0, Number(e.target.value))),
                           })
                         }
-                        className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2 font-mono text-[13px] tabular-nums"
+                        className="h-8 w-full rounded-[6px] border border-line-strong bg-panel px-2.5 font-mono text-[13px] tabular-nums"
                       />
                     </div>
                     <div>
-                      <label className="mb-1 block text-[11px] text-ink-2">
+                      <label className="mb-1 block text-xs text-ink-2">
                         限速上限 (TPS)
                       </label>
                       <input
@@ -1922,32 +2029,127 @@ export function MockGatewayPage({
                         min={0}
                         value={d.maxTps ?? 0}
                         onChange={(e) => patchDraft(m, { maxTps: Number(e.target.value) })}
-                        className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2 font-mono text-[13px] tabular-nums"
+                        className="h-8 w-full rounded-[6px] border border-line-strong bg-panel px-2.5 font-mono text-[13px] tabular-nums"
                       />
                     </div>
-                    {m.protocol === 'sgip12' && (
-                      <div>
-                        <label className="mb-1 block text-[11px] text-ink-2">
-                          回调连接池 (1-16)
-                        </label>
-                        <input
-                          type="number"
-                          min={1}
-                          max={16}
-                          value={d.sgipCallbackPoolSize ?? 1}
-                          onChange={(e) =>
-                            patchDraft(m, {
-                              sgipCallbackPoolSize: Math.max(
-                                1,
-                                Math.min(16, Number(e.target.value) || 1)
-                              ),
-                            })
-                          }
-                          className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2 font-mono text-[13px] tabular-nums"
-                        />
-                      </div>
-                    )}
                   </div>
+
+                  {m.protocol === 'sgip12' && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-line bg-bench/60 px-3 py-2 text-xs">
+                      <span className="text-ink-2">SGIP 回调连接池并发数 (1-16)</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={16}
+                        value={d.sgipCallbackPoolSize ?? 1}
+                        onChange={(e) =>
+                          patchDraft(m, {
+                            sgipCallbackPoolSize: Math.max(
+                              1,
+                              Math.min(16, Number(e.target.value) || 1)
+                            ),
+                          })
+                        }
+                        className="h-7 w-20 rounded-[5px] border border-line-strong bg-panel px-2 font-mono text-xs tabular-nums"
+                      />
+                    </div>
+                  )}
+
+                  {m.protocol === 'http_v3' && (
+                    <div className="space-y-2 rounded-[6px] border border-[#0891B2]/30 bg-[#0891B2]/5 p-2.5 text-[11px]">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[#0891B2]">
+                        <span className="font-semibold">
+                          HTTP V3 服务端接口：/inter/sms/V3/send · /sendPersonality · /querySmsTemplate · /querySmsTemplateByCode
+                        </span>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const hostDisplay = m.host === '0.0.0.0' ? window.location.hostname : m.host;
+                              const cardText = [
+                                `【HTTP V3 短信联调接入参数】`,
+                                `服务地址: http://${hostDisplay}:${m.port}`,
+                                `模板发送: POST /inter/sms/V3/send`,
+                                `个性发送: POST /inter/sms/V3/sendPersonality`,
+                                `模板分页: POST /inter/sms/V3/querySmsTemplate`,
+                                `模板详情: POST /inter/sms/V3/querySmsTemplateByCode`,
+                                `鉴权方式: Header 传 appKey / timestamp(UNIX毫秒,30s内) / sign=HMAC-SHA1(appKey+timestamp, appSecret)`,
+                                `默认秘钥: ${m.defaultSecret || 'mock-secret'} (宽松模式允许任意 appKey；严格模式请在 SP 账号库建号)`,
+                                `回调要求: 状态报告与上行推送 JSONArray，收到后请返回纯文本 SUCCESS`,
+                              ].join('\n');
+                              try {
+                                await navigator.clipboard.writeText(cardText);
+                                pushToast('success', '已复制客户联调接入参数卡片');
+                              } catch {
+                                pushToast('error', '剪贴板复制失败');
+                              }
+                            }}
+                            className="rounded border border-[#0891B2]/40 bg-panel px-2 py-0.5 text-[11px] font-medium text-[#0891B2] hover:bg-[#0891B2]/15"
+                          >
+                            复制客户接入参数
+                          </button>
+                          <label className="inline-flex items-center gap-1.5 text-ink">
+                            <input
+                              type="checkbox"
+                              checked={d.httpV3StrictTimestamp}
+                              onChange={(e) =>
+                                patchDraft(m, { httpV3StrictTimestamp: e.target.checked })
+                              }
+                              className="rounded border-line-strong"
+                            />
+                            <span>严格校验 30s 时间戳窗口</span>
+                          </label>
+                        </div>
+                      </div>
+                      {m.httpV3CallbackStats &&
+                        (m.httpV3CallbackStats.successCount > 0 ||
+                          m.httpV3CallbackStats.nonSuccessCount > 0) && (
+                          <div className="flex flex-wrap items-center gap-3 rounded bg-panel/70 px-2.5 py-1 font-mono text-[11px] text-ink-2">
+                            <span>
+                              回调 SUCCESS 达标率：
+                              <strong
+                                className={
+                                  m.httpV3CallbackStats.successRatePct >= 99 ? 'text-ok' : 'text-warn'
+                                }
+                              >
+                                {m.httpV3CallbackStats.successRatePct}%
+                              </strong>
+                            </span>
+                            <span>成功 {m.httpV3CallbackStats.successCount}</span>
+                            <span>非 SUCCESS/异常 {m.httpV3CallbackStats.nonSuccessCount}</span>
+                            <span>触发重试 {m.httpV3CallbackStats.retryCount}</span>
+                          </div>
+                        )}
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                        <div>
+                          <label className="mb-1 block text-ink-2">
+                            状态报告推送 URL (供外部客户压测本机挡板)
+                          </label>
+                          <input
+                            value={d.httpReportCallbackUrl}
+                            onChange={(e) =>
+                              patchDraft(m, { httpReportCallbackUrl: e.target.value })
+                            }
+                            placeholder="留空则优先回推客户端请求头携带地址"
+                            className="h-7 w-full rounded-[5px] border border-line-strong bg-panel px-2 font-mono text-[11px] text-ink"
+                          />
+                        </div>
+                        <div>
+                          <label className="mb-1 block text-ink-2">
+                            上行 MO 推送 URL (供外部客户接收上行)
+                          </label>
+                          <input
+                            value={d.httpMoCallbackUrl}
+                            onChange={(e) =>
+                              patchDraft(m, { httpMoCallbackUrl: e.target.value })
+                            }
+                            placeholder="留空则回推活跃客户端会话地址"
+                            className="h-7 w-full rounded-[5px] border border-line-strong bg-panel px-2 font-mono text-[11px] text-ink"
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  )}
 
                   {/* Advanced Chaos, Server Heartbeat, Report Distribution & Segment Fault */}
                   {expandedAdvId === id && (
@@ -2074,11 +2276,12 @@ export function MockGatewayPage({
                     </div>
                   )}
 
+                  </div>
                   {/* Combined Footer */}
                   <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line/70 pt-3">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="text-xs text-ink-3">快捷注入</span>
-                      <div className="inline-flex divide-x divide-line overflow-hidden rounded-[5px] border border-line bg-bench">
+                      <div className="inline-flex divide-x divide-line overflow-hidden rounded-[6px] border border-line bg-bench">
                         {FAULT_PRESETS.map((preset) => (
                           <button
                             key={preset.label}
@@ -2095,7 +2298,7 @@ export function MockGatewayPage({
                     <button
                       onClick={() => saveConfig(m)}
                       disabled={savingId === id}
-                      className="inline-flex items-center gap-1.5 rounded-[6px] border border-line-strong bg-bench px-3 py-1.5 text-xs font-medium text-ink transition-colors hover:border-brand hover:bg-panel hover:text-brand"
+                      className="inline-flex h-8 items-center gap-1.5 rounded-[6px] border border-line-strong bg-bench px-3 text-xs font-medium text-ink transition-colors hover:border-brand hover:bg-panel hover:text-brand"
                     >
                       <Save className="h-3.5 w-3.5 text-brand" />
                       <span>应用模拟参数</span>
@@ -2149,6 +2352,7 @@ export function MockGatewayPage({
             <option value="smgp3">SMGP 3.0</option>
             <option value="smpp34">SMPP 3.4</option>
             <option value="http_gw">HTTP 网关</option>
+            <option value="http_v3">HTTP V3 (新短信平台)</option>
           </select>
           <input
             value={moSrcPhone}
@@ -2309,9 +2513,15 @@ export function MockGatewayPage({
               <option value="smgp3">SMGP 3.0</option>
               <option value="smpp34">SMPP 3.4</option>
               <option value="http_gw">HTTP 网关</option>
+              <option value="http_v3">HTTP V3 (新短信平台)</option>
             </select>
             <button
               onClick={async () => {
+                if (!armClearInbox) {
+                  setArmClearInbox(true);
+                  return;
+                }
+                setArmClearInbox(false);
                 try {
                   if (inboxTab === 'mt') {
                     await api.clearMockInbox();
@@ -2325,10 +2535,20 @@ export function MockGatewayPage({
                   pushToast('error', err instanceof Error ? err.message : String(err));
                 }
               }}
-              className="inline-flex items-center gap-1 rounded-[5px] border border-line-strong bg-panel px-3 py-1.5 text-xs text-ink-2 hover:bg-bench"
+              className={`inline-flex items-center gap-1 rounded-[6px] border px-3 py-1.5 text-xs font-medium transition-colors ${
+                armClearInbox
+                  ? 'border-danger/50 bg-danger/10 text-danger'
+                  : 'border-line-strong bg-panel text-ink-2 hover:bg-bench'
+              }`}
             >
               <Trash2 className="h-3.5 w-3.5" />
-              <span>{inboxTab === 'mt' ? '清空收件箱' : '清空 MO'}</span>
+              <span>
+                {armClearInbox
+                  ? '再次点击确认清空'
+                  : inboxTab === 'mt'
+                    ? '清空收件箱'
+                    : '清空 MO'}
+              </span>
             </button>
           </div>
         </div>
@@ -2462,8 +2682,13 @@ export function MockGatewayPage({
 
       {/* New Stub Instance Modal */}
       {newInstanceOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[1px]">
-          <div className="w-full max-w-md rounded-[10px] border border-line bg-panel shadow-2xl">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[1px]"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setNewInstanceOpen(false);
+          }}
+        >
+          <div className="w-full max-w-md overflow-hidden rounded-[12px] border border-line bg-panel shadow-2xl">
             <div className="flex items-center justify-between border-b border-line px-5 py-3.5">
               <h2 className="text-sm font-semibold text-ink">新增自定义运营商挡板端口</h2>
               <button
@@ -2505,6 +2730,20 @@ export function MockGatewayPage({
                 >
                   HTTP 网关 (:8088)
                 </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setNewInstForm((p) => ({
+                      ...p,
+                      protocol: 'http_v3',
+                      name: '新短信平台 HTTP V3 挡板',
+                      port: 8089,
+                    }))
+                  }
+                  className="rounded border border-[#0891B2]/40 bg-[#0891B2]/10 px-2 py-0.5 text-[11px] font-medium text-[#0891B2] hover:bg-[#0891B2]/20"
+                >
+                  HTTP V3 新短信平台 (:8089)
+                </button>
               </div>
               <div>
                 <label className="mb-1 block text-ink-2">挡板名称</label>
@@ -2533,6 +2772,7 @@ export function MockGatewayPage({
                     <option value="smgp3">SMGP 3.0</option>
                     <option value="smpp34">SMPP 3.4 (国际)</option>
                     <option value="http_gw">HTTP 网关 (JSON API)</option>
+                    <option value="http_v3">HTTP V3 (新短信平台 /inter/sms/V3)</option>
                   </select>
                 </div>
                 <div>
@@ -2635,8 +2875,13 @@ export function MockGatewayPage({
 
       {/* Bulk JSON/CSV Import Modal */}
       {importModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[1px]">
-          <div className="w-full max-w-lg rounded-[10px] border border-line bg-panel shadow-2xl">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[1px]"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setImportModal(null);
+          }}
+        >
+          <div className="w-full max-w-lg overflow-hidden rounded-[12px] border border-line bg-panel shadow-2xl">
             <div className="flex items-center justify-between border-b border-line px-5 py-3.5">
               <h2 className="text-sm font-semibold text-ink">
                 批量导入{importModal.kind === 'accounts' ? ' SP 鉴权账号' : '挡板响应规则'}
@@ -2705,8 +2950,13 @@ export function MockGatewayPage({
 
       {/* External Integration Guide Modal */}
       {guideOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[1px]">
-          <div className="max-h-[85vh] w-full max-w-2xl overflow-y-auto rounded-[10px] border border-line bg-panel shadow-2xl">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[1px]"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setGuideOpen(false);
+          }}
+        >
+          <div className="max-h-[85vh] w-full max-w-2xl overflow-y-auto rounded-[12px] border border-line bg-panel shadow-2xl">
             <div className="flex items-center justify-between border-b border-line px-5 py-3.5">
               <h2 className="text-sm font-semibold text-ink">
                 外部压测客户端接入运营商挡板指南

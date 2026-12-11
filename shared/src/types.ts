@@ -1,4 +1,8 @@
-export type ProtocolType = 'cmpp2' | 'cmpp3' | 'sgip12' | 'smgp3' | 'smpp34' | 'http_gw';
+export type ProtocolType = 'cmpp2' | 'cmpp3' | 'sgip12' | 'smgp3' | 'smpp34' | 'http_gw' | 'http_v3';
+
+export type HttpV3SendMode = 'personality' | 'template';
+export type HttpV3SignFormat = 'hex' | 'hex_upper' | 'base64';
+export type HttpV3TimestampFormat = 'ms13' | 'dt14';
 
 export type EncodingMode = 'auto' | 'ucs2' | 'gbk' | 'gb18030' | 'ascii';
 
@@ -60,7 +64,21 @@ export interface ChannelConfig {
   extCode?: string;
   smppSystemType?: string; // Optional SMPP 3.4 system_type
   httpSendPath?: string; // Optional HTTP GW send endpoint path (default /sms/send)
-  httpCallbackUrl?: string; // Optional HTTP GW delivery report callback URL
+  httpCallbackUrl?: string; // Optional HTTP GW / V3 delivery report callback URL
+  httpMoCallbackUrl?: string; // Optional HTTP V3 MO uplink callback URL
+  httpCallbackHost?: string; // Optional HTTP V3 local callback listener bind host (default 127.0.0.1)
+  httpCallbackPort?: number; // Optional HTTP V3 local callback listener port (0 = ephemeral)
+  httpV3SendMode?: HttpV3SendMode; // HTTP V3 mode: 'personality' (/sendPersonality) or 'template' (/send)
+  httpV3TemplateCode?: string; // HTTP V3 templateCode when sendMode='template'
+  httpV3SignName?: string; // HTTP V3 optional signName
+  httpV3TemplateParamKey?: string; // HTTP V3 default JSON variable key when content is plain text
+  httpV3SignFormat?: HttpV3SignFormat; // HMAC-SHA1 output encoding: 'hex' | 'hex_upper' | 'base64'
+  httpBasePath?: string; // Optional context path prefix before /inter/sms/V3/* (e.g. /sms-gw)
+  httpAllowInsecureTls?: boolean; // Allow self-signed HTTPS certificates during customer integration
+  httpV3StrictHeaders?: boolean; // Strict spec mode: send only appKey/timestamp/sign/content-type (omit x-* helper headers)
+  httpV3NoSplitLongSms?: boolean; // Send <=1000-char SMS in a single HTTP V3 request without 70-char PDU splitting
+  httpV3TimestampFormat?: HttpV3TimestampFormat; // 'ms13' (UNIX ms, default) or 'dt14' (yyyyMMddHHmmss)
+  httpV3BizProperties?: string; // Optional default bizProperties passthrough value for sendPersonality
   createdAt?: string;
   updatedAt?: string;
 }
@@ -96,13 +114,18 @@ export interface SmsTemplate {
   updatedAt?: string;
 }
 
+export type ScenarioCategory = 'batch' | 'notify' | 'otp' | 'other';
+
 export interface ScenarioWeight {
   templateId: string;
   weight: number;
   customContent?: string;
+  category?: ScenarioCategory; // Message class for mixed-load breakdown (batch/notify/otp)
+  batchSize?: number; // Optional per-scenario phones per request (e.g. 500/10/1 for HTTP V3)
+  label?: string;
 }
 
-export type RateLimitUnit = 'logical' | 'pdu';
+export type RateLimitUnit = 'logical' | 'pdu' | 'sms';
 export type ChannelDispatchMode = 'equal' | 'by_connections' | 'weighted';
 
 export interface AuditLogEntry {
@@ -119,7 +142,9 @@ export interface SlaConfig {
   minSuccessRatePct: number;
   maxP99LatencyMs: number;
   maxConsecutiveFailures: number;
+  maxPendingReports?: number; // Optional backlog threshold for circuit-break / throttle
   autoStopOnBreach: boolean;
+  autoThrottleOnBreach?: boolean; // Throttle live QPS by 50% on breach instead of immediate stop
 }
 
 export interface SlaEvaluation {
@@ -195,14 +220,26 @@ export interface FailedSample {
   latencyMs?: number;
 }
 
+export interface LatencyBucket {
+  label: string;
+  minMs: number;
+  maxMs: number | null;
+  count: number;
+  pct: number;
+}
+
 export interface LatencyStats {
   min: number;
   avg: number;
   p50: number;
+  p75?: number;
   p90: number;
   p95: number;
   p99: number;
   max: number;
+  count?: number;
+  stdDev?: number;
+  buckets?: LatencyBucket[];
 }
 
 export interface ChannelMetrics {
@@ -222,6 +259,42 @@ export interface ChannelMetrics {
   windowCapacity: number;
 }
 
+export interface CategoryMetrics {
+  category: ScenarioCategory;
+  requestsSent: number;
+  requestsSuccess: number;
+  requestsFailed: number;
+  submittedPhones: number;
+  returnedSmsIds: number;
+  phoneReturnRate: number; // %
+  submitSuccessRate: number; // %
+  submitAvgMs: number;
+  submitP95Ms: number;
+  submitP99Ms: number;
+  reportsUnique: number;
+  reportsDelivered: number;
+  reportsFailed: number;
+  reportsDuplicate: number;
+  reportRecoveryRate: number; // unique reports / returned smsIds (%)
+  deliveryRate: number; // DELIVRD / returned smsIds (%)
+  duplicateRate: number; // duplicate / total received (%)
+  within10sRate: number; // DELIVRD within 10s / returned smsIds (%)
+  within30sRate: number; // DELIVRD within 30s / returned smsIds (%)
+  reportAvgMs: number;
+  reportP95Ms: number;
+  reportP99Ms: number;
+  billedCost: number;
+}
+
+export interface AcceptanceCheckItem {
+  key: string;
+  name: string;
+  target: string;
+  actual: string;
+  passed: boolean;
+  note?: string;
+}
+
 export interface MetricsSnapshot {
   runId: string;
   status: TestRunStatus;
@@ -231,14 +304,32 @@ export interface MetricsSnapshot {
   targetQps: number;
   pduTps: number;
   logicalTps: number;
+  smsTps?: number; // Effective recipient SMS items/sec (accounting for batchPhonesPerSubmit)
   respTps: number;
   reportTps: number;
+  avgPduTps?: number;
+  avgLogicalTps?: number;
+  avgSmsTps?: number;
+  peakPduTps?: number;
+  peakLogicalTps?: number;
+  peakSmsTps?: number;
+  peakRespTps?: number;
+  peakReportTps?: number;
   totalLogicalSent: number;
   totalPduSent: number;
+  totalSmsCount?: number; // Total recipient SMS items submitted across all HTTP/binary submits
+  totalSubmittedPhones?: number; // Total phone numbers submitted in requests
+  totalReturnedSmsIds?: number; // Total smsIds returned in customerResults (or msgIds)
+  phoneReturnRate?: number; // totalReturnedSmsIds / totalSubmittedPhones * 100
+  totalBilledCost?: number; // Sum of callback `cost` billing units (separate from smsId count)
   totalPduSuccess: number;
   totalPduFailed: number;
   totalSubmitTimeout: number;
   totalReportsReceived: number;
+  totalReportsUnique?: number; // Deduplicated received reports by smsId
+  totalReportsDuplicate?: number; // Duplicate callback pushes by smsId
+  duplicateReportRate?: number; // duplicate / totalReportsReceived * 100
+  reportRecoveryRate?: number; // unique / totalReturnedSmsIds * 100
   totalReportsDelivered: number;
   totalReportsFailed: number;
   pendingReports: number;
@@ -246,6 +337,9 @@ export interface MetricsSnapshot {
   reportDeliveryRate: number;
   submitLatency: LatencyStats;
   reportLatency: LatencyStats;
+  e2eReportLatency?: LatencyStats; // reportTime - submitTime from callback payload (when available)
+  categoryMetrics?: CategoryMetrics[];
+  acceptanceChecks?: AcceptanceCheckItem[];
   errorCodes: Record<string, number>;
   channelMetrics: ChannelMetrics[];
   sla?: SlaEvaluation;
@@ -417,6 +511,16 @@ export interface MockGatewayConfig {
   sgipCallbackHost?: string;
   sgipCallbackPort?: number;
   sgipCallbackPoolSize?: number;
+  httpReportCallbackUrl?: string; // Optional fixed delivery report callback URL for HTTP V3/GW external clients
+  httpMoCallbackUrl?: string; // Optional fixed MO uplink callback URL for HTTP V3/GW external clients
+  httpV3SignFormat?: HttpV3SignFormat; // HMAC-SHA1 digest format used on outbound callbacks (default 'hex')
+  httpV3StrictTimestamp?: boolean; // Enforce 30s timestamp window on HTTP V3 requests (default true)
+  httpV3CallbackStats?: {
+    successCount: number;
+    nonSuccessCount: number;
+    retryCount: number;
+    successRatePct: number;
+  };
   maxWriteBufferBytes?: number;
   activeSessions: number;
   totalReceived: number;
@@ -823,4 +927,101 @@ export interface PaginatedResult<T> {
   total: number;
   limit: number;
   offset: number;
+}
+
+export interface HttpV3ProbeAttempt {
+  signFormat: HttpV3SignFormat;
+  timestampFormat: HttpV3TimestampFormat;
+  httpStatus: number;
+  code: string;
+  message: string;
+  latencyMs: number;
+  ok: boolean;
+}
+
+export interface HttpV3DiagnosticResult {
+  ok: boolean;
+  endpointUrl: string;
+  matchedSignFormat?: HttpV3SignFormat;
+  matchedTimestampFormat?: HttpV3TimestampFormat;
+  clockSkewMs?: number;
+  clockWarning?: string;
+  serverDateHeader?: string;
+  attempts: HttpV3ProbeAttempt[];
+  curlCommand: string;
+  suggestedPatch?: Partial<ChannelConfig>;
+  error?: string;
+}
+
+export interface HttpV3CallbackEventRecord {
+  id: string;
+  receivedAt: string;
+  kind: 'report' | 'mo';
+  path: string;
+  remoteIp: string;
+  itemCount: number;
+  signVerified?: boolean;
+  signFormatMatched?: HttpV3SignFormat;
+  signError?: string;
+  duplicateSmsIds: number;
+  bizPropertiesSamples: string[];
+  headers: Record<string, string>;
+  items: Array<Record<string, unknown>>;
+}
+
+export interface HttpV3CallbackReceiverConfig {
+  listenHost: string;
+  listenPort: number;
+  publicHost?: string;
+  verifySign: boolean;
+  appKey?: string;
+  appSecret?: string;
+  strictTimestamp?: boolean;
+}
+
+export interface HttpV3CallbackReceiverStatus {
+  running: boolean;
+  config: HttpV3CallbackReceiverConfig;
+  actualPort: number;
+  reportUrl: string;
+  moUrl: string;
+  totalRequests: number;
+  totalReportItems: number;
+  totalMoItems: number;
+  signPassed: number;
+  signFailed: number;
+  duplicateSmsIds: number;
+  bizPropertiesCount: number;
+  recentEvents: HttpV3CallbackEventRecord[];
+  lastError?: string;
+}
+
+export interface HttpV3IdempotencyTestResult {
+  requestId: string;
+  firstCall: {
+    httpStatus: number;
+    code: string;
+    message: string;
+    latencyMs: number;
+    bizId?: string;
+    smsIds: string[];
+    rawBody: Record<string, unknown>;
+  };
+  secondCall: {
+    httpStatus: number;
+    code: string;
+    message: string;
+    latencyMs: number;
+    bizId?: string;
+    smsIds: string[];
+    rawBody: Record<string, unknown>;
+  };
+  idempotencyVerdict: 'deduplicated' | 'rejected_duplicate' | 'accepted_both';
+  verdictDetail: string;
+}
+
+export interface HttpV3ErrorCodeItem {
+  code: string;
+  numeric: number;
+  message: string;
 }

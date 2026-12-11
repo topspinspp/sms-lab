@@ -101,7 +101,7 @@ export class DynamicRateLimiter {
   consumeExtra(count: number, elapsedMs = 0): boolean {
     if (count <= 0) return this.tokens >= 1;
     const qps = this.getTargetQps(elapsedMs);
-    const maxDebt = Math.max(20, qps * 0.5);
+    const maxDebt = Math.max(1000, qps * 1.5);
     this.tokens = Math.max(-maxDebt, this.tokens - count);
     return this.tokens >= 1;
   }

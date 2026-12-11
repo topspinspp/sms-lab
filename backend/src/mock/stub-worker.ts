@@ -7,6 +7,7 @@ import type {
 } from '@sms-lab/shared';
 import { CmppMockServer } from '../protocols/cmpp/mock-server.js';
 import { HttpGwMockServer } from '../protocols/http-gw/mock-server.js';
+import { HttpV3MockServer } from '../protocols/http-v3/mock-server.js';
 import { SgipMockServer } from '../protocols/sgip/mock-server.js';
 import { SmgpMockServer } from '../protocols/smgp/mock-server.js';
 import { SmppMockServer } from '../protocols/smpp/mock-server.js';
@@ -59,11 +60,32 @@ const initialCfg: MockGatewayConfig = {
   workerIsolated: true,
 };
 
+let inboxIpcSec = 0;
+let inboxIpcCount = 0;
+let pktIpcSec = 0;
+let pktIpcCount = 0;
+const STUB_INBOX_IPC_MAX_PER_SEC = 300;
+const STUB_PKT_IPC_MAX_PER_SEC = 250;
+
 const handler = {
   onInboxItem: (item: MockInboxItem) => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (nowSec !== inboxIpcSec) {
+      inboxIpcSec = nowSec;
+      inboxIpcCount = 0;
+    }
+    if (inboxIpcCount >= STUB_INBOX_IPC_MAX_PER_SEC) return;
+    inboxIpcCount++;
     port.postMessage({ type: 'inbox', item });
   },
   onPacket: (direction: 'inbound' | 'outbound', frame: Buffer) => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (nowSec !== pktIpcSec) {
+      pktIpcSec = nowSec;
+      pktIpcCount = 0;
+    }
+    if (pktIpcCount >= STUB_PKT_IPC_MAX_PER_SEC) return;
+    pktIpcCount++;
     const copy = new Uint8Array(frame);
     port.postMessage({ type: 'packet', direction, frame: copy }, [copy.buffer]);
   },
@@ -86,6 +108,14 @@ function createServer(cfg: MockGatewayConfig) {
   }
   if (cfg.protocol === 'http_gw') {
     return new HttpGwMockServer({
+      initialConfig: cfg,
+      stubEngine,
+      onInboxItem: handler.onInboxItem,
+      onPacket: handler.onPacket,
+    });
+  }
+  if (cfg.protocol === 'http_v3') {
+    return new HttpV3MockServer({
       initialConfig: cfg,
       stubEngine,
       onInboxItem: handler.onInboxItem,

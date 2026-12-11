@@ -34,6 +34,7 @@ import { CmppMockServer } from '../protocols/cmpp/mock-server.js';
 import { decodeSmsBody } from '../protocols/codec-helper.js';
 import type { MoDeliverEvent, RawPacketEvent } from '../protocols/common.js';
 import { HttpGwMockServer } from '../protocols/http-gw/mock-server.js';
+import { HttpV3MockServer } from '../protocols/http-v3/mock-server.js';
 import { SgipMockServer } from '../protocols/sgip/mock-server.js';
 import { SmgpMockServer } from '../protocols/smgp/mock-server.js';
 import { SmppMockServer } from '../protocols/smpp/mock-server.js';
@@ -46,6 +47,7 @@ export type MockServerInstance =
   | SmgpMockServer
   | SmppMockServer
   | HttpGwMockServer
+  | HttpV3MockServer
   | WorkerStubProxy;
 
 export interface MockManagerOptions {
@@ -77,14 +79,14 @@ const CARRIER_META: Array<{
   { carrier: 'cucc', label: '中国联通 (SGIP)', protocols: ['sgip12'], alwaysShow: true },
   { carrier: 'ctcc', label: '中国电信 (SMGP)', protocols: ['smgp3'], alwaysShow: true },
   { carrier: 'intl', label: '国际短信 (SMPP)', protocols: ['smpp34'], alwaysShow: false },
-  { carrier: 'http', label: 'HTTP 网关', protocols: ['http_gw'], alwaysShow: false },
+  { carrier: 'http', label: 'HTTP 网关', protocols: ['http_gw', 'http_v3'], alwaysShow: false },
 ];
 
 function protocolToCarrier(proto: ProtocolType): CarrierKey {
   if (proto === 'sgip12') return 'cucc';
   if (proto === 'smgp3') return 'ctcc';
   if (proto === 'smpp34') return 'intl';
-  if (proto === 'http_gw') return 'http';
+  if (proto === 'http_gw' || proto === 'http_v3') return 'http';
   return 'cmcc';
 }
 
@@ -399,6 +401,14 @@ export class MockManager {
         onPacket: handler.onPacket,
       });
     }
+    if (cfg.protocol === 'http_v3') {
+      return new HttpV3MockServer({
+        initialConfig: cfg,
+        stubEngine: this.stubEngine,
+        onInboxItem: handler.onInboxItem,
+        onPacket: handler.onPacket,
+      });
+    }
     return new SmgpMockServer(cfg, handler, this.stubEngine);
   }
 
@@ -494,7 +504,7 @@ export class MockManager {
     }
     if (this.db) {
       this.pendingInboxWrites.set(item.id, item);
-      if (this.pendingInboxWrites.size >= 200) {
+      if (this.pendingInboxWrites.size >= 500) {
         this.flushPersistenceBuffers();
       }
     }
@@ -662,6 +672,10 @@ export class MockManager {
     sgipCallbackHost?: string;
     sgipCallbackPort?: number;
     sgipCallbackPoolSize?: number;
+    httpReportCallbackUrl?: string;
+    httpMoCallbackUrl?: string;
+    httpV3SignFormat?: MockGatewayConfig['httpV3SignFormat'];
+    httpV3StrictTimestamp?: boolean;
     maxWriteBufferBytes?: number;
   }): Promise<MockGatewayConfig> {
     for (const existing of this.servers.values()) {
@@ -699,6 +713,10 @@ export class MockManager {
       sgipCallbackHost: input.sgipCallbackHost ?? (input.protocol === 'sgip12' ? 'auto' : undefined),
       sgipCallbackPort: input.sgipCallbackPort ?? (input.protocol === 'sgip12' ? 8802 : undefined),
       sgipCallbackPoolSize: input.sgipCallbackPoolSize,
+      httpReportCallbackUrl: input.httpReportCallbackUrl,
+      httpMoCallbackUrl: input.httpMoCallbackUrl,
+      httpV3SignFormat: input.httpV3SignFormat,
+      httpV3StrictTimestamp: input.httpV3StrictTimestamp,
       maxWriteBufferBytes: input.maxWriteBufferBytes,
       activeSessions: 0,
       totalReceived: 0,
@@ -911,6 +929,7 @@ export class MockManager {
       smgp3: { inboundTps: 0, reportTps: 0, sessions: 0 },
       smpp34: { inboundTps: 0, reportTps: 0, sessions: 0 },
       http_gw: { inboundTps: 0, reportTps: 0, sessions: 0 },
+      http_v3: { inboundTps: 0, reportTps: 0, sessions: 0 },
     };
     const perInstance: StubTelemetryPoint['perInstance'] = {};
 

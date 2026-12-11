@@ -7,6 +7,11 @@ import type {
   EncodingMode,
   EncodingPreviewResult,
   FailedSample,
+  HttpV3CallbackReceiverConfig,
+  HttpV3CallbackReceiverStatus,
+  HttpV3DiagnosticResult,
+  HttpV3ErrorCodeItem,
+  HttpV3IdempotencyTestResult,
   LoadTestConfig,
   LoadTestPlan,
   MetricsSnapshot,
@@ -353,11 +358,31 @@ export const api = {
     sgipCallbackHost?: string;
     sgipCallbackPort?: number;
     sgipCallbackPoolSize?: number;
+    httpReportCallbackUrl?: string;
+    httpMoCallbackUrl?: string;
+    httpV3SignFormat?: 'hex' | 'hex_upper' | 'base64';
+    httpV3StrictTimestamp?: boolean;
     maxWriteBufferBytes?: number;
   }) =>
     request<MockGatewayConfig>('/api/stub/instances', {
       method: 'POST',
       body: JSON.stringify(body),
+    }),
+  createHttpV3SelfTestPair: (body?: {
+    port?: number;
+    appKey?: string;
+    appSecret?: string;
+    sendMode?: 'personality' | 'template';
+    signFormat?: 'hex' | 'hex_upper' | 'base64';
+  }) =>
+    request<{
+      stub: MockGatewayConfig;
+      channel: ChannelConfig;
+      stubCreated: boolean;
+      channelCreated: boolean;
+    }>('/api/stub/presets/http-v3-pair', {
+      method: 'POST',
+      body: JSON.stringify(body ?? {}),
     }),
   updateStubInstance: (id: string, patch: Partial<MockGatewayConfig>) =>
     request<MockGatewayConfig>(`/api/stub/instances/${encodeURIComponent(id)}`, {
@@ -639,4 +664,73 @@ export const api = {
   getRunExportUrl: (id: string, format: 'json' | 'csv' | 'html') =>
     `/api/load-tests/${encodeURIComponent(id)}/export?format=${format}`,
   clearPackets: () => request<{ ok: boolean }>('/api/packets', { method: 'DELETE' }),
+
+  // HTTP V3 Integration Workbench
+  getHttpV3ErrorCodes: () => request<HttpV3ErrorCodeItem[]>('/api/http-v3/error-codes'),
+  diagnoseHttpV3: (body: {
+    channelId?: string;
+    host?: string;
+    port?: number;
+    account?: string;
+    password?: string;
+    httpBasePath?: string;
+    httpSendPath?: string;
+    httpAllowInsecureTls?: boolean;
+    httpV3SendMode?: 'personality' | 'template';
+    httpV3TemplateCode?: string;
+    httpV3SignName?: string;
+    httpV3TemplateParamKey?: string;
+    httpV3SignFormat?: 'hex' | 'hex_upper' | 'base64';
+    httpV3TimestampFormat?: 'ms13' | 'dt14';
+    httpV3BizProperties?: string;
+  }) =>
+    request<HttpV3DiagnosticResult>('/api/http-v3/diagnose', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  queryHttpV3Templates: (channelId: string, pageNum = 1, pageSize = 20) =>
+    request<Record<string, unknown>>(
+      `/api/http-v3/channels/${encodeURIComponent(channelId)}/templates`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ pageNum, pageSize }),
+      }
+    ),
+  queryHttpV3TemplateByCode: (channelId: string, templateCode: string) =>
+    request<Record<string, unknown>>(
+      `/api/http-v3/channels/${encodeURIComponent(channelId)}/templates/${encodeURIComponent(templateCode)}`,
+      { method: 'POST' }
+    ),
+  testHttpV3Idempotency: (
+    channelId: string,
+    body: {
+      phone: string;
+      content: string;
+      requestId?: string;
+      bizProperties?: string;
+      timer?: string;
+    }
+  ) =>
+    request<HttpV3IdempotencyTestResult>(
+      `/api/http-v3/channels/${encodeURIComponent(channelId)}/idempotency-test`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }
+    ),
+  getHttpV3CallbackReceiver: () =>
+    request<HttpV3CallbackReceiverStatus>('/api/http-v3/callback-receiver'),
+  startHttpV3CallbackReceiver: (config: Partial<HttpV3CallbackReceiverConfig>) =>
+    request<HttpV3CallbackReceiverStatus>('/api/http-v3/callback-receiver/start', {
+      method: 'POST',
+      body: JSON.stringify(config),
+    }),
+  stopHttpV3CallbackReceiver: () =>
+    request<HttpV3CallbackReceiverStatus>('/api/http-v3/callback-receiver/stop', {
+      method: 'POST',
+    }),
+  resetHttpV3CallbackReceiver: () =>
+    request<HttpV3CallbackReceiverStatus>('/api/http-v3/callback-receiver/reset', {
+      method: 'POST',
+    }),
 };

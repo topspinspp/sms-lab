@@ -49,6 +49,22 @@ function buildConfigSignature(ch: ChannelConfig): string {
     Boolean(ch.reconnectEnabled),
     Boolean(ch.autoPrefix86),
     ch.extCode ?? '',
+    ch.httpSendPath ?? '',
+    ch.httpCallbackUrl ?? '',
+    ch.httpMoCallbackUrl ?? '',
+    ch.httpCallbackHost ?? '',
+    ch.httpCallbackPort ?? 0,
+    ch.httpV3SendMode ?? '',
+    ch.httpV3TemplateCode ?? '',
+    ch.httpV3SignName ?? '',
+    ch.httpV3TemplateParamKey ?? '',
+    ch.httpV3SignFormat ?? '',
+    ch.httpBasePath ?? '',
+    Boolean(ch.httpAllowInsecureTls),
+    Boolean(ch.httpV3StrictHeaders),
+    Boolean(ch.httpV3NoSplitLongSms),
+    ch.httpV3TimestampFormat ?? '',
+    ch.httpV3BizProperties ?? '',
   ]);
 }
 

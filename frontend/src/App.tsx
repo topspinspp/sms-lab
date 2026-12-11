@@ -158,11 +158,13 @@ export default function App() {
     if (window.location.hash !== `#${tab}`) {
       window.history.pushState(null, '', `#${tab}`);
     }
+    window.scrollTo({ top: 0, left: 0, behavior: 'instant' as ScrollBehavior });
   }, []);
 
   useEffect(() => {
     const onHashChange = () => {
       setActiveTabState(getInitialTab());
+      window.scrollTo({ top: 0, left: 0, behavior: 'instant' as ScrollBehavior });
     };
     window.addEventListener('hashchange', onHashChange);
     return () => window.removeEventListener('hashchange', onHashChange);
@@ -645,7 +647,7 @@ export default function App() {
             className="w-full max-w-sm space-y-4 rounded-[10px] border border-line bg-panel p-6 shadow-2xl"
           >
             <div>
-              <h2 className="text-base font-semibold text-ink">SMS-Lab 访问口令验证</h2>
+              <h2 className="text-base font-semibold text-ink">SMS-Lab · Ant Edition 访问口令验证</h2>
               <p className="mt-1 text-xs text-ink-3">
                 当前服务端已启用访问保护（SMS_LAB_AUTH_TOKEN），请输入口令解锁工作台
               </p>

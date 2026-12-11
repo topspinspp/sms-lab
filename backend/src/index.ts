@@ -12,6 +12,7 @@ import { ChannelPoolManager } from './engine/channel-pool.js';
 import { LoadRunner } from './engine/load-runner.js';
 import { PacketCaptureBuffer } from './engine/packet-capture.js';
 import { MockManager } from './mock/mock-manager.js';
+import { HttpV3CallbackReceiver } from './protocols/http-v3/callback-receiver.js';
 
 export interface SmsLabAppOptions {
   port?: number;
@@ -165,6 +166,11 @@ export async function createSmsLabApp(options: SmsLabAppOptions = {}) {
     onRunStateChange: (run) => wsHub.emitRunState(run),
   });
 
+  const httpV3CallbackReceiver = new HttpV3CallbackReceiver({
+    onDeliver: (mo) => mockManager.recordMoMessage(mo),
+    onPacket: (pkt) => packetCapture.record(pkt),
+  });
+
   if (!stubOnly) {
     channelPool.startAutoConnect();
   }
@@ -177,6 +183,7 @@ export async function createSmsLabApp(options: SmsLabAppOptions = {}) {
       packetCapture,
       loadRunner,
       channelPool,
+      httpV3CallbackReceiver,
       version: readAppVersion(),
       mode: stubOnly ? 'stub' : 'full',
       authToken,
@@ -258,6 +265,7 @@ export async function createSmsLabApp(options: SmsLabAppOptions = {}) {
 
   const shutdown = async () => {
     await loadRunner.stopRun().catch(() => {});
+    await httpV3CallbackReceiver.stop().catch(() => {});
     await channelPool.shutdown().catch(() => {});
     await mockManager.stopAll().catch(() => {});
     wsHub.close();
@@ -291,7 +299,7 @@ if (isMain) {
   createSmsLabApp()
     .then(({ port, mockManager, shutdown }) => {
       installGracefulShutdown(shutdown);
-      console.log(`[SMS-Lab] Server listening on http://127.0.0.1:${port}`);
+      console.log(`[SMS-Lab · Ant Edition] Server listening on http://127.0.0.1:${port}`);
       const statuses = mockManager.getStatuses();
       const endpoints = statuses
         .filter((m) => m.running)

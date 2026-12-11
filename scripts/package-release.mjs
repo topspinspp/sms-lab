@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const rootPkg = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8'));
 const version = String(rootPkg.version || '1.0.0');
-const releaseName = `sms-lab-v${version}`;
+const releaseName = `sms-lab-ant-edition-v${version}`;
 const releaseDir = path.join(rootDir, 'release');
 const stageDir = path.join(releaseDir, releaseName);
 
@@ -490,7 +490,7 @@ function main() {
     '{',
     '  cat <<EOF',
     '[Unit]',
-    'Description=SMS-Lab SMS Protocol Load Testing & Carrier Stub Platform',
+    'Description=SMS-Lab Ant Edition - SMS Protocol Load Testing & Carrier Stub Platform',
     'After=network.target',
     '',
     '[Service]',
@@ -538,6 +538,7 @@ function main() {
   // 6. Write release manifest
   const buildInfo = {
     name: rootPkg.name,
+    edition: 'Ant Edition',
     version,
     builtAt: new Date().toISOString(),
     nodeVersion: process.version,

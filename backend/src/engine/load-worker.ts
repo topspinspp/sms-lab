@@ -5,6 +5,7 @@ import {
   type FailedSample,
   type LoadTestConfig,
   type ProtocolType,
+  type ScenarioCategory,
 } from '@sms-lab/shared';
 import {
   materializePreparedSms,
@@ -13,6 +14,12 @@ import {
 } from '../protocols/codec-helper.js';
 import type { ISmsClient, MoDeliverEvent, RawPacketEvent } from '../protocols/common.js';
 import { createSmsClient } from '../protocols/inspector.js';
+import {
+  findLatencyBucketIndex,
+  parseV3DateTimeToMs,
+  REPORT_LATENCY_EDGES,
+  SUBMIT_LATENCY_EDGES,
+} from './metrics.js';
 import { DynamicRateLimiter, getStagesTotalDurationSec } from './rate-limiter.js';
 
 export interface LoadWorkerChannelShard {
@@ -20,12 +27,19 @@ export interface LoadWorkerChannelShard {
   connections: number;
 }
 
+export interface LoadWorkerScenarioInput {
+  weight: number;
+  content: string;
+  category?: ScenarioCategory;
+  batchSize?: number;
+}
+
 export interface LoadWorkerInitData {
   workerId: number;
   config: LoadTestConfig;
   channelShards: LoadWorkerChannelShard[];
   workerChannelWeights?: Record<string, number>;
-  scenarios: Array<{ weight: number; content: string }>;
+  scenarios: LoadWorkerScenarioInput[];
   seqStartOffset: number;
 }
 
@@ -43,21 +57,61 @@ export interface WorkerChannelDelta {
   windowCapacity: number;
 }
 
+export interface WorkerLatencyExact {
+  count: number;
+  sum: number;
+  sumSq: number;
+  min: number;
+  max: number;
+  bucketCounts: number[];
+}
+
+export interface WorkerCategoryDelta {
+  category: ScenarioCategory;
+  requestsSent: number;
+  requestsSuccess: number;
+  requestsFailed: number;
+  submittedPhones: number;
+  returnedSmsIds: number;
+  reportsUnique: number;
+  reportsDelivered: number;
+  reportsFailed: number;
+  reportsDuplicate: number;
+  deliveredWithin10s: number;
+  deliveredWithin30s: number;
+  billedCost: number;
+  submitLatencies: number[];
+  reportLatencies: number[];
+  submitLatencyExact?: WorkerLatencyExact;
+  reportLatencyExact?: WorkerLatencyExact;
+}
+
 export interface WorkerMetricsDelta {
   workerId: number;
   logicalSent: number;
   pduSent: number;
+  smsCount: number;
+  submittedPhones: number;
+  returnedSmsIds: number;
+  billedCost: number;
   pduSuccess: number;
   pduFailed: number;
   submitTimeout: number;
   respCount: number;
   reportCount: number;
+  reportsUnique: number;
+  reportsDuplicate: number;
   reportsDelivered: number;
   reportsFailed: number;
   pendingReports: number;
   consecutiveFailures: number;
   submitLatencies: number[];
   reportLatencies: number[];
+  e2eLatencies?: number[];
+  submitLatencyExact?: WorkerLatencyExact;
+  reportLatencyExact?: WorkerLatencyExact;
+  e2eLatencyExact?: WorkerLatencyExact;
+  categoryDeltas?: WorkerCategoryDelta[];
   errorCodes: Record<string, number>;
   channelDeltas: WorkerChannelDelta[];
   failedSamples: Array<Omit<FailedSample, 'id' | 'timestamp'>>;
@@ -67,11 +121,15 @@ interface PendingReportEntry {
   sentAtMs: number;
   channelId: string;
   remaining: number;
+  category?: ScenarioCategory;
 }
 
 interface CompiledScenario {
   weight: number;
+  pickWeight: number;
   content: string;
+  category?: ScenarioCategory;
+  batchSize?: number;
   hasPlaceholders: boolean;
   precompiled?: FastPreparedSms;
 }
@@ -143,6 +201,8 @@ async function main() {
   const init = workerData as LoadWorkerInitData;
   const { workerId, config, channelShards, workerChannelWeights, scenarios, seqStartOffset } = init;
 
+  const hasHeteroBatch =
+    config.rateLimitUnit === 'sms' || scenarios.some((s) => s.batchSize && s.batchSize > 0);
   const compiledScenarios: CompiledScenario[] = scenarios.map((s) => {
     const hasPlaceholders = PLACEHOLDER_RE.test(s.content);
     let precompiled: FastPreparedSms | undefined;
@@ -158,20 +218,24 @@ async function main() {
         precompiled = undefined;
       }
     }
+    const effBatch = Math.max(1, s.batchSize ?? config.batchPhonesPerSubmit ?? 1);
     return {
       weight: s.weight,
+      pickWeight: hasHeteroBatch ? s.weight / effBatch : s.weight,
       content: s.content,
+      category: s.category,
+      batchSize: s.batchSize,
       hasPlaceholders,
       precompiled,
     };
   });
 
-  const totalWeight = compiledScenarios.reduce((acc, s) => acc + s.weight, 0);
+  const totalWeight = compiledScenarios.reduce((acc, s) => acc + s.pickWeight, 0);
   const pickScenario = (): CompiledScenario => {
     if (compiledScenarios.length === 1) return compiledScenarios[0];
     let r = Math.random() * totalWeight;
     for (const s of compiledScenarios) {
-      r -= s.weight;
+      r -= s.pickWeight;
       if (r <= 0) return s;
     }
     return compiledScenarios[0];
@@ -211,16 +275,70 @@ async function main() {
   // Delta accumulators flushed to main thread every 500ms
   let dLogicalSent = 0;
   let dPduSent = 0;
+  let dSmsCount = 0;
+  let dSubmittedPhones = 0;
+  let dReturnedSmsIds = 0;
+  let dBilledCost = 0;
   let dPduSuccess = 0;
   let dPduFailed = 0;
   let dSubmitTimeout = 0;
   let dRespCount = 0;
   let dReportCount = 0;
+  let dReportsUnique = 0;
+  let dReportsDuplicate = 0;
   let dReportsDelivered = 0;
   let dReportsFailed = 0;
   let consecutiveFailures = 0;
   let submitLatencies: number[] = [];
   let reportLatencies: number[] = [];
+  let e2eLatencies: number[] = [];
+  const createExactAcc = (len: number): WorkerLatencyExact => ({
+    count: 0,
+    sum: 0,
+    sumSq: 0,
+    min: Number.POSITIVE_INFINITY,
+    max: 0,
+    bucketCounts: new Array<number>(len).fill(0),
+  });
+  let submitExact = createExactAcc(SUBMIT_LATENCY_EDGES.length + 1);
+  let reportExact = createExactAcc(REPORT_LATENCY_EDGES.length + 1);
+  let e2eExact = createExactAcc(REPORT_LATENCY_EDGES.length + 1);
+  const recordExactLatency = (acc: WorkerLatencyExact, val: number, edges: readonly number[]) => {
+    const v = Math.max(0, val);
+    acc.count++;
+    acc.sum += v;
+    acc.sumSq += v * v;
+    if (v < acc.min) acc.min = v;
+    if (v > acc.max) acc.max = v;
+    acc.bucketCounts[findLatencyBucketIndex(v, edges)]++;
+  };
+  let categoryDeltaMap = new Map<ScenarioCategory, WorkerCategoryDelta>();
+  const getCatDelta = (category: ScenarioCategory): WorkerCategoryDelta => {
+    let cd = categoryDeltaMap.get(category);
+    if (!cd) {
+      cd = {
+        category,
+        requestsSent: 0,
+        requestsSuccess: 0,
+        requestsFailed: 0,
+        submittedPhones: 0,
+        returnedSmsIds: 0,
+        reportsUnique: 0,
+        reportsDelivered: 0,
+        reportsFailed: 0,
+        reportsDuplicate: 0,
+        deliveredWithin10s: 0,
+        deliveredWithin30s: 0,
+        billedCost: 0,
+        submitLatencies: [],
+        reportLatencies: [],
+        submitLatencyExact: createExactAcc(SUBMIT_LATENCY_EDGES.length + 1),
+        reportLatencyExact: createExactAcc(REPORT_LATENCY_EDGES.length + 1),
+      };
+      categoryDeltaMap.set(category, cd);
+    }
+    return cd;
+  };
   let errorCodes: Record<string, number> = {};
   let failedSamples: Array<Omit<FailedSample, 'id' | 'timestamp'>> = [];
 
@@ -308,11 +426,13 @@ async function main() {
           client.onReport = (rpt) => {
             const mapKey = `${rpt.protocol}:${rpt.msgId}`;
             const entry = pendingReports.get(mapKey);
+            const isDup = Boolean(rpt.isDuplicate);
             let rptLatency: number | undefined;
-            if (entry) {
+            if (entry && !isDup) {
               entry.remaining = Math.max(0, entry.remaining - 1);
               if (entry.remaining <= 0) pendingReports.delete(mapKey);
               rptLatency = performance.now() - entry.sentAtMs;
+              recordExactLatency(reportExact, rptLatency, REPORT_LATENCY_EDGES);
               if (reportLatencies.length < 256) {
                 reportLatencies.push(rptLatency);
               } else {
@@ -320,16 +440,54 @@ async function main() {
                 reportLatencies[idx] = rptLatency;
               }
             }
+            if (!isDup && rpt.submitTime && rpt.doneTime) {
+              const sMs = parseV3DateTimeToMs(rpt.submitTime);
+              const dMs = parseV3DateTimeToMs(rpt.doneTime);
+              if (sMs !== null && dMs !== null) {
+                const e2eMs = Math.max(0, dMs - sMs);
+                recordExactLatency(e2eExact, e2eMs, REPORT_LATENCY_EDGES);
+                if (e2eLatencies.length < 256) {
+                  e2eLatencies.push(e2eMs);
+                } else {
+                  e2eLatencies[Math.floor(Math.random() * 256)] = e2eMs;
+                }
+              }
+            }
             dReportCount++;
             const cid = entry?.channelId ?? shard.channel.id;
             const cd = channelDeltaMap.get(cid);
+            const cat = entry?.category ? getCatDelta(entry.category) : undefined;
+            if (isDup) {
+              dReportsDuplicate++;
+              if (cat) cat.reportsDuplicate++;
+              return;
+            }
+            dReportsUnique++;
+            const costUnits = rpt.cost && rpt.cost > 0 ? rpt.cost : 1;
+            dBilledCost += costUnits;
+            if (cat) {
+              cat.reportsUnique++;
+              cat.billedCost += costUnits;
+              if (rptLatency !== undefined) {
+                recordExactLatency(cat.reportLatencyExact!, rptLatency, REPORT_LATENCY_EDGES);
+                if (cat.reportLatencies.length < 128) cat.reportLatencies.push(rptLatency);
+                else cat.reportLatencies[Math.floor(Math.random() * 128)] = rptLatency;
+              }
+            }
             if (cd) cd.reportsReceived++;
             if (rpt.isDelivered) {
               dReportsDelivered++;
               if (cd) cd.reportsDelivered++;
+              if (cat) {
+                cat.reportsDelivered++;
+                const lat = rptLatency ?? 0;
+                if (lat <= 10_000) cat.deliveredWithin10s++;
+                if (lat <= 30_000) cat.deliveredWithin30s++;
+              }
             } else {
               dReportsFailed++;
               if (cd) cd.reportsFailed++;
+              if (cat) cat.reportsFailed++;
               const errKey = `${rpt.protocol}:RPT_${rpt.stat}`;
               errorCodes[errKey] = (errorCodes[errKey] ?? 0) + 1;
               if (failedSamples.length < 25) {
@@ -448,21 +606,33 @@ async function main() {
       cd.reportsFailed = 0;
     }
 
+    const catDeltas = Array.from(categoryDeltaMap.values());
     const delta: WorkerMetricsDelta = {
       workerId,
       logicalSent: dLogicalSent,
       pduSent: dPduSent,
+      smsCount: dSmsCount,
+      submittedPhones: dSubmittedPhones,
+      returnedSmsIds: dReturnedSmsIds,
+      billedCost: dBilledCost,
       pduSuccess: dPduSuccess,
       pduFailed: dPduFailed,
       submitTimeout: dSubmitTimeout,
       respCount: dRespCount,
       reportCount: dReportCount,
+      reportsUnique: dReportsUnique,
+      reportsDuplicate: dReportsDuplicate,
       reportsDelivered: dReportsDelivered,
       reportsFailed: dReportsFailed,
       pendingReports: pendingReports.size,
       consecutiveFailures,
       submitLatencies,
       reportLatencies,
+      e2eLatencies: e2eLatencies.length > 0 ? e2eLatencies : undefined,
+      submitLatencyExact: submitExact.count > 0 ? submitExact : undefined,
+      reportLatencyExact: reportExact.count > 0 ? reportExact : undefined,
+      e2eLatencyExact: e2eExact.count > 0 ? e2eExact : undefined,
+      categoryDeltas: catDeltas.length > 0 ? catDeltas : undefined,
       errorCodes,
       channelDeltas,
       failedSamples,
@@ -470,15 +640,26 @@ async function main() {
 
     dLogicalSent = 0;
     dPduSent = 0;
+    dSmsCount = 0;
+    dSubmittedPhones = 0;
+    dReturnedSmsIds = 0;
+    dBilledCost = 0;
     dPduSuccess = 0;
     dPduFailed = 0;
     dSubmitTimeout = 0;
     dRespCount = 0;
     dReportCount = 0;
+    dReportsUnique = 0;
+    dReportsDuplicate = 0;
     dReportsDelivered = 0;
     dReportsFailed = 0;
     submitLatencies = [];
     reportLatencies = [];
+    e2eLatencies = [];
+    submitExact = createExactAcc(SUBMIT_LATENCY_EDGES.length + 1);
+    reportExact = createExactAcc(REPORT_LATENCY_EDGES.length + 1);
+    e2eExact = createExactAcc(REPORT_LATENCY_EDGES.length + 1);
+    categoryDeltaMap = new Map();
     errorCodes = {};
     failedSamples = [];
 
@@ -544,7 +725,7 @@ async function main() {
     csvRow?: Record<string, string>
   ): string => {
     const rand6 = String(Math.floor(100000 + Math.random() * 900000));
-    return tpl.replace(/\{([a-zA-Z0-9_]+)\}/g, (full, key: string) => {
+    return tpl.replace(/(?<!\{)\{([a-zA-Z0-9_]+)\}(?!\})/g, (full, key: string) => {
       if (key === 'seq') return String(seq);
       if (key === 'rand6') return rand6;
       if (key === 'time') return getTimeStr();
@@ -587,9 +768,12 @@ async function main() {
       }
 
       const remainingMsgs = targetTotalMsgs - seqCounter;
-      const dynamicBatch = Math.min(512, Math.max(64, Math.ceil(currentQps / 50)));
+      const dynamicBatch =
+        config.rateLimitUnit === 'sms'
+          ? Math.min(4096, Math.max(512, Math.ceil(currentQps / 15)))
+          : Math.min(512, Math.max(64, Math.ceil(currentQps / 50)));
       const batchMax =
-        config.rateLimitUnit === 'pdu'
+        config.rateLimitUnit === 'pdu' || config.rateLimitUnit === 'sms'
           ? dynamicBatch
           : Math.min(dynamicBatch, remainingMsgs);
       const granted = rateLimiter.tryAcquire(elapsed, batchMax);
@@ -625,7 +809,12 @@ async function main() {
           }
           const client = pool.clients[pool.rrIndex++ % pool.clients.length];
 
-          const batchSize = Math.max(1, Math.min(100, config.batchPhonesPerSubmit ?? 1));
+          const scenario = pickScenario();
+          const maxBatch = pool.config.protocol === 'http_v3' ? 1000 : 100;
+          const batchSize = Math.max(
+            1,
+            Math.min(maxBatch, scenario.batchSize ?? config.batchPhonesPerSubmit ?? 1)
+          );
           const csvRow = config.phoneMode === 'csv' ? getCsvRow(globalSeq) : undefined;
           const primaryPhone = nextPhone(globalSeq * batchSize, csvRow);
           let phones: string[] | undefined;
@@ -636,12 +825,32 @@ async function main() {
             }
           }
 
-          const scenario = pickScenario();
           const refNum = refNumGen.next(primaryPhone, config.udhMode);
+          const useV3Unsplit =
+            pool.config.protocol === 'http_v3' && Boolean(pool.config.httpV3NoSplitLongSms);
 
-          let chunks: Array<{ index: number; msgFmt: number; payloadBytes: Uint8Array }>;
+          let chunks: Array<{
+            index: number;
+            msgFmt: number;
+            payloadBytes: Uint8Array;
+            rawText?: string;
+          }>;
           try {
-            if (scenario.precompiled) {
+            if (useV3Unsplit) {
+              const rawText = scenario.hasPlaceholders
+                ? expandTemplate(scenario.content, globalSeq, primaryPhone, csvRow)
+                : scenario.content;
+              if (rawText.length <= 1000) {
+                chunks = [{ index: 1, msgFmt: 8, payloadBytes: new Uint8Array(0), rawText }];
+              } else {
+                chunks = prepareSmsSegmentsFast(rawText, {
+                  encodingMode: config.encodingMode,
+                  udhMode: config.udhMode,
+                  normalizeCrlf: config.normalizeCrlf,
+                  refNum,
+                }).chunks;
+              }
+            } else if (scenario.precompiled) {
               chunks = materializePreparedSms(scenario.precompiled, refNum);
             } else {
               const rawText = scenario.hasPlaceholders
@@ -658,6 +867,7 @@ async function main() {
             budget -= 1;
             dLogicalSent++;
             dPduSent++;
+            dSmsCount += phones ? phones.length : 1;
             const cd = channelDeltaMap.get(pool.config.id);
             if (cd) {
               cd.logicalSent++;
@@ -670,8 +880,13 @@ async function main() {
             continue;
           }
 
+          const expectedRecipients = phones ? phones.length : 1;
           const tokenCost =
-            config.rateLimitUnit === 'pdu' ? Math.max(1, chunks.length) : 1;
+            config.rateLimitUnit === 'sms'
+              ? expectedRecipients
+              : config.rateLimitUnit === 'pdu'
+                ? Math.max(1, chunks.length)
+                : 1;
           budget -= tokenCost;
           if (budget < 0) {
             rateLimiter.consumeExtra(-budget, elapsed);
@@ -682,15 +897,22 @@ async function main() {
           const cd = channelDeltaMap.get(pool.config.id);
           if (cd) cd.logicalSent++;
 
-          const expectedRecipients = phones ? phones.length : 1;
           const pkTotal = chunks.length;
           const tpUdhi = pkTotal > 1 ? 1 : 0;
+          const scCategory = scenario.category;
 
           const task = (async () => {
             for (let ci = 0; ci < pkTotal; ci++) {
               const chunk = chunks[ci];
               dPduSent++;
+              dSmsCount += expectedRecipients;
+              dSubmittedPhones += expectedRecipients;
               if (cd) cd.pduSent++;
+              const catBefore = scCategory ? getCatDelta(scCategory) : undefined;
+              if (catBefore) {
+                catBefore.requestsSent++;
+                catBefore.submittedPhones += expectedRecipients;
+              }
               try {
                 const ack = await client.submit({
                   destPhone: primaryPhone,
@@ -702,12 +924,25 @@ async function main() {
                   pkTotal,
                   pkNumber: chunk.index,
                   payloadBytes: chunk.payloadBytes,
+                  rawText: chunk.rawText,
                 });
+                const catAfter = scCategory ? getCatDelta(scCategory) : undefined;
                 if (ack.result === 0) {
                   consecutiveFailures = 0;
                   dPduSuccess++;
                   dRespCount++;
+                  const returned =
+                    ack.returnedSmsCount !== undefined ? ack.returnedSmsCount : expectedRecipients;
+                  dReturnedSmsIds += returned;
                   if (cd) cd.pduSuccess++;
+                  if (catAfter) {
+                    catAfter.requestsSuccess++;
+                    catAfter.returnedSmsIds += returned;
+                    recordExactLatency(catAfter.submitLatencyExact!, ack.latencyMs, SUBMIT_LATENCY_EDGES);
+                    if (catAfter.submitLatencies.length < 128) catAfter.submitLatencies.push(ack.latencyMs);
+                    else catAfter.submitLatencies[Math.floor(Math.random() * 128)] = ack.latencyMs;
+                  }
+                  recordExactLatency(submitExact, ack.latencyMs, SUBMIT_LATENCY_EDGES);
                   if (submitLatencies.length < 256) {
                     submitLatencies.push(ack.latencyMs);
                   } else {
@@ -723,18 +958,22 @@ async function main() {
                     pendingReports.set(`${pool.config.protocol}:${ack.msgId}`, {
                       sentAtMs: performance.now(),
                       channelId: pool.config.id,
-                      remaining: expectedRecipients,
+                      remaining: Math.max(1, returned || expectedRecipients),
+                      category: scCategory,
                     });
                   }
                 } else {
+                  if (catAfter) catAfter.requestsFailed++;
                   recordFailure(pool.config.id, pool.config.protocol, ack.result, false, {
-                    phone: phones ? phones.join(',') : primaryPhone,
+                    phone: phones ? phones.slice(0, 3).join(',') : primaryPhone,
                     segmentIndex: chunk.index,
                     message: ack.resultMessage,
                     latencyMs: ack.latencyMs,
                   });
                 }
               } catch (err) {
+                const catErr = scCategory ? getCatDelta(scCategory) : undefined;
+                if (catErr) catErr.requestsFailed++;
                 const msg = err instanceof Error ? err.message : String(err);
                 const isTimeout = msg.toLowerCase().includes('timeout');
                 recordFailure(
@@ -743,7 +982,7 @@ async function main() {
                   isTimeout ? 'TIMEOUT' : 'NET_ERR',
                   isTimeout,
                   {
-                    phone: phones ? phones.join(',') : primaryPhone,
+                    phone: phones ? phones.slice(0, 3).join(',') : primaryPhone,
                     segmentIndex: chunk.index,
                     message: msg,
                   }

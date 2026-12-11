@@ -1,11 +1,11 @@
-# SMS-Lab · 运营商短信协议压力测试与挡板服务平台 (`v1.4.2`)
+# SMS-Lab · Ant Edition · 运营商与新短信平台协议压测及挡板平台 (`v1.5.0`)
 
-全功能、开箱即用、可独立部署的运营商短信协议压力测试、**全规则运营商挡板服务**、混沌故障仿真与协议调试平台，完整支持：
+全功能、开箱即用、可独立部署的运营商短信协议压力测试、**全规则运营商挡板服务**、混沌故障仿真与客户实战联调平台（**Ant Edition 定制版**），完整支持：
 
 - **中国移动**：CMPP 2.0 & CMPP 3.0
 - **中国联通**：SGIP 1.2（含 SP 侧双向异步状态报告、多连接反向回调池与断链自动重建）
 - **中国电信**：SMGP 3.0（含 TLV 长短信扩展与 10B 二进制 MsgID 回执）
-- **国际与互联网网关（`v1.4.0` 新增）**：**SMPP 3.4** (`:2775`) & **HTTP/HTTPS 短信网关** (`:8088`，支持异步 Webhook 状态回执与 MO 回调)
+- **国际与互联网网关**：**SMPP 3.4** (`:2775`)、**HTTP/HTTPS 短信网关** (`:8088`) 与 **HTTP V3 新短信平台协议** (`:8089`，含客户联调工作台、20,000 条/s 异构混合压测与 10 项自动验收矩阵)
 
 ---
 
@@ -46,7 +46,7 @@
 # 1. 安装依赖（要求 Node.js v22.13+ 或 v24+）
 npm install
 
-# 2. 运行后端全量单元测试、安全/韧性/并发/挡板性能与持久恢复回归测试 (15 个套件, 85 项测试)
+# 2. 运行后端全量单元测试、安全/韧性/并发/挡板性能与 HTTP V3 回归测试 (16 个套件, 88 项测试)
 npm test
 
 # 3. 编译构建全部工作区 (shared + backend + frontend，含 Vite vendor 分包)
@@ -67,7 +67,7 @@ npm start
 # 或仅启动纯运营商挡板模式（如需回退单进程模式可加 --no-stub-workers）
 SMS_LAB_MODE=stub npm start
 
-# 7. 一键校验构建、测试并封版生成离线发布包 (release/sms-lab-v1.4.2.tar.gz & .zip)
+# 7. 一键校验构建、测试并封版生成离线发布包 (release/sms-lab-ant-edition-v1.5.0.tar.gz & .zip)
 npm run release
 
 # 或开发模式（同时启动后端热重载与 Vite 前端 dev server http://localhost:5173）
@@ -89,8 +89,8 @@ docker compose up -d --build
 - [部署文档 (docs/DEPLOYMENT.md)](docs/DEPLOYMENT.md) — 离线发布包部署（含 SSH 断开保活守护脚本与一键 `systemd` 服务安装）、Windows/Linux/Nginx/Docker/RHEL 7/8/9 部署与 30,000+ PDU 调优指南
 - [升级指南 (docs/UPGRADE.md)](docs/UPGRADE.md) — `v1.0.0 ~ v1.4.1 → v1.4.2` 行为变更评估、SQLite 自动迁移清单、在线备份、平滑升级与秒级回滚 SOP
 - [运维文档 (docs/OPERATIONS.md)](docs/OPERATIONS.md) — 有界内存模型、通道常驻连接池、1 小时环形缓冲、多核 Worker 发压/挡板隔离架构、可选口令鉴权与审计日志、Prometheus `/metrics` 告警、SQLite 热备份与自动清理、3 万级 PDU 调优及三大运营商错误码 SOP
-- [版本发布说明 (RELEASE_NOTES.md)](RELEASE_NOTES.md) — `v1.4.2` 封版能力清单、实测性能基准、关键改进汇总与产物校验指引
-- [更新日志 (CHANGELOG.md)](CHANGELOG.md) — `v1.4.2`、`v1.4.1`、`v1.4.0`、`v1.3.2`、`v1.3.1`、`v1.3.0`、`v1.2.0`、`v1.1.0` 与 `v1.0.0` 完整变更记录
+- [版本发布说明 (RELEASE_NOTES.md)](RELEASE_NOTES.md) — `v1.5.0 (Ant Edition)` 封版能力清单、20,000 条/s HTTP V3 实测性能基准、关键改进汇总与产物校验指引
+- [更新日志 (CHANGELOG.md)](CHANGELOG.md) — `v1.5.0` 至 `v1.0.0` 完整变更记录
 
 ---
 

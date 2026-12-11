@@ -23,6 +23,9 @@ export class WsHub {
   private readonly authenticatedClients = new Set<WebSocket>();
   private packetBuffer: CapturedPacket[] = [];
   private packetFlushTimer: NodeJS.Timeout | null = null;
+  private lastInboxEmitMs = 0;
+  private pendingInboxItem: MockInboxItem | null = null;
+  private inboxFlushTimer: NodeJS.Timeout | null = null;
 
   constructor(server: http.Server, authToken?: string) {
     const expectedToken = (authToken ?? '').trim();
@@ -94,7 +97,26 @@ export class WsHub {
   }
 
   emitMockInbox(item: MockInboxItem): void {
-    this.broadcast('mock_inbox', item);
+    if (this.authenticatedClients.size === 0) return;
+    const now = Date.now();
+    if (!this.inboxFlushTimer && now - this.lastInboxEmitMs >= 100) {
+      this.lastInboxEmitMs = now;
+      this.broadcast('mock_inbox', item);
+      return;
+    }
+    this.pendingInboxItem = item;
+    if (!this.inboxFlushTimer) {
+      this.inboxFlushTimer = setTimeout(() => {
+        this.inboxFlushTimer = null;
+        if (this.pendingInboxItem) {
+          const latest = this.pendingInboxItem;
+          this.pendingInboxItem = null;
+          this.lastInboxEmitMs = Date.now();
+          this.broadcast('mock_inbox', latest);
+        }
+      }, 100);
+      this.inboxFlushTimer.unref?.();
+    }
   }
 
   emitMoMessage(item: MoMessageItem): void {
@@ -134,6 +156,11 @@ export class WsHub {
       clearTimeout(this.packetFlushTimer);
       this.packetFlushTimer = null;
     }
+    if (this.inboxFlushTimer) {
+      clearTimeout(this.inboxFlushTimer);
+      this.inboxFlushTimer = null;
+    }
+    this.pendingInboxItem = null;
     for (const client of this.wss.clients) {
       client.terminate();
     }

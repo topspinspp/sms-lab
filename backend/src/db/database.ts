@@ -440,7 +440,25 @@ export class SmsLabDatabase {
   }
 
   private mapChannelRow(row: Record<string, unknown>): ChannelConfig {
-    let extra: { smppSystemType?: string; httpSendPath?: string; httpCallbackUrl?: string } = {};
+    let extra: {
+      smppSystemType?: string;
+      httpSendPath?: string;
+      httpCallbackUrl?: string;
+      httpMoCallbackUrl?: string;
+      httpCallbackHost?: string;
+      httpCallbackPort?: number;
+      httpV3SendMode?: ChannelConfig['httpV3SendMode'];
+      httpV3TemplateCode?: string;
+      httpV3SignName?: string;
+      httpV3TemplateParamKey?: string;
+      httpV3SignFormat?: ChannelConfig['httpV3SignFormat'];
+      httpBasePath?: string;
+      httpAllowInsecureTls?: boolean;
+      httpV3StrictHeaders?: boolean;
+      httpV3NoSplitLongSms?: boolean;
+      httpV3TimestampFormat?: ChannelConfig['httpV3TimestampFormat'];
+      httpV3BizProperties?: string;
+    } = {};
     try {
       const parsed = JSON.parse(String(row.extra_json ?? '{}'));
       if (parsed && typeof parsed === 'object') extra = parsed;
@@ -472,6 +490,23 @@ export class SmsLabDatabase {
       smppSystemType: extra.smppSystemType || undefined,
       httpSendPath: extra.httpSendPath || undefined,
       httpCallbackUrl: extra.httpCallbackUrl || undefined,
+      httpMoCallbackUrl: extra.httpMoCallbackUrl || undefined,
+      httpCallbackHost: extra.httpCallbackHost || undefined,
+      httpCallbackPort:
+        typeof extra.httpCallbackPort === 'number' && extra.httpCallbackPort >= 0
+          ? extra.httpCallbackPort
+          : undefined,
+      httpV3SendMode: extra.httpV3SendMode || undefined,
+      httpV3TemplateCode: extra.httpV3TemplateCode || undefined,
+      httpV3SignName: extra.httpV3SignName || undefined,
+      httpV3TemplateParamKey: extra.httpV3TemplateParamKey || undefined,
+      httpV3SignFormat: extra.httpV3SignFormat || undefined,
+      httpBasePath: extra.httpBasePath || undefined,
+      httpAllowInsecureTls: extra.httpAllowInsecureTls === true ? true : undefined,
+      httpV3StrictHeaders: extra.httpV3StrictHeaders === true ? true : undefined,
+      httpV3NoSplitLongSms: extra.httpV3NoSplitLongSms === true ? true : undefined,
+      httpV3TimestampFormat: extra.httpV3TimestampFormat || undefined,
+      httpV3BizProperties: extra.httpV3BizProperties || undefined,
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at),
     };
@@ -552,6 +587,20 @@ export class SmsLabDatabase {
           smppSystemType: ch.smppSystemType || undefined,
           httpSendPath: ch.httpSendPath || undefined,
           httpCallbackUrl: ch.httpCallbackUrl || undefined,
+          httpMoCallbackUrl: ch.httpMoCallbackUrl || undefined,
+          httpCallbackHost: ch.httpCallbackHost || undefined,
+          httpCallbackPort: ch.httpCallbackPort ?? undefined,
+          httpV3SendMode: ch.httpV3SendMode || undefined,
+          httpV3TemplateCode: ch.httpV3TemplateCode || undefined,
+          httpV3SignName: ch.httpV3SignName || undefined,
+          httpV3TemplateParamKey: ch.httpV3TemplateParamKey || undefined,
+          httpV3SignFormat: ch.httpV3SignFormat || undefined,
+          httpBasePath: ch.httpBasePath || undefined,
+          httpAllowInsecureTls: ch.httpAllowInsecureTls ? true : undefined,
+          httpV3StrictHeaders: ch.httpV3StrictHeaders ? true : undefined,
+          httpV3NoSplitLongSms: ch.httpV3NoSplitLongSms ? true : undefined,
+          httpV3TimestampFormat: ch.httpV3TimestampFormat || undefined,
+          httpV3BizProperties: ch.httpV3BizProperties || undefined,
         }),
         createdAt,
         updatedAt

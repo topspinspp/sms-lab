@@ -19,6 +19,7 @@ import {
   YAxis,
 } from 'recharts';
 import { api } from '../api/client.ts';
+import { PerformanceAnalysisPanel } from '../components/PerformanceAnalysisPanel.tsx';
 import { ProtocolBadge, RunStatusBadge } from '../components/StatusBadge.tsx';
 import {
   downsampleSeries,
@@ -99,7 +100,10 @@ export function DashboardPage({
     activeRun?.config.rateLimitUnit ??
     latestHistoryRun?.config.rateLimitUnit ??
     'logical';
-  const rateUnitLabel = rateUnit === 'pdu' ? 'PDU/s' : '条/s';
+  const rateUnitLabel = rateUnit === 'pdu' ? 'PDU/s' : rateUnit === 'sms' ? '条/s' : '条/s';
+  const hasBatchedSms =
+    rateUnit === 'sms' ||
+    (s !== null && (s.totalSmsCount ?? 0) > (s.totalPduSent ?? 0));
   const windowedSeries = useMemo(
     () => (windowSec > 0 ? historySeries.slice(-windowSec) : historySeries),
     [historySeries, windowSec]
@@ -114,6 +118,7 @@ export function DashboardPage({
     const mapped = windowedSeries.map((pt) => ({
       sec: formatElapsedAxis(pt.elapsedMs / 1000, useClock),
       pduTps: pt.pduTps,
+      smsTps: pt.smsTps ?? pt.pduTps,
       logicalTps: pt.logicalTps,
       respTps: pt.respTps,
       reportTps: pt.reportTps,
@@ -125,6 +130,7 @@ export function DashboardPage({
     const round1 = (sum: number, n: number) => Math.round((sum / n) * 10) / 10;
     return downsampleSeries(mapped, 180, (bucket) => {
       let pduTps = 0,
+        smsTps = 0,
         logicalTps = 0,
         respTps = 0,
         reportTps = 0,
@@ -135,6 +141,7 @@ export function DashboardPage({
       for (let i = 0; i < n; i++) {
         const b = bucket[i];
         pduTps += b.pduTps;
+        smsTps += b.smsTps;
         logicalTps += b.logicalTps;
         respTps += b.respTps;
         reportTps += b.reportTps;
@@ -145,6 +152,7 @@ export function DashboardPage({
       return {
         sec: bucket[n - 1].sec,
         pduTps: round1(pduTps, n),
+        smsTps: round1(smsTps, n),
         logicalTps: round1(logicalTps, n),
         respTps: round1(respTps, n),
         reportTps: round1(reportTps, n),
@@ -236,17 +244,17 @@ export function DashboardPage({
   const totalErrors = errorEntries.reduce((acc, [, v]) => acc + v, 0);
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-6">
       {/* Concurrent Multi-Run Switcher Bar */}
       {activeRuns.length > 1 && (
-        <div className="flex flex-wrap items-center gap-2 rounded-[8px] border border-line bg-panel px-4 py-2 text-xs shadow-panel">
+        <div className="flex flex-wrap items-center gap-2 rounded-[10px] border border-line bg-panel px-4 py-2.5 text-xs shadow-panel">
           <span className="font-semibold text-ink-2">并行压测任务 ({activeRuns.length})：</span>
           {activeRuns.map((r) => (
             <button
               key={r.id}
               type="button"
               onClick={() => onSelectRun?.(r.id)}
-              className={`inline-flex items-center gap-1.5 rounded-[5px] border px-2.5 py-1 font-medium transition-colors ${
+              className={`inline-flex items-center gap-1.5 rounded-[6px] border px-2.5 py-1 font-medium transition-colors ${
                 activeRun?.id === r.id
                   ? 'border-brand bg-brand text-white'
                   : 'border-line bg-bench text-ink-2 hover:border-brand hover:text-ink'
@@ -254,7 +262,7 @@ export function DashboardPage({
             >
               <span className="h-1.5 w-1.5 rounded-full bg-current" />
               <span>{r.name}</span>
-              <span className="font-mono text-[10px] opacity-80">
+              <span className="text-[11px] opacity-80 tabular-nums">
                 ({r.config.channelIds.length} 通道)
               </span>
             </button>
@@ -263,23 +271,23 @@ export function DashboardPage({
       )}
 
       {/* Hero: Theme-aware Oscilloscope Viewport + Live Rate Control Bay */}
-      <section className="scope-surface overflow-hidden rounded-[10px] border border-scope-line bg-scope text-scope-ink">
+      <section className="scope-surface overflow-hidden rounded-[12px] border border-scope-line bg-scope text-scope-ink">
         {/* Oscilloscope Header Bar */}
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-scope-line bg-scope-bar px-4 py-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-scope-line bg-scope-bar px-5 py-3">
           <div className="flex flex-wrap items-center gap-3">
-            <h1 className="text-sm font-semibold text-scope-ink">
+            <h1 className="text-[15px] font-semibold text-scope-ink">
               {activeRun
                 ? activeRun.name
                 : s
                   ? chartData.length > 0
                     ? '最近一次压测波形快照'
-                    : '最近一次压测摘要（点击右侧载入波形）'
+                    : '最近一次压测摘要'
                   : '实时协议示波器待机中'}
             </h1>
             {s && <RunStatusBadge status={s.status} />}
             {s?.sla?.enabled && (
               <span
-                className={`inline-flex items-center gap-1 rounded-[4px] border px-2 py-0.5 text-[11px] font-medium ${
+                className={`inline-flex items-center gap-1 rounded-[5px] border px-2 py-0.5 text-xs font-medium ${
                   s.sla.breached
                     ? 'border-danger/35 bg-danger/10 text-danger'
                     : 'border-ok/35 bg-ok/10 text-ok'
@@ -287,9 +295,9 @@ export function DashboardPage({
                 title={s.sla.reasons.join(' | ') || 'SLA 指标符合预期'}
               >
                 {s.sla.breached ? (
-                  <ShieldAlert className="h-3 w-3" />
+                  <ShieldAlert className="h-3.5 w-3.5" />
                 ) : (
-                  <ShieldCheck className="h-3 w-3" />
+                  <ShieldCheck className="h-3.5 w-3.5" />
                 )}
                 <span>
                   {s.sla.circuitBroken
@@ -302,7 +310,7 @@ export function DashboardPage({
             )}
             {s?.probeStats && s.probeStats.total > 0 && (
               <span
-                className={`inline-flex items-center gap-1 rounded-[4px] border px-2 py-0.5 text-[11px] font-medium tabular-nums ${
+                className={`inline-flex items-center gap-1 rounded-[5px] border px-2 py-0.5 text-xs font-medium tabular-nums ${
                   s.probeStats.failed > 0
                     ? 'border-danger/35 bg-danger/10 text-danger'
                     : 'border-ok/35 bg-ok/10 text-ok'
@@ -310,9 +318,9 @@ export function DashboardPage({
                 title={s.probeStats.lastError || '高并发伴随正确性探针全部无损还原'}
               >
                 {s.probeStats.failed > 0 ? (
-                  <ShieldAlert className="h-3 w-3" />
+                  <ShieldAlert className="h-3.5 w-3.5" />
                 ) : (
-                  <ShieldCheck className="h-3 w-3" />
+                  <ShieldCheck className="h-3.5 w-3.5" />
                 )}
                 <span>
                   探针 {s.probeStats.passed}/{s.probeStats.total}
@@ -320,7 +328,7 @@ export function DashboardPage({
               </span>
             )}
             {s && (
-              <div className="flex items-center gap-4 font-mono text-xs text-scope-ink-3 tabular-nums">
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-0.5 text-xs text-scope-ink-3 tabular-nums">
                 <span>耗时 {(s.elapsedMs / 1000).toFixed(1)}s</span>
                 <span>
                   目标 {s.targetQps} {rateUnitLabel}
@@ -343,7 +351,7 @@ export function DashboardPage({
               includeAll
               ariaLabel="压测监控采样时间窗口"
             />
-            <div className="flex items-center rounded-[5px] border border-scope-line bg-scope p-0.5 text-xs">
+            <div className="flex items-center rounded-[6px] border border-scope-line bg-scope p-0.5 text-xs">
               {(
                 [
                   { id: 'throughput', label: '吞吐波形' },
@@ -368,28 +376,28 @@ export function DashboardPage({
         </div>
 
         {/* Oscilloscope Main Grid */}
-        <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_300px]">
+        <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_316px]">
           {/* Left Waveform Display */}
           <div className="min-w-0 p-4">
             {chartData.length === 0 ? (
-              <div className="flex h-[272px] flex-col items-center justify-center rounded-[6px] border border-dashed border-scope-line bg-scope-canvas px-6 text-center">
-                <p className="text-sm font-medium text-scope-ink-2">
+              <div className="flex h-[276px] flex-col items-center justify-center rounded-[8px] border border-dashed border-scope-line bg-scope-canvas px-6 text-center">
+                <p className="text-sm font-semibold text-scope-ink">
                   尚无实时采样波形
                 </p>
-                <p className="mt-1.5 max-w-lg text-xs leading-relaxed text-scope-ink-3">
-                  可点击右侧「一键 10 秒体验压测」即刻观察三网混压实时曲线，或前往「压测编排」自定义高并发策略
+                <p className="mt-1.5 max-w-sm text-xs leading-relaxed text-scope-ink-3">
+                  可启动「一键 10 秒体验压测」观察实时曲线，或前往「压测编排」自定义施压策略。
                 </p>
-                <div className="mt-4 flex flex-wrap items-center justify-center gap-4 font-mono text-[11px] text-scope-ink-3">
+                <div className="mt-4 flex flex-wrap items-center justify-center gap-5 text-xs text-scope-ink-3">
                   <span className="flex items-center gap-1.5">
-                    <span className="h-1.5 w-1.5 rounded-full bg-scope-sky" />
+                    <span className="h-2 w-2 rounded-full bg-scope-sky" />
                     PDU 吞吐
                   </span>
                   <span className="flex items-center gap-1.5">
-                    <span className="h-1.5 w-1.5 rounded-full bg-scope-ok" />
+                    <span className="h-2 w-2 rounded-full bg-scope-ok" />
                     网关响应
                   </span>
                   <span className="flex items-center gap-1.5">
-                    <span className="h-1.5 w-1.5 rounded-full bg-scope-violet" />
+                    <span className="h-2 w-2 rounded-full bg-scope-violet" />
                     异步回执
                   </span>
                 </div>
@@ -403,10 +411,10 @@ export function DashboardPage({
                         pushToast('info', '该历史报告暂无可用波形采样点');
                       }
                     }}
-                    className="mt-4 inline-flex h-8 items-center gap-1.5 rounded-[5px] border border-scope-line bg-scope-bar px-3 text-xs font-medium text-scope-ink-2 transition-colors hover:border-scope-sky hover:text-scope-ink"
+                    className="mt-4 inline-flex h-8 max-w-full items-center gap-1.5 rounded-[6px] border border-scope-line bg-scope-bar px-3.5 text-xs font-medium text-scope-ink-2 transition-colors hover:border-scope-sky hover:text-scope-ink"
                   >
-                    <History className="h-3.5 w-3.5 text-scope-sky" />
-                    <span>载入上次报告波形（{latestHistoryRun.name}）</span>
+                    <History className="h-3.5 w-3.5 shrink-0 text-scope-sky" />
+                    <span className="truncate">载入上次报告波形（{latestHistoryRun.name}）</span>
                   </button>
                 )}
               </div>
@@ -417,7 +425,7 @@ export function DashboardPage({
                 }`}
               >
                 {(scopeMode === 'throughput' || scopeMode === 'split') && (
-                  <div className="h-[272px] rounded-[6px] border border-scope-line bg-scope-canvas p-2">
+                  <div className="h-[276px] rounded-[8px] border border-scope-line bg-scope-canvas p-2">
                     <ResponsiveContainer width="100%" height="100%">
                       <ComposedChart data={chartData}>
                         <defs>
@@ -427,7 +435,7 @@ export function DashboardPage({
                           </linearGradient>
                         </defs>
                         <CartesianGrid strokeDasharray="2 4" stroke="var(--scope-grid)" />
-                        <XAxis dataKey="sec" stroke="var(--scope-axis)" fontSize={11} />
+                        <XAxis dataKey="sec" stroke="var(--scope-axis)" fontSize={11} minTickGap={32} />
                         <YAxis stroke="var(--scope-axis)" fontSize={11} />
                         <Tooltip
                           contentStyle={{
@@ -441,13 +449,25 @@ export function DashboardPage({
                         <Legend wrapperStyle={{ fontSize: '11px' }} />
                         <Area
                           type="monotone"
-                          dataKey="pduTps"
-                          name="PDU TPS"
+                          dataKey={hasBatchedSms ? 'smsTps' : 'pduTps'}
+                          name={hasBatchedSms ? '下发短信 TPS' : 'PDU TPS'}
                           stroke="var(--scope-sky)"
                           fill="url(#scopePduGrad)"
                           strokeWidth={2}
                           isAnimationActive={false}
                         />
+                        {hasBatchedSms && (
+                          <Area
+                            type="monotone"
+                            dataKey="pduTps"
+                            name="请求 TPS"
+                            stroke="var(--accent-brand)"
+                            fill="transparent"
+                            strokeWidth={1.6}
+                            strokeDasharray="3 3"
+                            isAnimationActive={false}
+                          />
+                        )}
                         <Area
                           type="monotone"
                           dataKey="respTps"
@@ -481,11 +501,11 @@ export function DashboardPage({
                 )}
 
                 {(scopeMode === 'latency' || scopeMode === 'split') && (
-                  <div className="h-[272px] rounded-[6px] border border-scope-line bg-scope-canvas p-2">
+                  <div className="h-[276px] rounded-[8px] border border-scope-line bg-scope-canvas p-2">
                     <ResponsiveContainer width="100%" height="100%">
                       <LineChart data={chartData}>
                         <CartesianGrid strokeDasharray="2 4" stroke="var(--scope-grid)" />
-                        <XAxis dataKey="sec" stroke="var(--scope-axis)" fontSize={11} />
+                        <XAxis dataKey="sec" stroke="var(--scope-axis)" fontSize={11} minTickGap={32} />
                         <YAxis stroke="var(--scope-axis)" fontSize={11} unit="ms" />
                         <Tooltip
                           contentStyle={{
@@ -533,27 +553,36 @@ export function DashboardPage({
           </div>
 
           {/* Right Rate Control Bay */}
-          <div className="flex flex-col justify-between border-t border-scope-line bg-scope-bar p-4 lg:border-t-0 lg:border-l">
+          <div className="flex flex-col justify-between border-t border-scope-line bg-scope-bar p-5 lg:border-t-0 lg:border-l">
             <div className="space-y-4">
               <div>
-                <div className="text-xs text-scope-ink-3">实时 PDU 吞吐</div>
+                <div className="text-xs text-scope-ink-3">
+                  {hasBatchedSms ? '实时折合短信速率' : '实时 PDU 吞吐'}
+                </div>
                 <div className="mt-1 flex items-baseline gap-2">
-                  <span className="font-mono text-3xl font-semibold text-scope-sky tabular-nums">
-                    {s?.pduTps ?? 0}
+                  <span className="text-3xl font-bold tracking-tight text-scope-sky tabular-nums">
+                    {(hasBatchedSms
+                      ? (s?.smsTps ?? s?.avgSmsTps ?? s?.pduTps ?? 0)
+                      : (s?.pduTps ?? 0)
+                    ).toLocaleString()}
                   </span>
-                  <span className="text-xs text-scope-ink-3">PDU/s</span>
+                  <span className="text-xs text-scope-ink-3">
+                    {hasBatchedSms ? '条/s' : 'PDU/s'}
+                  </span>
                 </div>
                 <div className="mt-1 text-xs text-scope-ink-2 tabular-nums">
-                  逻辑短信速率 {s?.logicalTps ?? 0} 条/s
+                  {hasBatchedSms
+                    ? `请求速率 ${(s?.pduTps ?? 0).toLocaleString()} req/s · 均值 ${(s?.avgSmsTps ?? 0).toLocaleString()} 条/s`
+                    : `逻辑短信速率 ${s?.logicalTps ?? 0} 条/s`}
                 </div>
               </div>
 
               {activeRun ? (
-                <div className="space-y-2.5 border-t border-scope-line pt-3">
+                <div className="space-y-2.5 border-t border-scope-line pt-3.5">
                   <div className="text-xs font-medium text-scope-ink-2">
                     运行中调速 ({rateUnitLabel})
                   </div>
-                  <div className="grid grid-cols-4 divide-x divide-scope-line overflow-hidden rounded-[5px] border border-scope-line bg-scope">
+                  <div className="grid grid-cols-4 divide-x divide-scope-line overflow-hidden rounded-[6px] border border-scope-line bg-scope">
                     {[50, 200, 500, 1000].map((preset) => (
                       <button
                         key={preset}
@@ -573,31 +602,31 @@ export function DashboardPage({
                       value={qpsInput}
                       onChange={(e) => setQpsInput(e.target.value)}
                       aria-label="目标QPS"
-                      className="min-w-0 flex-1 rounded-[4px] border border-scope-line bg-scope px-2.5 py-1.5 font-mono text-sm text-scope-ink focus:border-scope-sky focus:outline-none"
+                      className="min-w-0 flex-1 rounded-[6px] border border-scope-line bg-scope px-2.5 py-1.5 text-sm text-scope-ink tabular-nums focus:border-scope-sky focus:outline-none"
                     />
                     <button
                       onClick={() => applyQps(Number(qpsInput))}
                       disabled={busy}
-                      className="rounded-[4px] bg-brand px-3 py-1.5 text-xs font-medium text-white hover:bg-brand-hover disabled:opacity-50"
+                      className="rounded-[6px] bg-brand px-3 py-1.5 text-xs font-medium text-white hover:bg-brand-hover disabled:opacity-50"
                     >
                       应用速率
                     </button>
                   </div>
                 </div>
               ) : (
-                <div className="space-y-1.5 border-t border-scope-line pt-3 text-xs text-scope-ink-3">
-                  <p>支持恒定、阶梯、脉冲及固定总量压测模式。</p>
-                  <p>可同时混压 CMPP 2.0/3.0、SGIP 1.2 与 SMGP 3.0。</p>
+                <div className="space-y-1.5 border-t border-scope-line pt-3.5 text-xs leading-relaxed text-scope-ink-3">
+                  <p>支持恒定、阶梯、脉冲、多阶段与总量施压。</p>
+                  <p>覆盖 CMPP、SGIP、SMGP、SMPP 与 HTTP V3。</p>
                 </div>
               )}
             </div>
 
-            <div className="mt-4 space-y-2 border-t border-scope-line pt-3">
+            <div className="mt-4 space-y-2 border-t border-scope-line pt-3.5">
               {activeRun ? (
                 <button
                   onClick={handleStop}
                   disabled={busy}
-                  className="flex w-full items-center justify-center gap-2 rounded-[6px] bg-danger px-4 py-2 text-sm font-medium text-white hover:opacity-90 disabled:opacity-50"
+                  className="flex h-9 w-full items-center justify-center gap-2 rounded-[6px] bg-danger px-4 text-sm font-medium text-white hover:opacity-90 disabled:opacity-50"
                 >
                   <Square className="h-3.5 w-3.5 fill-current" />
                   <span>停止压测</span>
@@ -607,14 +636,14 @@ export function DashboardPage({
                   <button
                     onClick={handleQuickDemoRun}
                     disabled={busy}
-                    className="flex w-full items-center justify-center gap-1.5 rounded-[6px] border border-scope-line bg-scope px-4 py-2 text-xs font-medium text-scope-sky transition-colors hover:border-scope-sky hover:bg-scope-hover disabled:opacity-50"
+                    className="flex h-9 w-full items-center justify-center gap-1.5 rounded-[6px] border border-scope-line bg-scope px-4 text-xs font-medium text-scope-sky transition-colors hover:border-scope-sky hover:bg-scope-hover disabled:opacity-50"
                   >
                     <Zap className="h-3.5 w-3.5" />
                     <span>一键 10 秒体验压测</span>
                   </button>
                   <button
                     onClick={onNavigateLoadTest}
-                    className="flex w-full items-center justify-center gap-2 rounded-[6px] bg-brand px-4 py-2 text-sm font-medium text-white hover:bg-brand-hover"
+                    className="flex h-9 w-full items-center justify-center gap-2 rounded-[6px] bg-brand px-4 text-sm font-medium text-white transition-colors hover:bg-brand-hover"
                   >
                     <Play className="h-3.5 w-3.5 fill-current" />
                     <span>编排新压测</span>
@@ -627,82 +656,98 @@ export function DashboardPage({
       </section>
 
       {/* Hairline Ledger Strip */}
-      <section className="grid grid-cols-1 gap-px overflow-hidden rounded-[10px] border border-line bg-line shadow-panel sm:grid-cols-2 lg:grid-cols-4">
-        <div className="flex flex-col justify-between bg-panel p-4">
+      <section className="grid grid-cols-1 gap-px overflow-hidden rounded-[12px] border border-line bg-line shadow-panel sm:grid-cols-2 lg:grid-cols-4">
+        <div className="flex flex-col justify-between bg-panel p-4.5">
           <div className="flex items-center justify-between text-xs">
             <span className="text-ink-3">Submit 提交成功率</span>
-            <span className="font-mono text-ok tabular-nums">
+            <span className="font-medium text-ok tabular-nums">
               Resp {s?.respTps ?? 0}/s
             </span>
           </div>
-          <div className="mt-1.5 font-mono text-2xl font-semibold text-ok tabular-nums">
+          <div className="mt-1.5 text-2xl font-bold tracking-tight text-ok tabular-nums">
             {s?.submitSuccessRate ?? 100}%
           </div>
-          <div className="mt-2 flex items-center justify-between font-mono text-xs text-ink-2 tabular-nums">
-            <span>成功 {s?.totalPduSuccess ?? 0}</span>
-            <span>失败 {s?.totalPduFailed ?? 0}</span>
+          <div className="mt-2.5 flex items-center justify-between text-xs text-ink-2 tabular-nums">
+            <span>成功 {(s?.totalPduSuccess ?? 0).toLocaleString()}</span>
+            <span>失败 {(s?.totalPduFailed ?? 0).toLocaleString()}</span>
             <span>超时 {s?.totalSubmitTimeout ?? 0}</span>
           </div>
         </div>
 
-        <div className="flex flex-col justify-between bg-panel p-4">
+        <div className="flex flex-col justify-between bg-panel p-4.5">
           <div className="flex items-center justify-between text-xs">
             <span className="text-ink-3">Submit 响应延迟 (P95)</span>
-            <span className="font-mono text-warn tabular-nums">
+            <span className="font-medium text-warn tabular-nums">
               P99 {s?.submitLatency.p99 ?? 0}ms
             </span>
           </div>
-          <div className="mt-1.5 flex items-baseline gap-1.5 font-mono tabular-nums">
-            <span className="text-2xl font-semibold text-ink">
+          <div className="mt-1.5 flex items-baseline gap-1.5 tabular-nums">
+            <span className="text-2xl font-bold tracking-tight text-ink">
               {s?.submitLatency.p95 ?? 0}
             </span>
             <span className="text-xs text-ink-3">ms</span>
           </div>
-          <div className="mt-2 flex items-center justify-between font-mono text-xs text-ink-2 tabular-nums">
+          <div className="mt-2.5 flex items-center justify-between text-xs text-ink-2 tabular-nums">
             <span>P50 {s?.submitLatency.p50 ?? 0}ms</span>
             <span>均值 {s?.submitLatency.avg ?? 0}ms</span>
             <span>峰值 {s?.submitLatency.max ?? 0}ms</span>
           </div>
         </div>
 
-        <div className="flex flex-col justify-between bg-panel p-4">
+        <div className="flex flex-col justify-between bg-panel p-4.5">
           <div className="flex items-center justify-between text-xs">
             <span className="text-ink-3">状态回执送达率</span>
-            <span className="font-mono text-ink-2 tabular-nums">
+            <span className="font-medium text-ink-2 tabular-nums">
               回执 {s?.reportTps ?? 0}/s
             </span>
           </div>
-          <div className="mt-1.5 font-mono text-2xl font-semibold text-brand tabular-nums">
+          <div className="mt-1.5 text-2xl font-bold tracking-tight text-brand tabular-nums">
             {s?.reportDeliveryRate ?? 100}%
           </div>
-          <div className="mt-2 flex items-center justify-between font-mono text-xs text-ink-2 tabular-nums">
-            <span>已收 {s?.totalReportsReceived ?? 0}</span>
-            <span>DELIVRD {s?.totalReportsDelivered ?? 0}</span>
+          <div className="mt-2.5 flex items-center justify-between text-xs text-ink-2 tabular-nums">
+            <span>已收 {(s?.totalReportsReceived ?? 0).toLocaleString()}</span>
+            <span>DELIVRD {(s?.totalReportsDelivered ?? 0).toLocaleString()}</span>
             <span>均耗 {s?.reportLatency.avg ?? 0}ms</span>
           </div>
         </div>
 
-        <div className="flex flex-col justify-between bg-panel p-4">
+        <div className="flex flex-col justify-between bg-panel p-4.5">
           <div className="flex items-center justify-between text-xs">
-            <span className="text-ink-3">累计发送总量</span>
-            <span className="text-ink-2 tabular-nums">
+            <span className="text-ink-3">
+              {hasBatchedSms ? '累计下发短信 / 请求' : '累计发送总量'}
+            </span>
+            <span className="font-medium text-ink-2 tabular-nums">
               在途 {s?.pendingReports ?? 0}
             </span>
           </div>
           <div className="mt-1.5 flex items-baseline gap-1.5 tabular-nums">
-            <span className="text-2xl font-semibold tracking-tight text-ink">
-              {s?.totalPduSent ?? 0}
+            <span className="text-2xl font-bold tracking-tight text-ink">
+              {(hasBatchedSms
+                ? (s?.totalSmsCount ?? s?.totalPduSent ?? 0)
+                : (s?.totalPduSent ?? 0)
+              ).toLocaleString()}
             </span>
-            <span className="text-xs text-ink-3">PDU</span>
+            <span className="text-xs text-ink-3">{hasBatchedSms ? '条' : 'PDU'}</span>
           </div>
-          <div className="mt-2 flex items-center justify-between text-xs text-ink-2 tabular-nums">
-            <span>逻辑 {s?.totalLogicalSent ?? 0} 条</span>
+          <div className="mt-2.5 flex items-center justify-between text-xs text-ink-2 tabular-nums">
+            <span>
+              {hasBatchedSms
+                ? `请求 ${(s?.totalPduSent ?? 0).toLocaleString()} 次`
+                : `逻辑 ${(s?.totalLogicalSent ?? 0).toLocaleString()} 条`}
+            </span>
             <span>
               目标 {s?.targetQps ?? 0} {rateUnitLabel}
             </span>
           </div>
         </div>
       </section>
+
+      {/* Deep Performance Analytics (Throughput, Success/Failure & Latency Distribution) */}
+      <PerformanceAnalysisPanel
+        snapshot={s ?? null}
+        snapshots={windowedSeries}
+        live={Boolean(activeRun)}
+      />
 
       {/* Bottom Asymmetric Split */}
       <div className="grid grid-cols-1 items-stretch gap-5 xl:grid-cols-[1.85fr_1fr]">
