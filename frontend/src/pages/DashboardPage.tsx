@@ -1,11 +1,14 @@
 import { useEffect, useMemo, useState } from 'react';
 import type {
   ChannelConfig,
+  ChannelPoolStatus,
   FailedSample,
   MetricsSnapshot,
+  MockGatewayConfig,
+  StubTelemetrySnapshot,
   TestRunRecord,
 } from '@sms-lab/shared';
-import { History, Play, ShieldAlert, ShieldCheck, Square, Zap } from 'lucide-react';
+import { ArrowRight, History, Play, ShieldAlert, ShieldCheck, Square, Zap } from 'lucide-react';
 import {
   Area,
   CartesianGrid,
@@ -39,9 +42,13 @@ export function DashboardPage({
   latestSnapshot,
   historySeries,
   channels,
+  channelPoolStatuses = {},
+  mocks = [],
+  stubTelemetry = null,
   latestHistoryRun,
   onLoadLastReport,
   onNavigateLoadTest,
+  onNavigateMock,
 }: {
   activeRun: TestRunRecord | null;
   activeRuns?: TestRunRecord[];
@@ -49,15 +56,20 @@ export function DashboardPage({
   latestSnapshot: MetricsSnapshot | null;
   historySeries: MetricsSnapshot[];
   channels: ChannelConfig[];
+  channelPoolStatuses?: Record<string, ChannelPoolStatus>;
+  mocks?: MockGatewayConfig[];
+  stubTelemetry?: StubTelemetrySnapshot | null;
   latestHistoryRun: TestRunRecord | null;
   onLoadLastReport: () => Promise<boolean>;
   onNavigateLoadTest: () => void;
+  onNavigateMock?: () => void;
 }) {
   const { pushToast } = useToast();
   const [qpsInput, setQpsInput] = useState('200');
   const [scopeMode, setScopeMode] = useState<ScopeMode>('throughput');
   const [windowSec, setWindowSec] = useState<TimeWindowSec>(300);
   const [diagTab, setDiagTab] = useState<'errors' | 'failures'>('errors');
+  const [connViewTab, setConnViewTab] = useState<'channels' | 'stubs'>('channels');
   const [activeFailures, setActiveFailures] = useState<FailedSample[]>([]);
   const [busy, setBusy] = useState(false);
 
@@ -95,6 +107,104 @@ export function DashboardPage({
   }, [diagTab, activeRunId, latestHistoryRun]);
 
   const s = latestSnapshot;
+  const liveMocks = stubTelemetry?.instances?.length ? stubTelemetry.instances : mocks;
+  const httpV3Channels = useMemo(
+    () => channels.filter((c) => c.protocol === 'http_v3' && c.enabled !== false),
+    [channels]
+  );
+  const httpV3Mocks = useMemo(
+    () => liveMocks.filter((m) => m.protocol === 'http_v3'),
+    [liveMocks]
+  );
+  const showHttpV3Strip = httpV3Channels.length > 0 || httpV3Mocks.length > 0;
+  const v3ClientStats = useMemo(() => {
+    const runV3 = (s?.channelMetrics ?? []).filter((c) => c.protocol === 'http_v3');
+    const isRunningOrHasSnapshot = runV3.length > 0;
+    let active = 0;
+    let free = 0;
+    let max = 0;
+    let queued = 0;
+    let conns = 0;
+    let inFlight = 0;
+    if (isRunningOrHasSnapshot) {
+      for (const c of runV3) {
+        active += c.httpActiveSockets ?? 0;
+        free += c.httpFreeSockets ?? 0;
+        max += c.httpMaxSockets ?? c.windowCapacity ?? 0;
+        queued += c.httpQueuedRequests ?? 0;
+        conns += c.activeConnections;
+        inFlight += c.inFlight;
+      }
+    }
+    let persistentOnline = 0;
+    let configuredMax = 0;
+    let persistentActiveSock = 0;
+    let persistentFreeSock = 0;
+    for (const ch of httpV3Channels) {
+      configuredMax += Math.max(1, ch.connections ?? 2);
+      const pst = channelPoolStatuses[ch.id];
+      if (pst) {
+        persistentOnline += pst.connectedConnections;
+        persistentActiveSock += pst.httpActiveSockets ?? 0;
+        persistentFreeSock += pst.httpFreeSockets ?? 0;
+      }
+    }
+    const established = isRunningOrHasSnapshot
+      ? Math.max(conns, active + free)
+      : Math.max(persistentOnline, persistentActiveSock + persistentFreeSock);
+    return {
+      fromRun: isRunningOrHasSnapshot,
+      active: isRunningOrHasSnapshot ? active : persistentActiveSock,
+      free: isRunningOrHasSnapshot ? free : persistentFreeSock,
+      established,
+      max: isRunningOrHasSnapshot ? max : configuredMax,
+      queued,
+      inFlight,
+      channelCount: isRunningOrHasSnapshot ? runV3.length : httpV3Channels.length,
+      persistentOnline,
+    };
+  }, [s, httpV3Channels, channelPoolStatuses]);
+  const v3StubStats = useMemo(() => {
+    let running = 0;
+    let tcpConns = 0;
+    let inFlight = 0;
+    let cbActive = 0;
+    let cbFree = 0;
+    let inboundTps = 0;
+    let reportTps = 0;
+    const ports: number[] = [];
+    for (const m of httpV3Mocks) {
+      if (m.running) running++;
+      tcpConns += m.activeTcpConnections ?? m.activeSessions ?? 0;
+      inFlight += m.inFlightRequests ?? 0;
+      cbActive += m.callbackActiveSockets ?? 0;
+      cbFree += m.callbackFreeSockets ?? 0;
+      inboundTps += m.inboundSubmitTps ?? 0;
+      reportTps += m.outboundReportTps ?? 0;
+      ports.push(m.port);
+    }
+    return {
+      totalInstances: httpV3Mocks.length,
+      running,
+      tcpConns,
+      inFlight,
+      cbActive,
+      cbFree,
+      inboundTps,
+      reportTps,
+      ports,
+    };
+  }, [httpV3Mocks]);
+  const totalStubTcp = useMemo(
+    () =>
+      stubTelemetry?.totalTcpConnections ??
+      liveMocks.reduce((acc, m) => acc + (m.activeTcpConnections ?? m.activeSessions ?? 0), 0),
+    [stubTelemetry, liveMocks]
+  );
+  const totalRunConns = useMemo(
+    () => (s?.channelMetrics ?? []).reduce((acc, c) => acc + c.activeConnections, 0),
+    [s]
+  );
   const rateUnit =
     s?.rateLimitUnit ??
     activeRun?.config.rateLimitUnit ??
@@ -334,6 +444,24 @@ export function DashboardPage({
                   目标 {s.targetQps} {rateUnitLabel}
                 </span>
                 <span>待回执 {s.pendingReports}</span>
+                {v3ClientStats.fromRun ? (
+                  <span>
+                    HTTP V3 Socket {v3ClientStats.established}/{v3ClientStats.max} (活跃{' '}
+                    {v3ClientStats.active} · 空闲 {v3ClientStats.free})
+                    {v3ClientStats.queued > 0 && (
+                      <span className="ml-1 rounded bg-amber-500/20 px-1 py-0.5 text-amber-400">
+                        排队 {v3ClientStats.queued}
+                      </span>
+                    )}
+                  </span>
+                ) : totalRunConns > 0 ? (
+                  <span>活动连接 {totalRunConns} 条</span>
+                ) : null}
+                {httpV3Mocks.length > 0 && (
+                  <span>
+                    挡板 HTTP V3 {v3StubStats.tcpConns} TCP (在途 {v3StubStats.inFlight})
+                  </span>
+                )}
                 {historySeries.length > 0 && (
                   <span>
                     采样 {windowedSeries.length}s
@@ -749,106 +877,362 @@ export function DashboardPage({
         live={Boolean(activeRun)}
       />
 
+      {/* HTTP V3 Dual-Side Live Connection Monitor Strip */}
+      {showHttpV3Strip && (
+        <section
+          aria-label="HTTP V3 双侧实时连接状态"
+          className="grid grid-cols-1 gap-4 rounded-[12px] border border-line bg-panel p-4 shadow-panel lg:grid-cols-2"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-[8px] border border-line bg-bench/70 px-4 py-3">
+            <div className="min-w-0 space-y-1">
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <ProtocolBadge protocol="http_v3" />
+                <span className="font-semibold text-ink">压测端 HTTP V3 实时连接</span>
+                <span className="text-[11px] text-ink-3 tabular-nums">
+                  {v3ClientStats.fromRun
+                    ? `${v3ClientStats.channelCount} 个发压通道`
+                    : `${v3ClientStats.channelCount} 个启用通道 · ${v3ClientStats.persistentOnline} 常驻`}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-ink-2 tabular-nums">
+                <span>活跃请求 Socket：{v3ClientStats.active}</span>
+                <span>空闲保活：{v3ClientStats.free}</span>
+                <span>在途并发：{v3ClientStats.inFlight}</span>
+                {v3ClientStats.queued > 0 && (
+                  <span className="rounded bg-amber-500/15 px-1.5 py-0.5 font-semibold text-amber-600 dark:text-amber-400">
+                    排队等待 {v3ClientStats.queued}
+                  </span>
+                )}
+              </div>
+            </div>
+            <div className="shrink-0 text-right tabular-nums">
+              <div className="text-[11px] text-ink-3">
+                {v3ClientStats.fromRun ? '已建 Socket / 池上限' : '常驻 Socket / 池上限'}
+              </div>
+              <div className="font-mono text-lg font-bold text-[#0891B2]">
+                {v3ClientStats.established}
+                <span className="mx-0.5 text-xs font-normal text-ink-3">/</span>
+                <span className="text-sm font-semibold text-ink-2">{v3ClientStats.max}</span>
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-[8px] border border-line bg-bench/70 px-4 py-3">
+            <div className="min-w-0 space-y-1">
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <span
+                  className={`h-2 w-2 rounded-full ${
+                    v3StubStats.running > 0 ? 'bg-ok' : 'bg-ink-3'
+                  }`}
+                />
+                <span className="font-semibold text-ink">挡板侧 HTTP V3 实时连接</span>
+                <span className="font-mono text-[11px] text-ink-3 tabular-nums">
+                  在线 {v3StubStats.running}/{v3StubStats.totalInstances}
+                  {v3StubStats.ports.length > 0 ? ` · :${v3StubStats.ports.join('/:')}` : ''}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-ink-2 tabular-nums">
+                <span>在途请求：{v3StubStats.inFlight}</span>
+                <span>
+                  回调 Socket：{v3StubStats.cbActive} 活跃 / {v3StubStats.cbFree} 空闲
+                </span>
+                <span>
+                  入站 {v3StubStats.inboundTps}/s · 回执 {v3StubStats.reportTps}/s
+                </span>
+              </div>
+            </div>
+            <div className="flex shrink-0 items-center gap-3">
+              <div className="text-right tabular-nums">
+                <div className="text-[11px] text-ink-3">实时接入 TCP</div>
+                <div className="font-mono text-lg font-bold text-brand">
+                  {v3StubStats.tcpConns}
+                  <span className="ml-1 text-xs font-normal text-ink-3">条</span>
+                </div>
+              </div>
+              {onNavigateMock && (
+                <button
+                  type="button"
+                  onClick={onNavigateMock}
+                  className="inline-flex h-7 items-center gap-1 rounded-[5px] border border-line-strong bg-panel px-2.5 text-[11px] font-medium text-ink-2 transition-colors hover:border-brand hover:text-brand"
+                >
+                  <span>挡板监控</span>
+                  <ArrowRight className="h-3 w-3" />
+                </button>
+              )}
+            </div>
+          </div>
+        </section>
+      )}
+
       {/* Bottom Asymmetric Split */}
       <div className="grid grid-cols-1 items-stretch gap-5 xl:grid-cols-[1.85fr_1fr]">
         <section className="flex flex-col overflow-hidden rounded-[10px] border border-line bg-panel shadow-panel">
-          <div className="flex items-center justify-between border-b border-line px-4 py-3">
-            <h2 className="text-sm font-semibold text-ink">
-              通道连接与滑动窗口水位
-            </h2>
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-2.5">
+            <div className="flex flex-wrap items-center gap-3">
+              <h2 className="text-sm font-semibold text-ink">
+                通道连接与滑动窗口水位
+              </h2>
+              <div className="flex items-center gap-1 rounded-[5px] border border-line bg-bench p-0.5 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setConnViewTab('channels')}
+                  className={`rounded-[4px] px-2.5 py-1 font-medium transition-colors ${
+                    connViewTab === 'channels'
+                      ? 'bg-panel text-ink shadow-xs'
+                      : 'text-ink-3 hover:text-ink'
+                  }`}
+                >
+                  发压通道连接
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConnViewTab('stubs')}
+                  className={`inline-flex items-center gap-1.5 rounded-[4px] px-2.5 py-1 font-medium transition-colors ${
+                    connViewTab === 'stubs'
+                      ? 'bg-panel text-ink shadow-xs'
+                      : 'text-ink-3 hover:text-ink'
+                  }`}
+                >
+                  <span>挡板接入连接</span>
+                  <span className="rounded bg-brand/12 px-1.5 py-0.5 font-mono text-[10px] text-brand tabular-nums">
+                    {totalStubTcp}
+                  </span>
+                </button>
+              </div>
+            </div>
             <span className="text-xs text-ink-3 tabular-nums">
-              {(s?.channelMetrics ?? []).length} 个活动通道
+              {connViewTab === 'channels'
+                ? (s?.channelMetrics ?? []).length > 0
+                  ? `${s?.channelMetrics.length ?? 0} 个活动通道`
+                  : `${channels.filter((c) => c.enabled !== false).length} 个启用通道（待机）`
+                : `${liveMocks.filter((m) => m.running).length}/${liveMocks.length} 在线挡板 · ${totalStubTcp} TCP`}
             </span>
           </div>
           <div className="flex-1 overflow-x-auto">
-            <table className="w-full text-left text-[13px]">
-              <thead>
-                <tr className="border-b border-line bg-bench text-xs text-ink-2">
-                  <th className="py-2.5 pl-4 pr-3 font-medium">通道名称</th>
-                  <th className="px-3 py-2.5 font-medium">协议</th>
-                  <th className="px-3 py-2.5 font-medium">连接</th>
-                  <th className="px-3 py-2.5 font-medium">窗口占用</th>
-                  <th className="px-3 py-2.5 font-medium">当前 TPS</th>
-                  <th className="px-3 py-2.5 font-medium">成功 / 失败</th>
-                  <th className="px-3 py-2.5 pr-4 font-medium">回执</th>
-                </tr>
-              </thead>
-              <tbody>
-                {(s?.channelMetrics ?? []).length === 0 ? (
-                  <tr>
-                    <td colSpan={7} className="px-4 py-8 text-center text-ink-3">
-                      压测启动后将在此实时显示各通道 TCP 连接数与滑动窗口水位
-                    </td>
+            {connViewTab === 'stubs' ? (
+              <table className="w-full text-left text-[13px]">
+                <thead>
+                  <tr className="border-b border-line bg-bench text-xs text-ink-2">
+                    <th className="py-2.5 pl-4 pr-3 font-medium">挡板实例</th>
+                    <th className="px-3 py-2.5 font-medium">协议 / 端口</th>
+                    <th className="px-3 py-2.5 font-medium">实时连接</th>
+                    <th className="px-3 py-2.5 font-medium">入站 / 回执 TPS</th>
+                    <th className="px-3 py-2.5 font-medium">累计收 / 拒 / 回执</th>
+                    <th className="px-3 py-2.5 pr-4 text-right font-medium">状态</th>
                   </tr>
-                ) : (
-                  s?.channelMetrics.map((c) => {
-                    const winPct =
-                      c.windowCapacity > 0
-                        ? Math.min(100, Math.round((c.inFlight / c.windowCapacity) * 100))
-                        : 0;
-                    return (
-                      <tr
-                        key={c.channelId}
-                        className="border-b border-line/60 last:border-b-0 hover:bg-hover"
-                      >
-                        <td className="py-2.5 pl-4 pr-3 font-medium text-ink">
-                          {c.channelName}
-                        </td>
-                        <td className="px-3 py-2.5">
-                          <ProtocolBadge protocol={c.protocol} />
-                        </td>
-                        <td className="px-3 py-2.5 text-ink-2 tabular-nums">
-                          {c.protocol === 'http_v3' && c.httpMaxSockets !== undefined ? (
-                            <div className="space-y-0.5">
-                              <div>
-                                {c.activeConnections}/{c.httpMaxSockets} 条
-                              </div>
+                </thead>
+                <tbody>
+                  {liveMocks.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="px-4 py-8 text-center text-ink-3">
+                        暂无已加载的运营商挡板实例
+                      </td>
+                    </tr>
+                  ) : (
+                    liveMocks.map((m) => {
+                      const tcp = m.activeTcpConnections ?? m.activeSessions ?? 0;
+                      const isHttp = m.protocol === 'http_v3' || m.protocol === 'http_gw';
+                      return (
+                        <tr
+                          key={m.id ?? `${m.protocol}-${m.port}`}
+                          className="border-b border-line/60 last:border-b-0 hover:bg-hover"
+                        >
+                          <td className="py-2.5 pl-4 pr-3 font-medium text-ink">{m.name}</td>
+                          <td className="px-3 py-2.5">
+                            <div className="flex items-center gap-1.5">
+                              <ProtocolBadge protocol={m.protocol} />
+                              <span className="font-mono text-xs text-ink-2 tabular-nums">
+                                :{m.port}
+                              </span>
+                            </div>
+                          </td>
+                          <td className="px-3 py-2.5 tabular-nums">
+                            <div className="font-semibold text-brand">{tcp} 条</div>
+                            {isHttp && (
                               <div className="text-[11px] text-ink-3">
-                                活跃 {c.httpActiveSockets ?? 0} · 空闲 {c.httpFreeSockets ?? 0}
-                                {(c.httpQueuedRequests ?? 0) > 0 && (
-                                  <span
-                                    title="请求正在 Agent 队列等待空闲 Socket，说明已触及公网 RTT 并发上限，建议调大并发连接数"
-                                    className="ml-1 inline-flex rounded bg-amber-500/15 px-1 py-0.5 font-medium text-amber-600 dark:text-amber-400"
-                                  >
-                                    排队 {c.httpQueuedRequests}
-                                  </span>
-                                )}
+                                在途 {m.inFlightRequests ?? 0}
+                                {m.protocol === 'http_v3' &&
+                                  ` · 回调 ${m.callbackActiveSockets ?? 0}/${
+                                    (m.callbackActiveSockets ?? 0) + (m.callbackFreeSockets ?? 0)
+                                  }`}
                               </div>
-                            </div>
-                          ) : (
-                            <span>{c.activeConnections} 条</span>
-                          )}
-                        </td>
-                        <td className="px-3 py-2.5">
-                          <div className="flex items-center gap-2">
-                            <div className="h-1.5 w-20 overflow-hidden rounded-full bg-well">
-                              <div
-                                className="h-full bg-brand"
-                                style={{ width: `${winPct}%` }}
-                              />
-                            </div>
-                            <span className="text-xs text-ink-2 tabular-nums">
-                              {c.inFlight}/{c.windowCapacity}
+                            )}
+                          </td>
+                          <td className="px-3 py-2.5 font-mono text-xs tabular-nums">
+                            <span className="font-semibold text-brand">
+                              {m.inboundSubmitTps ?? 0}
                             </span>
-                          </div>
-                        </td>
-                        <td className="px-3 py-2.5 font-semibold text-brand tabular-nums">
-                          {c.currentPduTps}
-                        </td>
-                        <td className="px-3 py-2.5 tabular-nums">
-                          <span className="font-medium text-ok">{c.pduSuccess}</span>
-                          <span className="mx-1 text-line-strong">/</span>
-                          <span className="font-medium text-danger">{c.pduFailed}</span>
-                        </td>
-                        <td className="px-3 py-2.5 pr-4 text-ink-2 tabular-nums">
-                          {c.reportsDelivered}/{c.reportsReceived}
+                            <span className="mx-1 text-line-strong">/</span>
+                            <span className="font-semibold text-ok">
+                              {m.outboundReportTps ?? 0}
+                            </span>
+                          </td>
+                          <td className="px-3 py-2.5 font-mono text-xs text-ink-2 tabular-nums">
+                            {m.totalReceived.toLocaleString()} /{' '}
+                            <span className="text-danger">{m.totalFailed.toLocaleString()}</span> /{' '}
+                            {m.totalReportsSent.toLocaleString()}
+                          </td>
+                          <td className="px-3 py-2.5 pr-4 text-right">
+                            <span
+                              className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${
+                                m.running ? 'bg-ok/12 text-ok' : 'bg-well text-ink-3'
+                              }`}
+                            >
+                              {m.running ? '运行中' : '已停止'}
+                            </span>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            ) : (
+              <table className="w-full text-left text-[13px]">
+                <thead>
+                  <tr className="border-b border-line bg-bench text-xs text-ink-2">
+                    <th className="py-2.5 pl-4 pr-3 font-medium">通道名称</th>
+                    <th className="px-3 py-2.5 font-medium">协议</th>
+                    <th className="px-3 py-2.5 font-medium">连接</th>
+                    <th className="px-3 py-2.5 font-medium">窗口占用</th>
+                    <th className="px-3 py-2.5 font-medium">当前 TPS</th>
+                    <th className="px-3 py-2.5 font-medium">成功 / 失败</th>
+                    <th className="px-3 py-2.5 pr-4 font-medium">回执</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(s?.channelMetrics ?? []).length === 0 ? (
+                    channels.filter((ch) => ch.enabled !== false).length === 0 ? (
+                      <tr>
+                        <td colSpan={7} className="px-4 py-8 text-center text-ink-3">
+                          压测启动后将在此实时显示各通道 TCP 连接数与滑动窗口水位
                         </td>
                       </tr>
-                    );
-                  })
-                )}
-              </tbody>
-            </table>
+                    ) : (
+                      channels
+                        .filter((ch) => ch.enabled !== false)
+                        .map((ch) => {
+                          const pst = channelPoolStatuses[ch.id];
+                          const poolOnline = pst?.connectedConnections ?? 0;
+                          const poolMax =
+                            pst?.httpMaxSockets ?? Math.max(1, ch.connections ?? 2);
+                          const httpSocketsTotal =
+                            (pst?.httpActiveSockets ?? 0) + (pst?.httpFreeSockets ?? 0);
+                          return (
+                            <tr
+                              key={ch.id}
+                              className="border-b border-line/60 last:border-b-0 hover:bg-hover"
+                            >
+                              <td className="py-2.5 pl-4 pr-3 font-medium text-ink">
+                                {ch.name}
+                                <span className="ml-2 font-mono text-[11px] font-normal text-ink-3">
+                                  {ch.host}:{ch.port}
+                                </span>
+                              </td>
+                              <td className="px-3 py-2.5">
+                                <ProtocolBadge protocol={ch.protocol} />
+                              </td>
+                              <td className="px-3 py-2.5 text-ink-2 tabular-nums">
+                                {ch.protocol === 'http_v3' ? (
+                                  <div className="space-y-0.5">
+                                    <div>
+                                      {pst?.keepConnected
+                                        ? `${Math.max(poolOnline, httpSocketsTotal)}/${ch.connections ?? 2} 条`
+                                        : `0/${ch.connections ?? 2} 条（按需建连）`}
+                                    </div>
+                                    {pst?.keepConnected && (
+                                      <div className="text-[11px] text-ink-3">
+                                        常驻 {poolOnline} · 活跃 {pst.httpActiveSockets ?? 0} · 空闲{' '}
+                                        {pst.httpFreeSockets ?? 0}
+                                      </div>
+                                    )}
+                                  </div>
+                                ) : (
+                                  <span>
+                                    {poolOnline}/{poolMax} 条
+                                  </span>
+                                )}
+                              </td>
+                              <td className="px-3 py-2.5 text-xs text-ink-3 tabular-nums">
+                                0/{ch.windowSize}（待机）
+                              </td>
+                              <td className="px-3 py-2.5 text-ink-3 tabular-nums">0</td>
+                              <td className="px-3 py-2.5 text-ink-3 tabular-nums">0 / 0</td>
+                              <td className="px-3 py-2.5 pr-4 text-ink-3 tabular-nums">0/0</td>
+                            </tr>
+                          );
+                        })
+                    )
+                  ) : (
+                    s?.channelMetrics.map((c) => {
+                      const winPct =
+                        c.windowCapacity > 0
+                          ? Math.min(100, Math.round((c.inFlight / c.windowCapacity) * 100))
+                          : 0;
+                      return (
+                        <tr
+                          key={c.channelId}
+                          className="border-b border-line/60 last:border-b-0 hover:bg-hover"
+                        >
+                          <td className="py-2.5 pl-4 pr-3 font-medium text-ink">
+                            {c.channelName}
+                          </td>
+                          <td className="px-3 py-2.5">
+                            <ProtocolBadge protocol={c.protocol} />
+                          </td>
+                          <td className="px-3 py-2.5 text-ink-2 tabular-nums">
+                            {c.protocol === 'http_v3' && c.httpMaxSockets !== undefined ? (
+                              <div className="space-y-0.5">
+                                <div>
+                                  {c.activeConnections}/{c.httpMaxSockets} 条
+                                </div>
+                                <div className="text-[11px] text-ink-3">
+                                  活跃 {c.httpActiveSockets ?? 0} · 空闲 {c.httpFreeSockets ?? 0}
+                                  {(c.httpQueuedRequests ?? 0) > 0 && (
+                                    <span
+                                      title="请求正在 Agent 队列等待空闲 Socket，说明已触及公网 RTT 并发上限，建议调大并发连接数"
+                                      className="ml-1 inline-flex rounded bg-amber-500/15 px-1 py-0.5 font-medium text-amber-600 dark:text-amber-400"
+                                    >
+                                      排队 {c.httpQueuedRequests}
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                            ) : (
+                              <span>{c.activeConnections} 条</span>
+                            )}
+                          </td>
+                          <td className="px-3 py-2.5">
+                            <div className="flex items-center gap-2">
+                              <div className="h-1.5 w-20 overflow-hidden rounded-full bg-well">
+                                <div
+                                  className="h-full bg-brand"
+                                  style={{ width: `${winPct}%` }}
+                                />
+                              </div>
+                              <span className="text-xs text-ink-2 tabular-nums">
+                                {c.inFlight}/{c.windowCapacity}
+                              </span>
+                            </div>
+                          </td>
+                          <td className="px-3 py-2.5 font-semibold text-brand tabular-nums">
+                            {c.currentPduTps}
+                          </td>
+                          <td className="px-3 py-2.5 tabular-nums">
+                            <span className="font-medium text-ok">{c.pduSuccess}</span>
+                            <span className="mx-1 text-line-strong">/</span>
+                            <span className="font-medium text-danger">{c.pduFailed}</span>
+                          </td>
+                          <td className="px-3 py-2.5 pr-4 text-ink-2 tabular-nums">
+                            {c.reportsDelivered}/{c.reportsReceived}
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            )}
           </div>
         </section>
 

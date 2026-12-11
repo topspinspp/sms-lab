@@ -123,6 +123,38 @@ interface ActiveChannelPool {
   targetConnections?: number;
 }
 
+function collectPoolRuntimeState(pool: ActiveChannelPool): {
+  activeConns: number;
+  totalInFlight: number;
+  totalCap: number;
+  httpStats?: ClientSocketStats;
+} {
+  let activeConns = pool.clients.filter((c) => c.isConnected()).length;
+  const totalInFlight = pool.clients.reduce((s, c) => s + c.getInFlight(), 0);
+  const totalCap = pool.clients.reduce((s, c) => s + c.getWindowSize(), 0);
+  let httpStats: ClientSocketStats | undefined;
+  if (pool.config.protocol === 'http_v3') {
+    let a = 0;
+    let f = 0;
+    let q = 0;
+    let m = 0;
+    for (const c of pool.clients) {
+      const st = c.getSocketStats?.();
+      if (st) {
+        a += st.activeSockets;
+        f += st.freeSockets;
+        q += st.queuedRequests;
+        m += st.maxSockets;
+      }
+    }
+    if (m > 0) {
+      httpStats = { activeSockets: a, freeSockets: f, queuedRequests: q, maxSockets: m };
+      activeConns = activeConns > 0 ? Math.max(1, a + f) : 0;
+    }
+  }
+  return { activeConns, totalInFlight, totalCap, httpStats };
+}
+
 interface ProbeStatsState {
   total: number;
   passed: number;
@@ -1353,30 +1385,14 @@ class SingleLoadRunner {
     let lastSlaThrottleAtMs = 0;
     const snapshotTimer = setInterval(() => {
       for (const p of pools) {
-        let activeConns = p.clients.filter((c) => c.isConnected()).length;
-        const totalInFlight = p.clients.reduce((s, c) => s + c.getInFlight(), 0);
-        const totalCap = p.clients.reduce((s, c) => s + c.getWindowSize(), 0);
-        let httpStats: ClientSocketStats | undefined;
-        if (p.config.protocol === 'http_v3') {
-          let a = 0;
-          let f = 0;
-          let q = 0;
-          let m = 0;
-          for (const c of p.clients) {
-            const st = c.getSocketStats?.();
-            if (st) {
-              a += st.activeSockets;
-              f += st.freeSockets;
-              q += st.queuedRequests;
-              m += st.maxSockets;
-            }
-          }
-          if (m > 0) {
-            httpStats = { activeSockets: a, freeSockets: f, queuedRequests: q, maxSockets: m };
-            activeConns = activeConns > 0 ? Math.max(1, a + f) : 0;
-          }
-        }
-        metrics.updateChannelPoolState(p.config.id, activeConns, totalInFlight, totalCap, httpStats);
+        const st = collectPoolRuntimeState(p);
+        metrics.updateChannelPoolState(
+          p.config.id,
+          st.activeConns,
+          st.totalInFlight,
+          st.totalCap,
+          st.httpStats
+        );
       }
       const elapsed = performance.now() - startMs;
       const curQps = rateLimiter.getTargetQps(elapsed);
@@ -1670,9 +1686,8 @@ class SingleLoadRunner {
       const finalStatus = this.stopRequested ? 'stopped' : 'completed';
       metrics.setStatus(finalStatus);
       for (const p of pools) {
-        const activeConns = p.clients.filter((c) => c.isConnected()).length;
-        const totalWinCap = p.clients.reduce((s, c) => s + c.getWindowSize(), 0);
-        metrics.updateChannelPoolState(p.config.id, activeConns, 0, totalWinCap);
+        const st = collectPoolRuntimeState(p);
+        metrics.updateChannelPoolState(p.config.id, st.activeConns, 0, st.totalCap, st.httpStats);
       }
       const finalSnap = this.attachProbeStats(
         metrics.snapshot(rateLimiter.getTargetQps(performance.now() - startMs), true)

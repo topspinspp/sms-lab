@@ -1,24 +1,25 @@
-# SMS-Lab · Ant Edition (`v1.5.1`) 正式发布说明 (Release Notes)
+# SMS-Lab · Ant Edition (`v1.5.2`) 正式发布说明 (Release Notes)
 
-**发布版本**：`v1.5.1` (**Ant Edition**)  
+**发布版本**：`v1.5.2` (**Ant Edition**)  
 **运行要求**：Node.js `v22.13+` / `v24+`（推荐使用 Node.js v24 LTS，零原生 C++ 编译依赖；完整兼容 RHEL 8/9 及基于 Docker/`glibc-217` 的 RHEL 7）  
 **构建入口**：`backend/dist/index.js`（已内嵌 Vite 分包前端产物 `frontend/dist`、Worker 线程模块 `backend/dist/mock/stub-worker.js` / `backend/dist/engine/load-worker.js` 与共享编码库 `shared/dist`）
 
 ---
 
-## 1. v1.5.1 (Ant Edition) 核心升级亮点与能力矩阵
+## 1. v1.5.2 (Ant Edition) 核心升级亮点与能力矩阵
 
-`v1.5.1 (Ant Edition)` 在 `v1.5.0` 全功能基础上，重点面向 **公网高 RTT（15–50ms）对接真实客户 HTTP V3 冲刺 30,000 SMS/s** 场景完成连接池与并发引擎深度升级，突破原有单线程 64 / 每 Worker 24 的连接天花板：
+`v1.5.2 (Ant Edition)` 在 `v1.5.1` 公网 2,000 Socket 连接池基础上，全面补齐 **HTTP V3 客户端与挡板服务端双端实时 TCP / Socket 连接监控与真实会话控制**，实现全链路连接态势一屏可视与断连秒级感知：
 
-| 能力域 | v1.5.1 (Ant Edition) 交付能力 |
+| 能力域 | v1.5.2 (Ant Edition) 交付能力 |
 | :--- | :--- |
+| **HTTP V3 双端实时 TCP/Socket 连接监控** | 客户端监控大盘示波器顶栏与双端连接状态条实时展示发压侧活跃/空闲/排队/上限 Socket 与挡板侧真实 TCP 连接/在途请求/异步回调 Socket；HTTP V3 / HTTP GW 挡板与固定回调接收器接入真实 `net.Socket` 生命周期跟踪，支持断连即归零、`kickSession`/`kickAccount` 真实断链，`StubMonitorPanel` 与 `MockGatewayPage` 全面展示多网对比折线、实时 TCP 连接与回调池状态 |
 | **HTTP V3 公网高并发连接池 (`1..2000`)** | 区分 Windows 回环安全上限与远端公网/Linux 压测环境，`http_v3` 通道单通道并发 Socket 上限放宽至 **2,000**、跨多核最高扩展至 **16 Worker**；单 Worker 单实例接管完整连接池避免握手风暴，`windowSize` 自动对齐有效并发池并启用 HTTPS `maxCachedSessions` TLS 会话复用与平滑慢启动爬坡 |
 | **实时 HTTP Socket 遥测与 RTT 配比助手** | 实时监控与通道明细新增 `活跃 / 空闲 / 上限 / Agent 排队数` 观测；压测编排内置 `64 ~ 2000` 并发快捷档位、利特尔法则（`QPS × RTT`）并发估算与 `12/16` 核并行引擎选项；非 HTTP V3 通道严守 `1..200` 上限 |
-| **品牌定制 (`Ant Edition`)** | 控制台顶栏、页面标题、HTML 导出报告、服务端启动标识与离线封版包统一采用 **`SMS-Lab · Ant Edition`**（`sms-lab-ant-edition-v1.5.1.{tar.gz,zip}`） |
+| **品牌定制 (`Ant Edition`)** | 控制台顶栏、页面标题、HTML 导出报告、服务端启动标识与离线封版包统一采用 **`SMS-Lab · Ant Edition`**（`sms-lab-ant-edition-v1.5.2.{tar.gz,zip}`） |
 | **HTTP V3 新短信平台全栈 (`:8089`)** | 同时提供客户端与服务端挡板，完整实现 `/send`、`/sendPersonality`（1~1000 号/请求 + 动态变量）、`/querySmsTemplate`、`/querySmsTemplateByCode` 及状态报告/MO 异步回调与 4 标签联调工作台 |
 | **异构混合压测与 10 项验收矩阵** | 支持 `下发条/s` 限速口径、每场景异构 `batchSize`（`500 / 10 / 1`）、4 套混合场景一键预设 + 5 档 60 分钟阶梯加压、SLA 自动降速 50%、`PerformanceAnalysisPanel` 剖析看板及 10 项验收矩阵导出（CSV / HTML） |
 | **全站 7 大页面前沿 UI 重构** | 双口径实时速率、4 列对称方案、2 层挡板顶栏、按协议分节抽屉、等高抓包审计分屏、移动端折叠导航与全站弹窗 `Esc`/遮罩关闭 |
-| **全面自动化验证** | 后端 **16 套 / 89 项测试** + Playwright **2 套 / 13 项全栈 E2E**（含 8 套主题零溢出校验）全部通过 |
+| **全面自动化验证** | 后端 **16 套 / 90 项测试** + Playwright **2 套 / 13 项全栈 E2E**（含 8 套主题零溢出校验）全部通过 |
 
 ---
 
@@ -67,8 +68,8 @@
 
 | 文件名 | 用途说明 |
 | :--- | :--- |
-| `sms-lab-ant-edition-v1.5.1.tar.gz` | Linux / RHEL / macOS 离线独立部署包（内置 `start.sh`、`start-high-perf.sh`、`stop.sh`、`restart.sh`、`status.sh`、`install-service.sh` 及完整 `docs/` 文档） |
-| `sms-lab-ant-edition-v1.5.1.zip` | Windows 服务器离线独立部署包（解压后支持 `start.bat` / `start.ps1` 透传启动参数） |
+| `sms-lab-ant-edition-v1.5.2.tar.gz` | Linux / RHEL / macOS 离线独立部署包（内置 `start.sh`、`start-high-perf.sh`、`stop.sh`、`restart.sh`、`status.sh`、`install-service.sh` 及完整 `docs/` 文档） |
+| `sms-lab-ant-edition-v1.5.2.zip` | Windows 服务器离线独立部署包（解压后支持 `start.bat` / `start.ps1` 透传启动参数） |
 | `SHA256SUMS.txt` | 两个发布压缩包的 SHA-256 完整性校验摘要 |
 
 ### 完整性校验方法
@@ -80,7 +81,7 @@ sha256sum -c SHA256SUMS.txt
 
 **Windows PowerShell：**
 ```powershell
-Get-FileHash sms-lab-ant-edition-v1.5.1.zip -Algorithm SHA256
+Get-FileHash sms-lab-ant-edition-v1.5.2.zip -Algorithm SHA256
 Get-Content SHA256SUMS.txt
 ```
 

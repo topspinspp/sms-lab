@@ -4,6 +4,23 @@
 
 ---
 
+## [1.5.2] - 2026-12-11 (Ant Edition HTTP V3 双端实时连接监控与挡板真实 TCP 会话追踪 Release)
+
+### 新增与优化 (Added & Improved)
+- **客户端监控大盘 HTTP V3 双端实时连接观测 (`DashboardPage.tsx` / `App.tsx` / `Layout.tsx`)**：
+  - 监控示波器顶栏实时显示 HTTP V3 活跃 Socket 与挡板 TCP 连接数；新增「HTTP V3 双端实时连接」状态条（并排展示客户端发压侧活跃/空闲/排队/上限 Socket 与挡板接入侧真实 TCP 连接/在途请求/异步回调 Socket）。
+  - 左下明细区升级为「发压通道连接 / 挡板接入连接」双标签页（空闲态可回退展示已就绪 HTTP V3 通道连接池）；顶栏「挡板」状态胶囊悬停提示补充逐实例连接数并在连接 > 0 时显示实时连接徽标。
+- **挡板侧真实底层 TCP Socket 追踪与会话控制 (`http-v3/mock-server.ts` / `http-gw/mock-server.ts` / `http-v3/callback-receiver.ts` / `mock-manager.ts`)**：
+  - HTTP V3 / HTTP GW 挡板与固定端口回调接收器均接入真实 `net.Socket` 生命周期跟踪，实时上报 `activeTcpConnections`、`inFlightRequests`、`callbackActiveSockets`、`callbackFreeSockets` 与会话级 `tcpConnections`，客户端断连瞬间立即归零并自动清理 60s 以上无连接虚拟会话。
+  - `kickSession`/`kickAccount` 升级为真正关闭/RST 底层 TCP 连接；挡板遥测汇总 `totalTcpConnections`、`totalInFlightRequests` 与 `HTTP / HTTP V3 网关` 运营商视图。
+- **运营商挡板监控面板与网关卡片升级 (`StubMonitorPanel.tsx` / `MockGatewayPage.tsx`)**：
+  - 多网对比折线图补齐 `HTTP / HTTP V3` 与 `SMPP` 曲线，右侧遥测栏新增 `HTTP V3 实时连接` 指示，分网卡片/实例表/活跃会话行与网关卡片全面展示实时 TCP 连接、在途请求与回调连接池状态；修复单线程压测最终快照及空闲通道池状态保留 HTTP V3 Socket 统计。
+
+### 验证 (Verified)
+- `backend/src/__tests__/http-v3.test.ts` 新增第 5 项测试校验 HTTP V3 挡板 `activeTcpConnections`、会话 `tcpConnections`、遥测 `totalTcpConnections`、回调接收器连接数及客户端断开即归零；全量构建、后端 16 套件 90 项测试与 Playwright 13 项 E2E 全部通过。
+
+---
+
 ## [1.5.1] - 2026-12-11 (Ant Edition 公网高并发优化：HTTP V3 2,000 Socket 连接池、TLS 会话复用、慢启动爬坡与实时 Socket 遥测 Release)
 
 ### 新增与优化 (Added & Improved)

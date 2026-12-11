@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { describe, it } from 'node:test';
+import type { ChannelConfig, MockGatewayConfig, StubTelemetrySnapshot } from '@sms-lab/shared';
 import { createSmsLabApp } from '../index.js';
 import {
   computeHttpV3MaxSockets,
+  HttpV3Client,
   isLoopbackHost,
 } from '../protocols/http-v3/client.js';
 import {
@@ -851,6 +853,84 @@ describe('HTTP V3 (New SMS Platform) Protocol Codec, Server & Client Full-Stack 
       // Cleanup temporary high-concurrency channel
       await fetch(`${apiBase}/api/channels/${highV3Id}`, { method: 'DELETE' });
     } finally {
+      await app.shutdown();
+    }
+  });
+
+  it('5. tracks live HTTP V3 stub activeTcpConnections, inFlightRequests, carrier telemetry & drops to 0 on disconnect', async () => {
+    const app = await createSmsLabApp({
+      port: 0,
+      dbPath: ':memory:',
+      mockHost: '127.0.0.1',
+      basePortOffset: 29800,
+      sgipCallbackPort: 38602,
+      stubWorkers: true,
+    });
+    const apiBase = `http://127.0.0.1:${app.port}`;
+    const v3Port = 38789;
+    let client: HttpV3Client | null = null;
+
+    const waitForMock = async (
+      predicate: (v3Mock: MockGatewayConfig) => boolean,
+      timeoutMs = 2500
+    ): Promise<MockGatewayConfig> => {
+      const deadline = Date.now() + timeoutMs;
+      let latest: MockGatewayConfig | undefined;
+      while (Date.now() < deadline) {
+        const list = (await (await fetch(`${apiBase}/api/mock`)).json()) as MockGatewayConfig[];
+        latest = list.find((m) => m.protocol === 'http_v3');
+        if (latest && predicate(latest)) return latest;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      throw new Error(`Timed out waiting for HTTP V3 mock state; latest=${JSON.stringify(latest)}`);
+    };
+
+    try {
+      const pair = await postJson(`${apiBase}/api/stub/presets/http-v3-pair`, {
+        port: v3Port,
+        appKey: '100001',
+        appSecret: 'mock-secret',
+        sendMode: 'personality',
+        signFormat: 'hex',
+      });
+      assert.equal(pair.status, 201);
+      const ch = pair.json.channel as ChannelConfig;
+
+      client = new HttpV3Client(ch, { socketPoolSize: 8, workerCount: 1 });
+      await client.connect();
+
+      const connectedMock = await waitForMock(
+        (m) => (m.activeTcpConnections ?? 0) >= 1 && (m.activeSessions ?? 0) >= 1
+      );
+      assert.ok((connectedMock.activeTcpConnections ?? 0) >= 1);
+      assert.ok((connectedMock.activeSessions ?? 0) >= 1);
+      assert.equal(typeof connectedMock.inFlightRequests, 'number');
+      assert.ok(connectedMock.sessions && connectedMock.sessions.length >= 1);
+      assert.ok((connectedMock.sessions[0].tcpConnections ?? 0) >= 1);
+
+      const telemetry = (await (
+        await fetch(`${apiBase}/api/stub/telemetry`)
+      ).json()) as StubTelemetrySnapshot;
+      assert.ok((telemetry.totalTcpConnections ?? 0) >= 1);
+      const httpCarrier = telemetry.carriers.find((c) => c.carrier === 'http');
+      assert.ok(httpCarrier, 'Telemetry carriers should include http carrier when HTTP V3 stub exists');
+      assert.ok((httpCarrier.activeTcpConnections ?? 0) >= 1);
+
+      const cbReceiver = (await (
+        await fetch(`${apiBase}/api/http-v3/callback-receiver`)
+      ).json()) as { activeTcpConnections?: number };
+      assert.equal(typeof cbReceiver.activeTcpConnections, 'number');
+
+      await client.disconnect();
+      client = null;
+
+      const disconnectedMock = await waitForMock(
+        (m) => (m.activeTcpConnections ?? -1) === 0 && (m.activeSessions ?? -1) === 0
+      );
+      assert.equal(disconnectedMock.activeTcpConnections, 0);
+      assert.equal(disconnectedMock.activeSessions, 0);
+    } finally {
+      if (client) await client.disconnect().catch(() => {});
       await app.shutdown();
     }
   });

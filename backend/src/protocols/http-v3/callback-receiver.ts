@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
+import type net from 'node:net';
 import type {
   HttpV3CallbackEventRecord,
   HttpV3CallbackReceiverConfig,
@@ -54,6 +55,7 @@ export class HttpV3CallbackReceiver {
   private bizPropertiesCount = 0;
   private readonly seenSmsIds = new Set<string>();
   private readonly recentEvents: HttpV3CallbackEventRecord[] = [];
+  private readonly activeSockets = new Set<net.Socket>();
   private readonly hooks: HttpV3CallbackReceiverHooks;
 
   constructor(hooks: HttpV3CallbackReceiverHooks = {}) {
@@ -88,6 +90,7 @@ export class HttpV3CallbackReceiver {
       duplicateSmsIds: this.duplicateSmsIds,
       bizPropertiesCount: this.bizPropertiesCount,
       recentEvents: this.recentEvents.slice(),
+      activeTcpConnections: this.activeSockets.size,
       lastError: this.lastError,
     };
   }
@@ -134,7 +137,13 @@ export class HttpV3CallbackReceiver {
       srv.keepAliveTimeout = 60_000;
       srv.headersTimeout = 65_000;
       srv.maxRequestsPerSocket = 0;
-      srv.on('connection', (sock) => sock.setNoDelay(true));
+      srv.on('connection', (sock) => {
+        sock.setNoDelay(true);
+        this.activeSockets.add(sock);
+        sock.once('close', () => {
+          this.activeSockets.delete(sock);
+        });
+      });
       const onStartErr = (err: Error) => {
         this.lastError = err.message;
         reject(err);
@@ -161,6 +170,7 @@ export class HttpV3CallbackReceiver {
       const srv = this.server;
       this.server = null;
       this.actualPort = 0;
+      this.activeSockets.clear();
       srv.closeAllConnections?.();
       await new Promise<void>((resolve) => srv.close(() => resolve()));
     }

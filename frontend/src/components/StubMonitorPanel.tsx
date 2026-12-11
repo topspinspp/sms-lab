@@ -82,10 +82,10 @@ const CARRIER_UI: Record<
     protocolText: 'SMPP 3.4',
   },
   http: {
-    shortLabel: 'HTTP 网关',
-    color: '#D97706',
-    scopeLineColor: '#FBBF24',
-    protocolText: 'HTTP / Webhook',
+    shortLabel: 'HTTP / V3',
+    color: '#0891B2',
+    scopeLineColor: '#22D3EE',
+    protocolText: 'HTTP GW / HTTP V3',
   },
 };
 
@@ -111,6 +111,8 @@ function buildFallbackTelemetry(
   };
   const errMap: Record<string, number> = {};
   let totalSessions = 0;
+  let totalTcpConnections = 0;
+  let totalInFlightRequests = 0;
   let runningInstances = 0;
   let totalInboundTps = 0;
   let totalOutboundReportTps = 0;
@@ -123,6 +125,8 @@ function buildFallbackTelemetry(
   for (const m of mocks) {
     if (m.running) runningInstances++;
     totalSessions += m.activeSessions;
+    totalTcpConnections += m.activeTcpConnections ?? m.activeSessions;
+    totalInFlightRequests += m.inFlightRequests ?? 0;
     totalInboundTps += m.inboundSubmitTps ?? 0;
     totalOutboundReportTps += m.outboundReportTps ?? 0;
     totalReceived += m.totalReceived;
@@ -141,6 +145,18 @@ function buildFallbackTelemetry(
     { carrier: 'cmcc', label: '中国移动 (CMPP)', protocols: ['cmpp2', 'cmpp3'] },
     { carrier: 'cucc', label: '中国联通 (SGIP)', protocols: ['sgip12'] },
     { carrier: 'ctcc', label: '中国电信 (SMGP)', protocols: ['smgp3'] },
+    ...(buckets.intl.length > 0
+      ? [{ carrier: 'intl' as const, label: '国际短信 (SMPP)', protocols: ['smpp34' as const] }]
+      : []),
+    ...(buckets.http.length > 0
+      ? [
+          {
+            carrier: 'http' as const,
+            label: 'HTTP / HTTP V3 网关',
+            protocols: ['http_gw' as const, 'http_v3' as const],
+          },
+        ]
+      : []),
   ];
 
   const carriers: StubCarrierSummary[] = metaList.map((meta) => {
@@ -150,6 +166,9 @@ function buildFallbackTelemetry(
     let inTps = 0;
     let rptTps = 0;
     let sess = 0;
+    let tcpConns = 0;
+    let inFlightReqs = 0;
+    let cbActive = 0;
     let running = 0;
     let throttled = 0;
     let dropped = 0;
@@ -158,6 +177,9 @@ function buildFallbackTelemetry(
     for (const m of list) {
       if (m.running) running++;
       sess += m.activeSessions;
+      tcpConns += m.activeTcpConnections ?? m.activeSessions;
+      inFlightReqs += m.inFlightRequests ?? 0;
+      cbActive += m.callbackActiveSockets ?? 0;
       inTps += m.inboundSubmitTps ?? 0;
       rptTps += m.outboundReportTps ?? 0;
       rx += m.totalReceived;
@@ -177,6 +199,9 @@ function buildFallbackTelemetry(
       runningInstances: running,
       totalInstances: list.length,
       activeSessions: sess,
+      activeTcpConnections: tcpConns,
+      inFlightRequests: inFlightReqs,
+      callbackActiveSockets: cbActive,
       inboundSubmitTps: inTps,
       outboundReportTps: rptTps,
       peakInboundTps: inTps,
@@ -219,9 +244,13 @@ function buildFallbackTelemetry(
     cmccInboundTps: carriers[0].inboundSubmitTps,
     cuccInboundTps: carriers[1].inboundSubmitTps,
     ctccInboundTps: carriers[2].inboundSubmitTps,
+    intlInboundTps: carriers.find((c) => c.carrier === 'intl')?.inboundSubmitTps ?? 0,
+    httpInboundTps: carriers.find((c) => c.carrier === 'http')?.inboundSubmitTps ?? 0,
     cmccReportTps: carriers[0].outboundReportTps,
     cuccReportTps: carriers[1].outboundReportTps,
     ctccReportTps: carriers[2].outboundReportTps,
+    intlReportTps: carriers.find((c) => c.carrier === 'intl')?.outboundReportTps ?? 0,
+    httpReportTps: carriers.find((c) => c.carrier === 'http')?.outboundReportTps ?? 0,
     perProtocol,
     perInstance: {},
   };
@@ -229,6 +258,8 @@ function buildFallbackTelemetry(
   return {
     timestamp: pt.timestamp,
     totalSessions,
+    totalTcpConnections,
+    totalInFlightRequests,
     runningInstances,
     totalInstances: mocks.length,
     totalInboundTps,
@@ -547,18 +578,24 @@ export function StubMonitorPanel({
     return downsampleSeries(chartSeries, 50, (bucket) => {
       let cmccIn = 0,
         cuccIn = 0,
-        ctccIn = 0;
+        ctccIn = 0,
+        intlIn = 0,
+        httpIn = 0;
       const n = bucket.length;
       for (let i = 0; i < n; i++) {
         cmccIn += bucket[i].cmccIn;
         cuccIn += bucket[i].cuccIn;
         ctccIn += bucket[i].ctccIn;
+        intlIn += bucket[i].intlIn;
+        httpIn += bucket[i].httpIn;
       }
       return {
         ...bucket[n - 1],
         cmccIn: round1(cmccIn, n),
         cuccIn: round1(cuccIn, n),
         ctccIn: round1(ctccIn, n),
+        intlIn: round1(intlIn, n),
+        httpIn: round1(httpIn, n),
       };
     });
   }, [chartSeries]);
@@ -571,6 +608,23 @@ export function StubMonitorPanel({
     if (scope === 'all') return list;
     return list.filter((m) => protocolCarrier(m.protocol) === scope);
   }, [data.instances, mocks, scope]);
+
+  const httpV3Overview = useMemo(() => {
+    const list = (data.instances.length > 0 ? data.instances : mocks).filter(
+      (m) => m.protocol === 'http_v3'
+    );
+    let tcp = 0;
+    let inFlight = 0;
+    let cbActive = 0;
+    let cbFree = 0;
+    for (const inst of list) {
+      tcp += inst.activeTcpConnections ?? inst.activeSessions ?? 0;
+      inFlight += inst.inFlightRequests ?? 0;
+      cbActive += inst.callbackActiveSockets ?? 0;
+      cbFree += inst.callbackFreeSockets ?? 0;
+    }
+    return { count: list.length, tcp, inFlight, cbActive, cbFree };
+  }, [data.instances, mocks]);
 
   const activeSessionsList = useMemo(() => {
     const rows: Array<{
@@ -587,6 +641,7 @@ export function StubMonitorPanel({
       failedCount: number;
       blackhole?: boolean;
       missedHeartbeats?: number;
+      tcpConnections?: number;
     }> = [];
     for (const inst of scopedInstances) {
       for (const s of inst.sessions ?? []) {
@@ -604,6 +659,7 @@ export function StubMonitorPanel({
           failedCount: s.failedCount,
           blackhole: s.blackhole,
           missedHeartbeats: s.missedHeartbeats,
+          tcpConnections: s.tcpConnections,
         });
       }
     }
@@ -955,6 +1011,28 @@ export function StubMonitorPanel({
                               strokeWidth={2}
                               isAnimationActive={false}
                             />
+                            {data.carriers.some((c) => c.carrier === 'intl') && (
+                              <Line
+                                type="monotone"
+                                dataKey="intlIn"
+                                name="国际 SMPP 入站/s"
+                                stroke="#A78BFA"
+                                dot={false}
+                                strokeWidth={2}
+                                isAnimationActive={false}
+                              />
+                            )}
+                            {data.carriers.some((c) => c.carrier === 'http') && (
+                              <Line
+                                type="monotone"
+                                dataKey="httpIn"
+                                name="HTTP / HTTP V3 入站/s"
+                                stroke="#22D3EE"
+                                dot={false}
+                                strokeWidth={2}
+                                isAnimationActive={false}
+                              />
+                            )}
                           </LineChart>
                         </ResponsiveContainer>
                       </div>
@@ -1393,10 +1471,21 @@ export function StubMonitorPanel({
                   <div className="flex items-center justify-between gap-2 py-2.5">
                     <dt className="whitespace-nowrap text-scope-ink-3">外部客户端连接</dt>
                     <dd className="whitespace-nowrap font-semibold text-scope-ink">
-                      {scope === 'all' ? data.totalSessions : activeCarrier?.activeSessions ?? 0}{' '}
-                      会话
+                      {scope === 'all'
+                        ? (data.totalTcpConnections ?? data.totalSessions)
+                        : (activeCarrier?.activeTcpConnections ?? activeCarrier?.activeSessions ?? 0)}{' '}
+                      连接
                     </dd>
                   </div>
+                  {(scope === 'all' || scope === 'http') && httpV3Overview.count > 0 && (
+                    <div className="flex items-center justify-between gap-2 py-2.5">
+                      <dt className="whitespace-nowrap text-scope-ink-3">HTTP V3 实时连接</dt>
+                      <dd className="whitespace-nowrap font-medium text-scope-sky">
+                        {httpV3Overview.tcp} TCP · 在途 {httpV3Overview.inFlight} · 回调{' '}
+                        {httpV3Overview.cbActive}/{httpV3Overview.cbActive + httpV3Overview.cbFree}
+                      </dd>
+                    </div>
+                  )}
                   <div className="flex items-center justify-between gap-2 py-2.5">
                     <dt className="whitespace-nowrap text-scope-ink-3">累计接收 / 异常</dt>
                     <dd className="whitespace-nowrap font-medium">
@@ -1520,7 +1609,8 @@ export function StubMonitorPanel({
                       <div className="flex items-center justify-between gap-2 tabular-nums">
                         <span className="shrink-0 text-ink-3">受理率 {c.acceptRatePct}%</span>
                         <span className="truncate text-ink-2">
-                          收 {c.totalReceived} / 拒 {c.totalFailed} / 会话 {c.activeSessions}
+                          收 {c.totalReceived} / 拒 {c.totalFailed} / 连接{' '}
+                          {c.activeTcpConnections ?? c.activeSessions}
                         </span>
                       </div>
                       <div className="h-1.5 overflow-hidden rounded-full bg-well">
@@ -1536,7 +1626,9 @@ export function StubMonitorPanel({
 
                     <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line/70 pt-2.5 text-xs">
                       <span className="text-ink-3 tabular-nums">
-                        流控 {c.totalThrottled} · 回执 {c.totalReportsSent}
+                        {c.carrier === 'http'
+                          ? `在途 ${c.inFlightRequests ?? 0} · 回调 ${c.callbackActiveSockets ?? 0} · 回执 ${c.totalReportsSent}`
+                          : `流控 ${c.totalThrottled} · 回执 ${c.totalReportsSent}`}
                       </span>
                       <button
                         type="button"
@@ -1573,7 +1665,7 @@ export function StubMonitorPanel({
                       <th className="px-2 py-2 font-medium">实例名称</th>
                       <th className="px-2 py-2 font-medium">监听端点</th>
                       <th className="px-2 py-2 font-medium">运行模式</th>
-                      <th className="px-2 py-2 font-medium">会话</th>
+                      <th className="px-2 py-2 font-medium">实时连接</th>
                       <th className="px-2 py-2 font-medium">入站 / 回执 TPS</th>
                       <th className="px-2 py-2 font-medium">累计收/拒/回执</th>
                       <th className="py-2 pl-2 pr-4 text-right font-medium">状态</th>
@@ -1596,7 +1688,20 @@ export function StubMonitorPanel({
                           {inst.performanceMode ? '高速模式' : '全抓包'}
                         </td>
                         <td className="px-2 py-2.5 font-semibold text-brand">
-                          {inst.activeSessions}
+                          {inst.protocol === 'http_v3' || inst.protocol === 'http_gw' ? (
+                            <div className="space-y-0.5">
+                              <div>{inst.activeTcpConnections ?? inst.activeSessions} TCP</div>
+                              <div className="font-sans text-[10.5px] font-normal text-ink-3">
+                                在途 {inst.inFlightRequests ?? 0}
+                                {inst.protocol === 'http_v3' &&
+                                  ` · 回调 ${inst.callbackActiveSockets ?? 0}/${
+                                    (inst.callbackActiveSockets ?? 0) + (inst.callbackFreeSockets ?? 0)
+                                  }`}
+                              </div>
+                            </div>
+                          ) : (
+                            <span>{inst.activeSessions}</span>
+                          )}
                         </td>
                         <td className="px-2 py-2.5">
                           <span className="text-brand">{inst.inboundSubmitTps ?? 0}</span>
@@ -1744,7 +1849,18 @@ export function StubMonitorPanel({
                   </span>
                 </div>
                 <span className="font-mono text-[11px] text-ink-3 tabular-nums">
-                  {activeSessionsList.length} 条连接
+                  {(() => {
+                    const hasHttpRows = activeSessionsList.some(
+                      (s) => s.protocol === 'http_v3' || s.protocol === 'http_gw'
+                    );
+                    const totalTcp = activeSessionsList.reduce(
+                      (acc, s) => acc + (s.tcpConnections ?? (s.protocol === 'http_v3' || s.protocol === 'http_gw' ? 0 : 1)),
+                      0
+                    );
+                    return hasHttpRows
+                      ? `${activeSessionsList.length} 会话 / ${totalTcp} TCP`
+                      : `${activeSessionsList.length} 条连接`;
+                  })()}
                 </span>
               </div>
               <div className="max-h-52 overflow-y-auto bg-panel">
@@ -1776,6 +1892,11 @@ export function StubMonitorPanel({
                           </td>
                           <td className="px-2 py-2 text-ink">
                             <span>{s.account || '(未鉴权)'}</span>
+                            {(s.protocol === 'http_v3' || s.protocol === 'http_gw') && (
+                              <span className="ml-1.5 rounded bg-brand/12 px-1 py-0.5 text-[10px] font-medium text-brand">
+                                {s.tcpConnections ?? 0} TCP
+                              </span>
+                            )}
                             {s.blackhole && (
                               <span className="ml-1.5 rounded bg-warn/15 px-1 py-0.5 font-sans text-[10px] font-medium text-warn">
                                 黑洞中

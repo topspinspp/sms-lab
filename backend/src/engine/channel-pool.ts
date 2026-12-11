@@ -137,6 +137,9 @@ export class ChannelPoolManager {
         s.state,
         s.targetConnections,
         s.connectedConnections,
+        s.httpActiveSockets ?? 0,
+        s.httpFreeSockets ?? 0,
+        s.httpMaxSockets ?? 0,
         s.lastError ?? '',
       ])
     );
@@ -180,12 +183,32 @@ export class ChannelPoolManager {
         state = 'connecting';
       }
     }
+    let httpSockStats:
+      | { activeSockets: number; freeSockets: number; maxSockets: number }
+      | undefined;
+    if (channel.protocol === 'http_v3') {
+      const st = pool.clients[0]?.getSocketStats?.();
+      if (st) {
+        httpSockStats = {
+          activeSockets: st.activeSockets,
+          freeSockets: st.freeSockets,
+          maxSockets: st.maxSockets,
+        };
+      }
+    }
     return {
       channelId: channel.id,
       keepConnected: true,
       state,
       targetConnections: target,
       connectedConnections: connected,
+      ...(httpSockStats
+        ? {
+            httpActiveSockets: httpSockStats.activeSockets,
+            httpFreeSockets: httpSockStats.freeSockets,
+            httpMaxSockets: httpSockStats.maxSockets,
+          }
+        : {}),
       lastError: state === 'connected' ? undefined : pool.lastError,
       updatedAt: pool.updatedAt,
     };

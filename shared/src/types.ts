@@ -97,6 +97,9 @@ export interface ChannelPoolStatus {
   state: ChannelPoolState;
   targetConnections: number;
   connectedConnections: number;
+  httpActiveSockets?: number;
+  httpFreeSockets?: number;
+  httpMaxSockets?: number;
   lastError?: string;
   updatedAt: string;
 }
@@ -402,6 +405,7 @@ export interface StubSessionInfo {
   reportsSentCount?: number;
   blackhole?: boolean;
   missedHeartbeats?: number;
+  tcpConnections?: number;
 }
 
 export interface StubAccount {
@@ -527,6 +531,10 @@ export interface MockGatewayConfig {
   };
   maxWriteBufferBytes?: number;
   activeSessions: number;
+  activeTcpConnections?: number;
+  inFlightRequests?: number;
+  callbackActiveSockets?: number;
+  callbackFreeSockets?: number;
   totalReceived: number;
   totalFailed: number;
   totalReportsSent: number;
@@ -704,6 +712,9 @@ export interface StubCarrierSummary {
   runningInstances: number;
   totalInstances: number;
   activeSessions: number;
+  activeTcpConnections?: number;
+  inFlightRequests?: number;
+  callbackActiveSockets?: number;
   inboundSubmitTps: number;
   outboundReportTps: number;
   peakInboundTps: number;
@@ -765,6 +776,8 @@ export interface StubTelemetryPoint {
 export interface StubTelemetrySnapshot {
   timestamp: string;
   totalSessions: number;
+  totalTcpConnections?: number;
+  totalInFlightRequests?: number;
   runningInstances: number;
   totalInstances: number;
   totalInboundTps: number;
@@ -997,6 +1010,7 @@ export interface HttpV3CallbackReceiverStatus {
   duplicateSmsIds: number;
   bizPropertiesCount: number;
   recentEvents: HttpV3CallbackEventRecord[];
+  activeTcpConnections?: number;
   lastError?: string;
 }
 

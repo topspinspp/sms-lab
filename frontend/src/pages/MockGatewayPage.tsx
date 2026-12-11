@@ -1868,7 +1868,11 @@ export function MockGatewayPage({
                       className="inline-flex h-7 items-center gap-1 rounded-[5px] border border-line bg-bench px-2 font-medium text-ink-2 transition-colors hover:border-brand hover:text-brand"
                     >
                       <Users className="h-3 w-3" />
-                      <span>会话 ({m.activeSessions})</span>
+                      <span>
+                        {m.protocol === 'http_v3' || m.protocol === 'http_gw'
+                          ? `连接 (${m.activeTcpConnections ?? m.activeSessions})`
+                          : `会话 (${m.activeSessions})`}
+                      </span>
                     </button>
                     <button
                       type="button"
@@ -1909,6 +1913,11 @@ export function MockGatewayPage({
                                 <strong className="text-ink">{s.account || '(未鉴权)'}</strong>
                               </span>
                               <span>
+                                {(m.protocol === 'http_v3' || m.protocol === 'http_gw') && (
+                                  <span className="mr-1.5 font-semibold text-brand">
+                                    {s.tcpConnections ?? 0} TCP ·
+                                  </span>
+                                )}
                                 收 {s.receivedCount} / 拒 {s.failedCount}
                               </span>
                             </div>
@@ -1921,10 +1930,21 @@ export function MockGatewayPage({
                   {/* Counters Ledger */}
                   <div className="grid grid-cols-3 divide-x divide-line/70 rounded-[8px] border border-line bg-bench/50 text-center">
                     <div className="py-2">
-                      <div className="text-xs text-ink-3">活动会话</div>
-                      <div className="mt-0.5 text-sm font-semibold text-brand tabular-nums">
-                        {m.activeSessions}
+                      <div className="text-xs text-ink-3">
+                        {m.protocol === 'http_v3' || m.protocol === 'http_gw'
+                          ? '实时 TCP 连接'
+                          : '活动会话'}
                       </div>
+                      <div className="mt-0.5 text-sm font-semibold text-brand tabular-nums">
+                        {m.activeTcpConnections ?? m.activeSessions}
+                      </div>
+                      {(m.protocol === 'http_v3' || m.protocol === 'http_gw') && (
+                        <div className="mt-0.5 text-[10.5px] text-ink-3 tabular-nums">
+                          在途 {m.inFlightRequests ?? 0}
+                          {m.protocol === 'http_v3' &&
+                            ` · 回调 ${m.callbackActiveSockets ?? 0}`}
+                        </div>
+                      )}
                     </div>
                     <div className="py-2">
                       <div className="text-xs text-ink-3">接收 / 拒收</div>

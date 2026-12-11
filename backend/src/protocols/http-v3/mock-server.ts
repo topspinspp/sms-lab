@@ -165,6 +165,9 @@ export class HttpV3MockServer {
   private inboxSecWindow = 0;
   private inboxSecCount = 0;
   private readonly sessions = new Map<string, HttpV3VirtualSession>();
+  private readonly activeSockets = new Set<net.Socket>();
+  private readonly socketToSessionKey = new Map<net.Socket, string>();
+  private inFlightRequests = 0;
   private readonly templates = new Map<string, HttpV3TemplateRecord>();
   private readonly onInboxItem: (item: MockInboxItem) => void;
   private readonly onPacket?: (direction: 'inbound' | 'outbound', frame: Buffer) => void;
@@ -229,12 +232,63 @@ export class HttpV3MockServer {
     return c;
   }
 
+  private countAgentDict(dict: Record<string, unknown[] | undefined> | undefined): number {
+    if (!dict) return 0;
+    let total = 0;
+    for (const arr of Object.values(dict)) {
+      if (Array.isArray(arr)) total += arr.length;
+    }
+    return total;
+  }
+
+  private getCallbackSocketStats(): { active: number; free: number } {
+    const httpSocks = this.countAgentDict(
+      this.httpAgent.sockets as unknown as Record<string, unknown[] | undefined>
+    );
+    const httpsSocks = this.countAgentDict(
+      this.httpsAgent.sockets as unknown as Record<string, unknown[] | undefined>
+    );
+    const httpFree = this.countAgentDict(
+      this.httpAgent.freeSockets as unknown as Record<string, unknown[] | undefined>
+    );
+    const httpsFree = this.countAgentDict(
+      this.httpsAgent.freeSockets as unknown as Record<string, unknown[] | undefined>
+    );
+    return { active: httpSocks + httpsSocks, free: httpFree + httpsFree };
+  }
+
+  private disconnectSocket(sock: net.Socket, mode: 'graceful' | 'rst' = 'graceful'): void {
+    this.activeSockets.delete(sock);
+    this.socketToSessionKey.delete(sock);
+    try {
+      if (mode === 'rst' && typeof sock.resetAndDestroy === 'function') {
+        sock.resetAndDestroy();
+      } else if (mode === 'rst') {
+        sock.destroy();
+      } else {
+        sock.end();
+        sock.destroy();
+      }
+    } catch {
+      // ignore
+    }
+  }
+
   getConfig(): MockGatewayConfig {
+    const nowMs = Date.now();
     const accountStats: Record<string, StubAccountRuntimeStats> = {};
-    const activeByAcc = new Map<string, number>();
-    for (const s of this.sessions.values()) {
-      const k = s.account || 'anonymous';
-      activeByAcc.set(k, (activeByAcc.get(k) ?? 0) + 1);
+    const liveByKey = new Map<string, number>();
+    const liveByAcc = new Map<string, number>();
+    for (const sKey of this.socketToSessionKey.values()) {
+      liveByKey.set(sKey, (liveByKey.get(sKey) ?? 0) + 1);
+      const sess = this.sessions.get(sKey);
+      const acc = sess?.account || sKey.split('@')[0] || 'anonymous';
+      liveByAcc.set(acc, (liveByAcc.get(acc) ?? 0) + 1);
+    }
+    for (const [key, sess] of this.sessions) {
+      if ((liveByKey.get(key) ?? 0) === 0 && nowMs - sess.lastActiveMs > 60_000) {
+        this.sessions.delete(key);
+      }
     }
     for (const [acc, c] of this.accountCounters) {
       accountStats[acc] = {
@@ -244,13 +298,13 @@ export class HttpV3MockServer {
         failed: c.failed,
         throttled: c.throttled,
         reportsSent: c.reportsSent,
-        activeSessions: activeByAcc.get(acc) ?? 0,
+        activeSessions: liveByAcc.get(acc) ?? 0,
         inboundTps: c.inboundTps,
         dailyUsed: c.dailyUsed,
         errorCodeCounts: { ...c.errorCodeCounts },
       };
     }
-    for (const [acc, cnt] of activeByAcc) {
+    for (const [acc, cnt] of liveByAcc) {
       if (!accountStats[acc]) {
         accountStats[acc] = {
           account: acc,
@@ -267,9 +321,15 @@ export class HttpV3MockServer {
       }
     }
     const cbTotal = this.cbSuccessCount + this.cbNonSuccessCount;
+    const cbSockets = this.getCallbackSocketStats();
+    const liveTcpCount = this.activeSockets.size;
     return {
       ...this.config,
-      activeSessions: this.sessions.size,
+      activeSessions: liveTcpCount,
+      activeTcpConnections: liveTcpCount,
+      inFlightRequests: this.inFlightRequests,
+      callbackActiveSockets: cbSockets.active,
+      callbackFreeSockets: cbSockets.free,
       reportRespLatency: this.reportRespTracker.getLatestSecond(),
       reportRespLatencyOverall: this.reportRespTracker.getOverall(),
       reportRespPending: this.reportRespTracker.getPendingCount(),
@@ -281,16 +341,20 @@ export class HttpV3MockServer {
       },
       errorCodeCounts: Object.fromEntries(this.errorCounts),
       accountStats,
-      sessions: Array.from(this.sessions.values()).map(
-        ({
-          reportCallbackUrl: _rcb,
-          moCallbackUrl: _mcb,
-          appSecret: _sec,
-          signFormat: _sf,
-          lastActiveMs,
-          ...rest
-        }) => ({
+      sessions: Array.from(this.sessions.entries()).map(
+        ([
+          sKey,
+          {
+            reportCallbackUrl: _rcb,
+            moCallbackUrl: _mcb,
+            appSecret: _sec,
+            signFormat: _sf,
+            lastActiveMs,
+            ...rest
+          },
+        ]) => ({
           ...rest,
+          tcpConnections: liveByKey.get(sKey) ?? 0,
           lastActiveAt: new Date(lastActiveMs).toISOString(),
         })
       ),
@@ -327,22 +391,32 @@ export class HttpV3MockServer {
     }
   }
 
-  kickSession(sessionId: string): boolean {
+  kickSession(sessionId: string, mode: 'graceful' | 'rst' = 'graceful'): boolean {
     for (const [key, sess] of this.sessions) {
       if (sess.sessionId === sessionId) {
         this.sessions.delete(key);
+        for (const [sock, sKey] of Array.from(this.socketToSessionKey.entries())) {
+          if (sKey === key) this.disconnectSocket(sock, mode);
+        }
         return true;
       }
     }
     return false;
   }
 
-  kickAccount(account: string): number {
+  kickAccount(account: string, mode: 'graceful' | 'rst' = 'graceful'): number {
     let count = 0;
+    const matchedKeys = new Set<string>();
     for (const [key, sess] of Array.from(this.sessions.entries())) {
       if (sess.account === account) {
         this.sessions.delete(key);
+        matchedKeys.add(key);
         count++;
+      }
+    }
+    if (matchedKeys.size > 0) {
+      for (const [sock, sKey] of Array.from(this.socketToSessionKey.entries())) {
+        if (matchedKeys.has(sKey)) this.disconnectSocket(sock, mode);
       }
     }
     return count;
@@ -505,9 +579,14 @@ export class HttpV3MockServer {
       srv.maxRequestsPerSocket = 0;
       srv.on('connection', (sock) => {
         sock.setNoDelay(true);
+        this.activeSockets.add(sock);
         this.socketPeerCache.set(sock, {
           ip: normalizeRemoteIp(sock.remoteAddress),
           port: sock.remotePort ?? 0,
+        });
+        sock.once('close', () => {
+          this.activeSockets.delete(sock);
+          this.socketToSessionKey.delete(sock);
         });
       });
       const onStartError = (err: Error) => {
@@ -560,6 +639,9 @@ export class HttpV3MockServer {
     this.wheel.clear();
     this.reportRespTracker.reset();
     this.sessions.clear();
+    this.activeSockets.clear();
+    this.socketToSessionKey.clear();
+    this.inFlightRequests = 0;
     this.httpAgent.destroy();
     this.httpsAgent.destroy();
     this.httpAgent = new http.Agent({
@@ -793,6 +875,16 @@ export class HttpV3MockServer {
   }
 
   private handleHttpRequest(req: http.IncomingMessage, res: http.ServerResponse): void {
+    this.inFlightRequests++;
+    let decDone = false;
+    const decInFlight = () => {
+      if (decDone) return;
+      decDone = true;
+      this.inFlightRequests = Math.max(0, this.inFlightRequests - 1);
+    };
+    res.once('finish', decInFlight);
+    res.once('close', decInFlight);
+
     const rawUrl = req.url ?? '/';
     const qIdx = rawUrl.indexOf('?');
     const urlPath = qIdx === -1 ? rawUrl : rawUrl.slice(0, qIdx);
@@ -907,6 +999,7 @@ export class HttpV3MockServer {
         hdrReportUrl,
         hdrMoUrl
       );
+      this.socketToSessionKey.set(req.socket, `${session.account || 'anonymous'}@${session.remoteIp}`);
 
       if (this.config.blackholeMode || session.blackhole) {
         this.config.totalDropped = (this.config.totalDropped ?? 0) + 1;

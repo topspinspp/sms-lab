@@ -79,7 +79,7 @@ const CARRIER_META: Array<{
   { carrier: 'cucc', label: '中国联通 (SGIP)', protocols: ['sgip12'], alwaysShow: true },
   { carrier: 'ctcc', label: '中国电信 (SMGP)', protocols: ['smgp3'], alwaysShow: true },
   { carrier: 'intl', label: '国际短信 (SMPP)', protocols: ['smpp34'], alwaysShow: false },
-  { carrier: 'http', label: 'HTTP 网关', protocols: ['http_gw', 'http_v3'], alwaysShow: false },
+  { carrier: 'http', label: 'HTTP / HTTP V3 网关', protocols: ['http_gw', 'http_v3'], alwaysShow: false },
 ];
 
 function protocolToCarrier(proto: ProtocolType): CarrierKey {
@@ -1399,6 +1399,8 @@ export class MockManager {
 
     let runningInstances = 0;
     let totalSessions = 0;
+    let totalTcpConnections = 0;
+    let totalInFlightRequests = 0;
     let totalInboundTps = 0;
     let totalOutboundReportTps = 0;
     let totalReceived = 0;
@@ -1411,6 +1413,8 @@ export class MockManager {
     for (const inst of instances) {
       if (inst.running) runningInstances++;
       totalSessions += inst.activeSessions;
+      totalTcpConnections += inst.activeTcpConnections ?? inst.activeSessions;
+      totalInFlightRequests += inst.inFlightRequests ?? 0;
       totalInboundTps += inst.inboundSubmitTps ?? 0;
       totalOutboundReportTps += inst.outboundReportTps ?? 0;
       totalReceived += inst.totalReceived;
@@ -1437,6 +1441,9 @@ export class MockManager {
       const errMap: Record<string, number> = {};
       let running = 0;
       let sessions = 0;
+      let tcpConns = 0;
+      let inFlightReqs = 0;
+      let cbActive = 0;
       let inTps = 0;
       let rptTps = 0;
       let rx = 0;
@@ -1447,6 +1454,9 @@ export class MockManager {
       for (const inst of list) {
         if (inst.running) running++;
         sessions += inst.activeSessions;
+        tcpConns += inst.activeTcpConnections ?? inst.activeSessions;
+        inFlightReqs += inst.inFlightRequests ?? 0;
+        cbActive += inst.callbackActiveSockets ?? 0;
         inTps += inst.inboundSubmitTps ?? 0;
         rptTps += inst.outboundReportTps ?? 0;
         rx += inst.totalReceived;
@@ -1472,6 +1482,9 @@ export class MockManager {
         runningInstances: running,
         totalInstances: list.length,
         activeSessions: sessions,
+        activeTcpConnections: tcpConns,
+        inFlightRequests: inFlightReqs,
+        callbackActiveSockets: cbActive,
         inboundSubmitTps: inTps,
         outboundReportTps: rptTps,
         peakInboundTps: this.carrierPeakInboundTps[meta.carrier],
@@ -1554,6 +1567,8 @@ export class MockManager {
     return {
       timestamp: new Date().toISOString(),
       totalSessions,
+      totalTcpConnections,
+      totalInFlightRequests,
       runningInstances,
       totalInstances: instances.length,
       totalInboundTps,

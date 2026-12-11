@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
+import type net from 'node:net';
 import {
   LongSmsReassembler,
   type EncodingMode,
@@ -45,6 +46,9 @@ export class HttpGwMockServer {
   private config: MockGatewayConfig;
   private server: http.Server | null = null;
   private readonly sessions = new Map<string, HttpVirtualSession>();
+  private readonly activeSockets = new Set<net.Socket>();
+  private readonly socketToSessionKey = new Map<net.Socket, string>();
+  private inFlightRequests = 0;
   private readonly onInboxItem: (item: MockInboxItem) => void;
   private readonly onPacket?: (direction: 'inbound' | 'outbound', frame: Buffer) => void;
   private readonly reassembler = new LongSmsReassembler();
@@ -97,12 +101,38 @@ export class HttpGwMockServer {
     return c;
   }
 
+  private disconnectSocket(sock: net.Socket, mode: 'graceful' | 'rst' = 'graceful'): void {
+    this.activeSockets.delete(sock);
+    this.socketToSessionKey.delete(sock);
+    try {
+      if (mode === 'rst' && typeof sock.resetAndDestroy === 'function') {
+        sock.resetAndDestroy();
+      } else if (mode === 'rst') {
+        sock.destroy();
+      } else {
+        sock.end();
+        sock.destroy();
+      }
+    } catch {
+      // ignore
+    }
+  }
+
   getConfig(): MockGatewayConfig {
+    const nowMs = Date.now();
     const accountStats: Record<string, StubAccountRuntimeStats> = {};
-    const activeByAcc = new Map<string, number>();
-    for (const s of this.sessions.values()) {
-      const k = s.account || 'anonymous';
-      activeByAcc.set(k, (activeByAcc.get(k) ?? 0) + 1);
+    const liveByKey = new Map<string, number>();
+    const liveByAcc = new Map<string, number>();
+    for (const sKey of this.socketToSessionKey.values()) {
+      liveByKey.set(sKey, (liveByKey.get(sKey) ?? 0) + 1);
+      const sess = this.sessions.get(sKey);
+      const acc = sess?.account || sKey.split('@')[0] || 'anonymous';
+      liveByAcc.set(acc, (liveByAcc.get(acc) ?? 0) + 1);
+    }
+    for (const [key, sess] of this.sessions) {
+      if ((liveByKey.get(key) ?? 0) === 0 && nowMs - sess.lastActiveMs > 60_000) {
+        this.sessions.delete(key);
+      }
     }
     for (const [acc, c] of this.accountCounters) {
       accountStats[acc] = {
@@ -112,13 +142,13 @@ export class HttpGwMockServer {
         failed: c.failed,
         throttled: c.throttled,
         reportsSent: c.reportsSent,
-        activeSessions: activeByAcc.get(acc) ?? 0,
+        activeSessions: liveByAcc.get(acc) ?? 0,
         inboundTps: c.inboundTps,
         dailyUsed: c.dailyUsed,
         errorCodeCounts: { ...c.errorCodeCounts },
       };
     }
-    for (const [acc, cnt] of activeByAcc) {
+    for (const [acc, cnt] of liveByAcc) {
       if (!accountStats[acc]) {
         accountStats[acc] = {
           account: acc,
@@ -134,18 +164,24 @@ export class HttpGwMockServer {
         };
       }
     }
+    const liveTcpCount = this.activeSockets.size;
     return {
       ...this.config,
-      activeSessions: this.sessions.size,
+      activeSessions: liveTcpCount,
+      activeTcpConnections: liveTcpCount,
+      inFlightRequests: this.inFlightRequests,
       reportRespLatency: this.reportRespTracker.getLatestSecond(),
       reportRespLatencyOverall: this.reportRespTracker.getOverall(),
       reportRespPending: this.reportRespTracker.getPendingCount(),
       errorCodeCounts: Object.fromEntries(this.errorCounts),
       accountStats,
-      sessions: Array.from(this.sessions.values()).map(({ callbackUrl: _cb, lastActiveMs, ...rest }) => ({
-        ...rest,
-        lastActiveAt: new Date(lastActiveMs).toISOString(),
-      })),
+      sessions: Array.from(this.sessions.entries()).map(
+        ([sKey, { callbackUrl: _cb, lastActiveMs, ...rest }]) => ({
+          ...rest,
+          tcpConnections: liveByKey.get(sKey) ?? 0,
+          lastActiveAt: new Date(lastActiveMs).toISOString(),
+        })
+      ),
     };
   }
 
@@ -176,22 +212,32 @@ export class HttpGwMockServer {
     }
   }
 
-  kickSession(sessionId: string): boolean {
+  kickSession(sessionId: string, mode: 'graceful' | 'rst' = 'graceful'): boolean {
     for (const [key, sess] of this.sessions) {
       if (sess.sessionId === sessionId) {
         this.sessions.delete(key);
+        for (const [sock, sKey] of Array.from(this.socketToSessionKey.entries())) {
+          if (sKey === key) this.disconnectSocket(sock, mode);
+        }
         return true;
       }
     }
     return false;
   }
 
-  kickAccount(account: string): number {
+  kickAccount(account: string, mode: 'graceful' | 'rst' = 'graceful'): number {
     let count = 0;
+    const matchedKeys = new Set<string>();
     for (const [key, sess] of Array.from(this.sessions.entries())) {
       if (sess.account === account) {
         this.sessions.delete(key);
+        matchedKeys.add(key);
         count++;
+      }
+    }
+    if (matchedKeys.size > 0) {
+      for (const [sock, sKey] of Array.from(this.socketToSessionKey.entries())) {
+        if (matchedKeys.has(sKey)) this.disconnectSocket(sock, mode);
       }
     }
     return count;
@@ -231,6 +277,14 @@ export class HttpGwMockServer {
     if (this.server) return;
     await new Promise<void>((resolve, reject) => {
       const srv = http.createServer((req, res) => this.handleHttpRequest(req, res));
+      srv.on('connection', (sock) => {
+        sock.setNoDelay(true);
+        this.activeSockets.add(sock);
+        sock.once('close', () => {
+          this.activeSockets.delete(sock);
+          this.socketToSessionKey.delete(sock);
+        });
+      });
       const onStartError = (err: Error) => {
         this.config.running = false;
         this.config.lastError = err.message;
@@ -273,6 +327,9 @@ export class HttpGwMockServer {
     this.wheel.clear();
     this.reportRespTracker.reset();
     this.sessions.clear();
+    this.activeSockets.clear();
+    this.socketToSessionKey.clear();
+    this.inFlightRequests = 0;
     if (this.server) {
       const srv = this.server;
       this.server = null;
@@ -353,6 +410,16 @@ export class HttpGwMockServer {
   }
 
   private handleHttpRequest(req: http.IncomingMessage, res: http.ServerResponse): void {
+    this.inFlightRequests++;
+    let decDone = false;
+    const decInFlight = () => {
+      if (decDone) return;
+      decDone = true;
+      this.inFlightRequests = Math.max(0, this.inFlightRequests - 1);
+    };
+    res.once('finish', decInFlight);
+    res.once('close', decInFlight);
+
     const urlPath = req.url ?? '/';
     const remoteIp = normalizeRemoteIp(req.socket.remoteAddress);
     const remotePort = req.socket.remotePort ?? 0;
@@ -398,6 +465,7 @@ export class HttpGwMockServer {
       }
 
       const session = this.getOrCreateSession(account, remoteIp, remotePort, callbackUrl);
+      this.socketToSessionKey.set(req.socket, `${account || 'anonymous'}@${remoteIp}`);
 
       if (this.config.blackholeMode || session.blackhole) {
         this.config.totalDropped = (this.config.totalDropped ?? 0) + 1;

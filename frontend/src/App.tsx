@@ -298,7 +298,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (authState === 'unlocked' && activeTab === 'mock') {
+    if (authState === 'unlocked' && (activeTab === 'mock' || activeTab === 'dashboard')) {
       void refreshStubTelemetry();
     }
   }, [activeTab, authState, refreshStubTelemetry]);
@@ -555,9 +555,13 @@ export default function App() {
             latestSnapshot={latestSnapshot}
             historySeries={historySeries}
             channels={channels}
+            channelPoolStatuses={channelPoolStatuses}
+            mocks={mocks}
+            stubTelemetry={stubTelemetry}
             latestHistoryRun={latestHistoryRun}
             onLoadLastReport={handleLoadLastReport}
             onNavigateLoadTest={() => setActiveTab('loadtest')}
+            onNavigateMock={() => setActiveTab('mock')}
           />
         )}
         {activeTab === 'loadtest' && (

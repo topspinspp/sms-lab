@@ -373,7 +373,7 @@ export function Layout({
                 title={mocks
                   .map(
                     (m) =>
-                      `${PROTOCOL_META[m.protocol].label} (${m.host}:${m.port}): ${m.running ? '运行中' : '已停止'}`
+                      `${PROTOCOL_META[m.protocol].label} (${m.host}:${m.port}): ${m.running ? `运行中 · ${m.activeTcpConnections ?? m.activeSessions} 连接` : '已停止'}`
                   )
                   .join('\n')}
                 className="hidden h-full items-center gap-2 px-2.5 text-ink-2 transition-colors hover:bg-panel hover:text-ink sm:inline-flex"
@@ -395,6 +395,17 @@ export function Layout({
                 <span className="font-medium tabular-nums">
                   挡板 {mocks.filter((m) => m.running).length}/{mocks.length || 4}
                 </span>
+                {(() => {
+                  const totalStubConns = mocks.reduce(
+                    (acc, m) => acc + (m.activeTcpConnections ?? m.activeSessions ?? 0),
+                    0
+                  );
+                  return totalStubConns > 0 ? (
+                    <span className="rounded bg-brand/12 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-brand tabular-nums">
+                      {totalStubConns} 连接
+                    </span>
+                  ) : null;
+                })()}
               </button>
 
               <div
