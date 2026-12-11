@@ -1,4 +1,4 @@
-# SMS-Lab · Ant Edition · 运营商与新短信平台协议压测及挡板平台 (`v1.5.0`)
+# SMS-Lab · Ant Edition · 运营商与新短信平台协议压测及挡板平台 (`v1.5.1`)
 
 全功能、开箱即用、可独立部署的运营商短信协议压力测试、**全规则运营商挡板服务**、混沌故障仿真与客户实战联调平台（**Ant Edition 定制版**），完整支持：
 
@@ -18,9 +18,9 @@
    - 支持 **自定义场景模板 CRUD 管理** 及 **一键全场景协议合规性自动化验收**。
 
 2. **高并发多核压测引擎、200 并发连接池、权重分流与 SLA 自动熔断**
-   - 支持恒定 (`constant`)、阶梯 (`step`)、脉冲 (`burst`)、**自定义多阶段曲线 (`stages`)**、固定总量 (`fixed_count`) 五种施压模式，支持运行中动态调速 (`POST /api/load-tests/qps`) 与 **不相交通道多任务并行发压**；**每通道并发连接数上限提升至 `200`**，支持 **通道独立连接数配置** 与 **20 条/批并发建连**，并支持多通道 **均匀轮询 / 按连接数比例 / 自定义权重 (Smooth WRR)** 平滑分流。
+   - 支持恒定 (`constant`)、阶梯 (`step`)、脉冲 (`burst`)、**自定义多阶段曲线 (`stages`)**、固定总量 (`fixed_count`) 五种施压模式，支持运行中动态调速 (`POST /api/load-tests/qps`) 与 **不相交通道多任务并行发压**；传统运营商长连接通道上限 `200`，**HTTP V3 协议单通道支持 `1..2000` 并发 Keep-Alive Socket（动态适配公网高 RTT + TLS 会话复用 + 慢启动爬坡 + 实时 Socket/排队遥测）**，并支持多通道均匀轮询 / 按连接数比例 / 自定义权重 (Smooth WRR) 平滑分流。
    - **通道热启停、空闲常驻连接池、零断连借用与即时释放 (`POST /api/channels/:id/enabled` / `connect` / `disconnect`)**：支持对任意通道一键开启 **「空闲常驻在线」**（未压测时长期保持 `1..200` 条 TCP 长连接、协议心跳保活与免压测上行 MO 直收；单线程同窗口压测时支持 **零断连借用与无感归还**，多核压测自动让渡防撞 `maxConnections` 上限并在结束后恢复）；停用通道时立即释放断开全部常驻及发压长连接；全协议客户端与挡板统一开启 OS 级 `TCP KeepAlive (30s)` 保活防护。
-   - **多核 `worker_threads` 并行发压引擎 (`loadWorkers`)**：支持 `自动`（高 QPS 自动开启）/ `1` / `2` / `4` / `8` 核并行发压，结合协议客户端单连接周期超时巡检（零每包 `setTimeout`）、O(1) `WaiterQueue`、批量 `socket.cork()/uncork()` 写包及无占位符模板预编译直编路径，本机多核实测可达 **31,000 ~ 48,900+ PDU/s**。
+   - **多核 `worker_threads` 并行发压引擎 (`loadWorkers`)**：支持 `自动`（高 QPS 或 HTTP V3 高并发自动开启）/ `1` / `2` / `4` / `8` / `12` / `16` 核并行发压，结合协议客户端单连接周期超时巡检（零每包 `setTimeout`）、O(1) `WaiterQueue`、批量 `socket.cork()/uncork()` 写包及无占位符模板预编译直编路径，本机多核实测可达 **31,000 ~ 48,900+ PDU/s**。
    - **客户端报文抓包开关与按比例抽样 (`packetCaptureMode`)**：支持 **全量抓包 (`all`) / 按比例抽样 (`sample`，preset `10%`/`1%`/`0.1%` 或 `1/N`) / 关闭抓包 (`off`)**，消除极限吞吐场景下逐帧解码 CPU 开销。
    - 支持 **限速口径切换**（逻辑短信/s vs 底层 PDU/s）、**单包群发多号码**（`batchPhonesPerSubmit: 1..100`）、被叫 **`+86` 前缀规范化**、SP **扩展码后缀拼接 (`extCode`)**、顺序/随机/自定义号码池/**多列 CSV 参数化数据池 (`{colName}` 占位符替换)**，以及 **高并发伴随端到端正确性探针 (`probeConfig`)**。
    - 内置 **压测方案 (`plans`) 保存与复用**、**历史报告一键复压**、**SLA 断言（最低成功率 / 最大 P99 延迟 / 最大连续失败）与自动熔断停压**、最近 100 条**失败与异常回执样本留样**，以及完成后自动推送 **Webhook 告警通知**（兼容钉钉、企业微信、飞书及通用 JSON）。
@@ -46,7 +46,7 @@
 # 1. 安装依赖（要求 Node.js v22.13+ 或 v24+）
 npm install
 
-# 2. 运行后端全量单元测试、安全/韧性/并发/挡板性能与 HTTP V3 回归测试 (16 个套件, 88 项测试)
+# 2. 运行后端全量单元测试、安全/韧性/并发/挡板性能与 HTTP V3 回归测试 (16 个套件, 89 项测试)
 npm test
 
 # 3. 编译构建全部工作区 (shared + backend + frontend，含 Vite vendor 分包)
@@ -67,7 +67,7 @@ npm start
 # 或仅启动纯运营商挡板模式（如需回退单进程模式可加 --no-stub-workers）
 SMS_LAB_MODE=stub npm start
 
-# 7. 一键校验构建、测试并封版生成离线发布包 (release/sms-lab-ant-edition-v1.5.0.tar.gz & .zip)
+# 7. 一键校验构建、测试并封版生成离线发布包 (release/sms-lab-ant-edition-v1.5.1.tar.gz & .zip)
 npm run release
 
 # 或开发模式（同时启动后端热重载与 Vite 前端 dev server http://localhost:5173）
@@ -89,8 +89,8 @@ docker compose up -d --build
 - [部署文档 (docs/DEPLOYMENT.md)](docs/DEPLOYMENT.md) — 离线发布包部署（含 SSH 断开保活守护脚本与一键 `systemd` 服务安装）、Windows/Linux/Nginx/Docker/RHEL 7/8/9 部署与 30,000+ PDU 调优指南
 - [升级指南 (docs/UPGRADE.md)](docs/UPGRADE.md) — `v1.0.0 ~ v1.4.1 → v1.4.2` 行为变更评估、SQLite 自动迁移清单、在线备份、平滑升级与秒级回滚 SOP
 - [运维文档 (docs/OPERATIONS.md)](docs/OPERATIONS.md) — 有界内存模型、通道常驻连接池、1 小时环形缓冲、多核 Worker 发压/挡板隔离架构、可选口令鉴权与审计日志、Prometheus `/metrics` 告警、SQLite 热备份与自动清理、3 万级 PDU 调优及三大运营商错误码 SOP
-- [版本发布说明 (RELEASE_NOTES.md)](RELEASE_NOTES.md) — `v1.5.0 (Ant Edition)` 封版能力清单、20,000 条/s HTTP V3 实测性能基准、关键改进汇总与产物校验指引
-- [更新日志 (CHANGELOG.md)](CHANGELOG.md) — `v1.5.0` 至 `v1.0.0` 完整变更记录
+- [版本发布说明 (RELEASE_NOTES.md)](RELEASE_NOTES.md) — `v1.5.1 (Ant Edition)` 封版能力清单、20,000 条/s HTTP V3 实测性能基准、关键改进汇总与产物校验指引
+- [更新日志 (CHANGELOG.md)](CHANGELOG.md) — `v1.5.1` 至 `v1.0.0` 完整变更记录
 
 ---
 

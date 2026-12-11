@@ -631,19 +631,23 @@ export function ChannelsPage({
                           http_gw: 8088,
                           http_v3: 8089,
                         };
-                        setForm((p) => ({
-                          ...p,
-                          protocol: nextProto,
-                          port: editingId ? p.port : defaultPorts[nextProto],
-                          ...(nextProto === 'http_v3' && !editingId
-                            ? {
-                                httpV3SendMode: p.httpV3SendMode ?? 'personality',
-                                httpV3TemplateCode: p.httpV3TemplateCode ?? 'SMS_test',
-                                httpV3TemplateParamKey: p.httpV3TemplateParamKey ?? 'custmized',
-                                httpV3SignFormat: p.httpV3SignFormat ?? 'hex',
-                              }
-                            : {}),
-                        }));
+                        setForm((p) => {
+                          const prevMax = p.connections ?? 2;
+                          return {
+                            ...p,
+                            protocol: nextProto,
+                            port: editingId ? p.port : defaultPorts[nextProto],
+                            connections: nextProto !== 'http_v3' && prevMax > 200 ? 200 : prevMax,
+                            ...(nextProto === 'http_v3' && !editingId
+                              ? {
+                                  httpV3SendMode: p.httpV3SendMode ?? 'personality',
+                                  httpV3TemplateCode: p.httpV3TemplateCode ?? 'SMS_test',
+                                  httpV3TemplateParamKey: p.httpV3TemplateParamKey ?? 'custmized',
+                                  httpV3SignFormat: p.httpV3SignFormat ?? 'hex',
+                                }
+                              : {}),
+                          };
+                        });
                       }}
                       className="h-9 w-full rounded-[6px] border border-line-strong bg-panel px-3 text-sm text-ink focus:border-brand focus:outline-none"
                     >
@@ -677,20 +681,28 @@ export function ChannelsPage({
                   </div>
 
                   <div>
-                    <label className="mb-1 block font-medium text-ink-2">默认连接数 (1-200)</label>
+                    <label className="mb-1 block font-medium text-ink-2">
+                      {form.protocol === 'http_v3' ? '最大并发连接数 (1-2000)' : '默认连接数 (1-200)'}
+                    </label>
                     <input
                       type="number"
                       min={1}
-                      max={200}
+                      max={form.protocol === 'http_v3' ? 2000 : 200}
                       value={form.connections ?? 2}
-                      onChange={(e) =>
+                      onChange={(e) => {
+                        const maxCap = form.protocol === 'http_v3' ? 2000 : 200;
                         setForm((p) => ({
                           ...p,
-                          connections: Math.max(1, Math.min(200, Number(e.target.value) || 1)),
-                        }))
-                      }
+                          connections: Math.max(1, Math.min(maxCap, Number(e.target.value) || 1)),
+                        }));
+                      }}
                       className="h-9 w-full rounded-[6px] border border-line-strong bg-panel px-3 font-mono text-sm tabular-nums focus:border-brand focus:outline-none"
                     />
+                    {form.protocol === 'http_v3' && (
+                      <p className="mt-1 text-[11px] text-ink-3">
+                        HTTP/1.1 Keep-Alive 并发 Socket 池上限；公网 20–50ms RTT 冲刺 30,000 SMS/s 建议 200–1500
+                      </p>
+                    )}
                   </div>
 
                   <div>
@@ -1056,10 +1068,17 @@ export function ChannelsPage({
                         <code>SUCCESS</code>。
                       </div>
                       {(form.httpCallbackPort ?? 0) > 0 && (
-                        <div className="mt-1 font-mono text-[10.5px] text-ink">
-                          提供给客户的接收地址：状态报告{' '}
-                          <code>http://&lt;本机IP&gt;:{form.httpCallbackPort}/callback/report</code> · 上行{' '}
-                          <code>http://&lt;本机IP&gt;:{form.httpCallbackPort}/callback/mo</code>
+                        <div className="mt-1 space-y-0.5 font-mono text-[10.5px] text-ink">
+                          <div>
+                            提供给客户的接收地址：状态报告{' '}
+                            <code>http://&lt;本机IP&gt;:{form.httpCallbackPort}/callback/report</code> · 上行{' '}
+                            <code>http://&lt;本机IP&gt;:{form.httpCallbackPort}/callback/mo</code>
+                          </div>
+                          {!((form.httpCallbackUrl ?? '').trim()) && (
+                            <div className="font-sans text-[11px] text-amber-600 dark:text-amber-400">
+                              提示：高并发多核压测建议保持本地回调端口为 0 并改用“全局回调接收器”固定 URL，以免发压被绑定到单核 Worker。
+                            </div>
+                          )}
                         </div>
                       )}
                     </div>

@@ -15,6 +15,7 @@ import type {
   SlaEvaluation,
   TestRunStatus,
 } from '@sms-lab/shared';
+import type { ClientSocketStats } from '../protocols/common.js';
 import type { WorkerCategoryDelta, WorkerMetricsDelta } from './load-worker.js';
 
 export function parseV3DateTimeToMs(str?: string): number | null {
@@ -226,6 +227,10 @@ interface ChannelCounters {
   activeConnections: number;
   inFlight: number;
   windowCapacity: number;
+  httpActiveSockets?: number;
+  httpFreeSockets?: number;
+  httpQueuedRequests?: number;
+  httpMaxSockets?: number;
 }
 
 export class MetricsCollector {
@@ -276,7 +281,18 @@ export class MetricsCollector {
   private readonly workerPendingMap = new Map<number, number>();
   private readonly workerChannelState = new Map<
     string,
-    Map<number, { activeConnections: number; inFlight: number; windowCapacity: number }>
+    Map<
+      number,
+      {
+        activeConnections: number;
+        inFlight: number;
+        windowCapacity: number;
+        httpActiveSockets?: number;
+        httpFreeSockets?: number;
+        httpQueuedRequests?: number;
+        httpMaxSockets?: number;
+      }
+    >
   >();
 
   constructor(
@@ -319,16 +335,28 @@ export class MetricsCollector {
     channelId: string,
     activeConnections: number,
     inFlight: number,
-    windowCapacity: number
+    windowCapacity: number,
+    httpStats?: ClientSocketStats
   ): void {
     const c = this.channelMap.get(channelId);
     if (!c) return;
-    if (activeConnections === 0 && inFlight === 0 && windowCapacity === 0) {
+    if (
+      activeConnections === 0 &&
+      inFlight === 0 &&
+      windowCapacity === 0 &&
+      !(httpStats && httpStats.maxSockets > 0)
+    ) {
       this.workerChannelState.delete(channelId);
     }
     c.activeConnections = activeConnections;
     c.inFlight = inFlight;
     c.windowCapacity = windowCapacity;
+    if (httpStats) {
+      c.httpActiveSockets = httpStats.activeSockets;
+      c.httpFreeSockets = httpStats.freeSockets;
+      c.httpQueuedRequests = httpStats.queuedRequests;
+      c.httpMaxSockets = httpStats.maxSockets;
+    }
   }
 
   recordLogicalSent(channelId: string): void {
@@ -482,19 +510,41 @@ export class MetricsCollector {
         activeConnections: cd.activeConnections,
         inFlight: cd.inFlight,
         windowCapacity: cd.windowCapacity,
+        httpActiveSockets: cd.httpActiveSockets,
+        httpFreeSockets: cd.httpFreeSockets,
+        httpQueuedRequests: cd.httpQueuedRequests,
+        httpMaxSockets: cd.httpMaxSockets,
       });
 
       let sumConns = 0;
       let sumInFlight = 0;
       let sumCap = 0;
+      let hasHttpStats = false;
+      let sumHttpActive = 0;
+      let sumHttpFree = 0;
+      let sumHttpQueued = 0;
+      let sumHttpMax = 0;
       for (const st of perWorker.values()) {
         sumConns += st.activeConnections;
         sumInFlight += st.inFlight;
         sumCap += st.windowCapacity;
+        if (st.httpMaxSockets !== undefined) {
+          hasHttpStats = true;
+          sumHttpActive += st.httpActiveSockets ?? 0;
+          sumHttpFree += st.httpFreeSockets ?? 0;
+          sumHttpQueued += st.httpQueuedRequests ?? 0;
+          sumHttpMax += st.httpMaxSockets;
+        }
       }
       c.activeConnections = sumConns;
       c.inFlight = sumInFlight;
       c.windowCapacity = sumCap;
+      if (hasHttpStats) {
+        c.httpActiveSockets = sumHttpActive;
+        c.httpFreeSockets = sumHttpFree;
+        c.httpQueuedRequests = sumHttpQueued;
+        c.httpMaxSockets = sumHttpMax;
+      }
     }
   }
 
@@ -776,6 +826,14 @@ export class MetricsCollector {
         activeConnections: c.activeConnections,
         inFlight: c.inFlight,
         windowCapacity: c.windowCapacity,
+        ...(c.httpMaxSockets !== undefined
+          ? {
+              httpActiveSockets: c.httpActiveSockets ?? 0,
+              httpFreeSockets: c.httpFreeSockets ?? 0,
+              httpQueuedRequests: c.httpQueuedRequests ?? 0,
+              httpMaxSockets: c.httpMaxSockets,
+            }
+          : {}),
       });
       if (resetTick) c.tickPduSent = 0;
     }

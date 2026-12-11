@@ -12,7 +12,12 @@ import {
   prepareSmsSegmentsFast,
   type FastPreparedSms,
 } from '../protocols/codec-helper.js';
-import type { ISmsClient, MoDeliverEvent, RawPacketEvent } from '../protocols/common.js';
+import type {
+  ClientSocketStats,
+  ISmsClient,
+  MoDeliverEvent,
+  RawPacketEvent,
+} from '../protocols/common.js';
 import { createSmsClient } from '../protocols/inspector.js';
 import {
   findLatencyBucketIndex,
@@ -36,6 +41,7 @@ export interface LoadWorkerScenarioInput {
 
 export interface LoadWorkerInitData {
   workerId: number;
+  totalWorkers?: number;
   config: LoadTestConfig;
   channelShards: LoadWorkerChannelShard[];
   workerChannelWeights?: Record<string, number>;
@@ -55,6 +61,10 @@ export interface WorkerChannelDelta {
   activeConnections: number;
   inFlight: number;
   windowCapacity: number;
+  httpActiveSockets?: number;
+  httpFreeSockets?: number;
+  httpQueuedRequests?: number;
+  httpMaxSockets?: number;
 }
 
 export interface WorkerLatencyExact {
@@ -138,6 +148,7 @@ interface ActivePool {
   config: ChannelConfig;
   clients: ISmsClient[];
   rrIndex: number;
+  targetConnections?: number;
 }
 
 const PLACEHOLDER_RE = /\{([a-zA-Z0-9_]+)\}/;
@@ -169,7 +180,7 @@ function buildWorkerDispatchRing(
       return Math.max(1, Math.round(workerChannelWeights[p.config.id]));
     }
     return mode === 'by_connections'
-      ? Math.max(1, p.clients.length)
+      ? Math.max(1, p.targetConnections ?? p.clients.length)
       : Math.max(1, Math.min(100, Math.round(config.channelWeights?.[p.config.id] ?? 1)));
   });
   let divisor = rawWeights[0];
@@ -412,10 +423,14 @@ async function main() {
         windowSize: config.windowSize || shard.channel.windowSize || 32,
       };
       const clients: ISmsClient[] = [];
-      pools.push({ config: effectiveCfg, clients, rrIndex: 0 });
+      pools.push({
+        config: effectiveCfg,
+        clients,
+        rrIndex: 0,
+        targetConnections: shard.connections,
+      });
 
-      for (let i = 0; i < shard.connections; i++) {
-        const client = createSmsClient(effectiveCfg);
+      const wireAndPushClient = (client: ISmsClient) => {
         if (captureMode !== 'off') {
           client.onPacket = maybeForwardPacket;
         }
@@ -509,6 +524,23 @@ async function main() {
         }
         clients.push(client);
         pendingConnects.push(client);
+      };
+
+      if (shard.channel.protocol === 'http_v3') {
+        const rampUpMs =
+          shard.connections > 64 && config.durationSec >= 10
+            ? Math.min(3000, Math.ceil(shard.connections / 300) * 1000)
+            : 0;
+        const client = createSmsClient(effectiveCfg, {
+          socketPoolSize: shard.connections,
+          workerCount: Math.max(1, init.totalWorkers ?? 1),
+          rampUpMs,
+        });
+        wireAndPushClient(client);
+      } else {
+        for (let i = 0; i < shard.connections; i++) {
+          wireAndPushClient(createSmsClient(effectiveCfg));
+        }
       }
     }
 
@@ -572,9 +604,29 @@ async function main() {
     }
     for (const cd of channelDeltaMap.values()) {
       const p = poolById.get(cd.channelId);
-      const activeConns = p ? p.clients.filter((c) => c.isConnected()).length : 0;
+      let activeConns = p ? p.clients.filter((c) => c.isConnected()).length : 0;
       const inFlight = p ? p.clients.reduce((acc, c) => acc + c.getInFlight(), 0) : 0;
       const windowCap = p ? p.clients.reduce((acc, c) => acc + c.getWindowSize(), 0) : 0;
+      let httpStats: ClientSocketStats | undefined;
+      if (p?.config.protocol === 'http_v3') {
+        let a = 0;
+        let f = 0;
+        let q = 0;
+        let m = 0;
+        for (const c of p.clients) {
+          const st = c.getSocketStats?.();
+          if (st) {
+            a += st.activeSockets;
+            f += st.freeSockets;
+            q += st.queuedRequests;
+            m += st.maxSockets;
+          }
+        }
+        if (m > 0) {
+          httpStats = { activeSockets: a, freeSockets: f, queuedRequests: q, maxSockets: m };
+          activeConns = activeConns > 0 ? Math.max(1, a + f) : 0;
+        }
+      }
       const hasCounts =
         cd.pduSent > 0 ||
         cd.pduSuccess > 0 ||
@@ -596,6 +648,14 @@ async function main() {
         activeConnections: activeConns,
         inFlight,
         windowCapacity: windowCap,
+        ...(httpStats
+          ? {
+              httpActiveSockets: httpStats.activeSockets,
+              httpFreeSockets: httpStats.freeSockets,
+              httpQueuedRequests: httpStats.queuedRequests,
+              httpMaxSockets: httpStats.maxSockets,
+            }
+          : {}),
       });
       cd.pduSent = 0;
       cd.pduSuccess = 0;

@@ -44,7 +44,9 @@ function buildConfigSignature(ch: ChannelConfig): string {
     ch.sgipCallbackHost,
     ch.sgipCallbackPort,
     ch.windowSize,
-    Math.max(1, Math.min(200, Number(ch.connections ?? 2) || 2)),
+    ch.protocol === 'http_v3'
+      ? Math.max(1, Math.min(2000, Number(ch.connections ?? 2) || 2))
+      : Math.max(1, Math.min(200, Number(ch.connections ?? 2) || 2)),
     ch.heartbeatIntervalMs,
     Boolean(ch.reconnectEnabled),
     Boolean(ch.autoPrefix86),
@@ -69,6 +71,7 @@ function buildConfigSignature(ch: ChannelConfig): string {
 }
 
 function resolveTargetConns(ch: ChannelConfig): number {
+  if (ch.protocol === 'http_v3') return 1;
   return Math.max(1, Math.min(200, Number(ch.connections ?? 2) || 2));
 }
 
@@ -409,7 +412,7 @@ export class ChannelPoolManager {
     expectedWindowSize: number
   ): ISmsClient[] {
     const pool = this.pools.get(channelId);
-    if (!pool || pool.suspended) return [];
+    if (!pool || pool.suspended || pool.config.protocol === 'http_v3') return [];
     const poolWin = pool.config.windowSize || 32;
     if (expectedWindowSize > 0 && expectedWindowSize !== poolWin) {
       return [];

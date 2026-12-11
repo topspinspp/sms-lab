@@ -4,6 +4,23 @@
 
 ---
 
+## [1.5.1] - 2026-12-11 (Ant Edition 公网高并发优化：HTTP V3 2,000 Socket 连接池、TLS 会话复用、慢启动爬坡与实时 Socket 遥测 Release)
+
+### 新增与优化 (Added & Improved)
+- **突破 HTTP V3 公网 RTT 并发上限（单通道支持 `1 ~ 2,000` Keep-Alive Socket）**：
+  - `HttpV3Client` 引入环境与目标感知的动态 `SharedAgent`：`computeHttpV3MaxSockets()` **仅在 Windows 本机回环 (`win32 && isLoopbackHost`) 保留 `SOMAXCONN=200` 保护**，面向 Linux 压测机或远端公网客户主机彻底解除 `64/24` 硬编码天花板，支持高延迟公网环境（20–50ms RTT）稳定拉满 30,000 SMS/s 目标。
+  - **单 Worker 单实例复用连接池 + `windowSize = effectiveMaxSockets`**：无论 `connections` 配置为 100 还是 2,000，每个 Worker 对每条 `http_v3` 通道只建 1 个客户端实例（杜绝上千次 `/querySmsTemplate` 握手风暴），并将滑动窗口与连接池容量精确对齐，消除 `http.Agent` 内部隐性排队假延迟；同时为 `https.Agent` 启用 `maxCachedSessions` TLS 会话复用与 `SO_KEEPALIVE(15s)` 长连接保活。
+  - **高并发建连慢启动与多核 Worker 分片解放**：单通道请求并发超过 64 且持续时长 ≥10s 时自动启用最高 3s 线性慢启动（防瞬间 SYN/TLS 洪峰打爆客户 SLB/WAF）；多核分片对 `http_v3` 采用 $O(W)$ 均摊算法（跨核心上限放宽至 16 核），并修正全局 `httpCallbackUrl` 配置下仍被 `httpCallbackPort > 0` 锁死在单核的限制。
+  - **常驻空闲池精准隔离**：HTTP V3 空闲常驻状态仅维持 1 条轻量心跳会话，不再按 1,500 并发建立无效常驻连接。
+- **全链路真实 HTTP Socket 实时监控与公网 RTT 配比助手**：
+  - `MetricsSnapshot.channelMetrics` 新增 `httpActiveSockets`、`httpFreeSockets`、`httpQueuedRequests`、`httpMaxSockets`，监控大盘实时呈现 `已建/上限 · 活跃/空闲 · Agent 排队告警`。
+  - 通道管理与压测编排按协议智能切换限额（HTTP V3 支持 `1..2000` 并附带 64~2000 快捷档位与利特尔法则 RTT 推荐计算、12/16 核 Worker 下拉项，非 HTTP V3 严格保持 `1..200`）。
+
+### 验证 (Verified)
+- `http-v3.test.ts` 新增公网/回环 `maxSockets` 矩阵、1..2000 API 协议分档校验与 120 连接 4 Worker Socket 遥测端到端测试；全量构建、后端 16 套件 89 项测试与 Playwright 13 项 E2E 全部通过。
+
+---
+
 ## [1.5.0] - 2026-12-11 (Ant Edition 定制版封版：HTTP V3 新短信平台全栈、20,000 条/s 混合压测方案与前沿 UI 全局重构 Release)
 
 ### 新增与升级 (Added & Improved)

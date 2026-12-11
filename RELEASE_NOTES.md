@@ -1,24 +1,24 @@
-# SMS-Lab · Ant Edition (`v1.5.0`) 正式发布说明 (Release Notes)
+# SMS-Lab · Ant Edition (`v1.5.1`) 正式发布说明 (Release Notes)
 
-**发布版本**：`v1.5.0` (**Ant Edition**)  
+**发布版本**：`v1.5.1` (**Ant Edition**)  
 **运行要求**：Node.js `v22.13+` / `v24+`（推荐使用 Node.js v24 LTS，零原生 C++ 编译依赖；完整兼容 RHEL 8/9 及基于 Docker/`glibc-217` 的 RHEL 7）  
 **构建入口**：`backend/dist/index.js`（已内嵌 Vite 分包前端产物 `frontend/dist`、Worker 线程模块 `backend/dist/mock/stub-worker.js` / `backend/dist/engine/load-worker.js` 与共享编码库 `shared/dist`）
 
 ---
 
-## 1. v1.5.0 (Ant Edition) 核心升级亮点与能力矩阵
+## 1. v1.5.1 (Ant Edition) 核心升级亮点与能力矩阵
 
-`v1.5.0 (Ant Edition)` 是面向客户实战联调与万级混合压测的重大定制封版，在继承 `v1.4.x` 全部运营商长连接、挡板留存与 SSH 守护保活能力的基础上，全面交付 **HTTP V3 新短信平台全栈能力**、**20,000 条/s 异构混合压测与性能剖析体系** 以及 **全站前沿 UI 布局重构**：
+`v1.5.1 (Ant Edition)` 在 `v1.5.0` 全功能基础上，重点面向 **公网高 RTT（15–50ms）对接真实客户 HTTP V3 冲刺 30,000 SMS/s** 场景完成连接池与并发引擎深度升级，突破原有单线程 64 / 每 Worker 24 的连接天花板：
 
-| 能力域 | v1.5.0 (Ant Edition) 交付能力 |
+| 能力域 | v1.5.1 (Ant Edition) 交付能力 |
 | :--- | :--- |
-| **品牌定制 (`Ant Edition`)** | 控制台顶栏、页面标题、HTML 导出报告、服务端启动标识与离线封版包统一升级为 **`SMS-Lab · Ant Edition`**（`sms-lab-ant-edition-v1.5.0.{tar.gz,zip}`） |
-| **HTTP V3 新短信平台全栈 (`:8089`)** | 同时提供客户端与服务端挡板，完整实现 `/send`、`/sendPersonality`（1~1000 号/请求 + `{{phone}}`/`{{rand6}}`/`{{seq}}` 动态变量）、`/querySmsTemplate`、`/querySmsTemplateByCode` 及状态报告/MO 异步回调；支持 `HMAC-SHA1` 3 种编码、13/14 位时间戳、代理前缀、忽略自签证书、纯净请求头与 ≤1000 字整包直发 |
-| **HTTP V3 客户联调工作台** | 通道管理内置 **一键部署 HTTP V3 自测套件** 与 **4 标签联调工作台**：一键签名/时间戳自动探测与实时 `curl` 生成、远端模板拉取一键回填、`requestId` 幂等与 `bizProperties`/`timer` 透传校验、独立固定端口常驻回调接收器 |
-| **异构混合压测与 20,000 条/s 调优** | 新增 `下发条/s` 限速口径与每场景异构 `batchSize`（`500 / 10 / 1` 批量/通知/验证码权重精确换算）、4 套混合场景一键预设与 5 档 60 分钟阶梯加压、SLA 越界自动降速 50% 与回执积压熔断；共享 Keep-Alive 连接池 + 500 条自适应微批回调使本机环回压测稳定跑满 **19,500–20,900+ 条/s（0 错误、10–35ms 回调延迟）** |
-| **性能数据分析看板与 10 项验收矩阵** | 全新 `PerformanceAnalysisPanel`：速率达成剖析、4 类失败构成、Submit/回执延迟分布直方图与 CDF、成功率与失败趋势、分业务类型明细（号码返回率 / 状态率 / 10s·30s 到达率 / 双代去重重推率 / 计费 `cost`）及 10 项自动验收矩阵（同步导出至 CSV / HTML） |
-| **全站 7 大页面前沿 UI 重构** | 监控大盘双口径主读数、压测编排统一预设与 2×2 基线对齐、运营商挡板 2 层顶栏/4 列运营商卡/奇数全宽 HTTP V3 卡/双行规则表单、通道按协议分节抽屉、抓包双行筛选+等高分屏、历史报告与追溯左侧 `sticky` 吸附、移动端折叠导航菜单、全站弹窗 `Esc`/遮罩关闭与高危操作二次确认 |
-| **全面自动化与双视口验证** | 后端 **16 套 / 88 项测试** + Playwright **2 套 / 13 项全栈 E2E**（含 8 套主题零溢出校验）+ `1440×900` 桌面端与 `390×844` 移动端视觉实测全部通过 |
+| **HTTP V3 公网高并发连接池 (`1..2000`)** | 区分 Windows 回环安全上限与远端公网/Linux 压测环境，`http_v3` 通道单通道并发 Socket 上限放宽至 **2,000**、跨多核最高扩展至 **16 Worker**；单 Worker 单实例接管完整连接池避免握手风暴，`windowSize` 自动对齐有效并发池并启用 HTTPS `maxCachedSessions` TLS 会话复用与平滑慢启动爬坡 |
+| **实时 HTTP Socket 遥测与 RTT 配比助手** | 实时监控与通道明细新增 `活跃 / 空闲 / 上限 / Agent 排队数` 观测；压测编排内置 `64 ~ 2000` 并发快捷档位、利特尔法则（`QPS × RTT`）并发估算与 `12/16` 核并行引擎选项；非 HTTP V3 通道严守 `1..200` 上限 |
+| **品牌定制 (`Ant Edition`)** | 控制台顶栏、页面标题、HTML 导出报告、服务端启动标识与离线封版包统一采用 **`SMS-Lab · Ant Edition`**（`sms-lab-ant-edition-v1.5.1.{tar.gz,zip}`） |
+| **HTTP V3 新短信平台全栈 (`:8089`)** | 同时提供客户端与服务端挡板，完整实现 `/send`、`/sendPersonality`（1~1000 号/请求 + 动态变量）、`/querySmsTemplate`、`/querySmsTemplateByCode` 及状态报告/MO 异步回调与 4 标签联调工作台 |
+| **异构混合压测与 10 项验收矩阵** | 支持 `下发条/s` 限速口径、每场景异构 `batchSize`（`500 / 10 / 1`）、4 套混合场景一键预设 + 5 档 60 分钟阶梯加压、SLA 自动降速 50%、`PerformanceAnalysisPanel` 剖析看板及 10 项验收矩阵导出（CSV / HTML） |
+| **全站 7 大页面前沿 UI 重构** | 双口径实时速率、4 列对称方案、2 层挡板顶栏、按协议分节抽屉、等高抓包审计分屏、移动端折叠导航与全站弹窗 `Esc`/遮罩关闭 |
+| **全面自动化验证** | 后端 **16 套 / 89 项测试** + Playwright **2 套 / 13 项全栈 E2E**（含 8 套主题零溢出校验）全部通过 |
 
 ---
 
@@ -67,8 +67,8 @@
 
 | 文件名 | 用途说明 |
 | :--- | :--- |
-| `sms-lab-ant-edition-v1.5.0.tar.gz` | Linux / RHEL / macOS 离线独立部署包（内置 `start.sh`、`start-high-perf.sh`、`stop.sh`、`restart.sh`、`status.sh`、`install-service.sh` 及完整 `docs/` 文档） |
-| `sms-lab-ant-edition-v1.5.0.zip` | Windows 服务器离线独立部署包（解压后支持 `start.bat` / `start.ps1` 透传启动参数） |
+| `sms-lab-ant-edition-v1.5.1.tar.gz` | Linux / RHEL / macOS 离线独立部署包（内置 `start.sh`、`start-high-perf.sh`、`stop.sh`、`restart.sh`、`status.sh`、`install-service.sh` 及完整 `docs/` 文档） |
+| `sms-lab-ant-edition-v1.5.1.zip` | Windows 服务器离线独立部署包（解压后支持 `start.bat` / `start.ps1` 透传启动参数） |
 | `SHA256SUMS.txt` | 两个发布压缩包的 SHA-256 完整性校验摘要 |
 
 ### 完整性校验方法
@@ -80,7 +80,7 @@ sha256sum -c SHA256SUMS.txt
 
 **Windows PowerShell：**
 ```powershell
-Get-FileHash sms-lab-ant-edition-v1.5.0.zip -Algorithm SHA256
+Get-FileHash sms-lab-ant-edition-v1.5.1.zip -Algorithm SHA256
 Get-Content SHA256SUMS.txt
 ```
 

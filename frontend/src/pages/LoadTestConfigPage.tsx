@@ -565,10 +565,22 @@ export function LoadTestConfigPage({
   };
 
   const activeScenariosCount = Object.values(weights).filter((w) => w > 0).length;
+  const isPureHttpV3Selected =
+    selectedChannels.length > 0 &&
+    selectedChannels.every((id) => channels.find((c) => c.id === id)?.protocol === 'http_v3');
+  const maxConnectionsLimit = isPureHttpV3Selected ? 2000 : 200;
+
+  useEffect(() => {
+    if (connectionsPerChannel > maxConnectionsLimit) {
+      setConnectionsPerChannel(maxConnectionsLimit);
+    }
+  }, [maxConnectionsLimit, connectionsPerChannel]);
+
   const totalConnections = useChannelConnections
     ? selectedChannels.reduce((sum, id) => {
         const ch = channels.find((c) => c.id === id);
-        return sum + Math.max(1, Math.min(200, ch?.connections ?? 2));
+        const cap = ch?.protocol === 'http_v3' ? 2000 : 200;
+        return sum + Math.max(1, Math.min(cap, ch?.connections ?? 2));
       }, 0)
     : selectedChannels.length * Math.max(1, connectionsPerChannel);
   const totalWindowSlots = totalConnections * Math.max(1, windowSize);
@@ -611,7 +623,7 @@ export function LoadTestConfigPage({
     setCustomMixedScenarios(activeScenarios);
     setRateLimitUnit('sms');
     setBatchPhonesPerSubmit(1);
-    setConnectionsPerChannel(16);
+    setConnectionsPerChannel(scene === 3 ? 128 : 64);
     setWindowSize(64);
     setEnableReportTracking(true);
     setDrainTimeoutSec(5);
@@ -1404,7 +1416,9 @@ export function LoadTestConfigPage({
 
               <div>
                 <div className="mb-1 flex items-center justify-between">
-                  <label className="text-xs text-ink-2">每通道连接数 (1-200)</label>
+                  <label className="text-xs text-ink-2">
+                    {isPureHttpV3Selected ? '每通道并发 Socket (1-2000)' : '每通道连接数 (1-200)'}
+                  </label>
                   <label className="inline-flex cursor-pointer items-center gap-1 text-[11px] text-brand">
                     <input
                       type="checkbox"
@@ -1418,21 +1432,71 @@ export function LoadTestConfigPage({
                 <input
                   type="number"
                   min={1}
-                  max={200}
+                  max={maxConnectionsLimit}
                   disabled={useChannelConnections}
                   value={connectionsPerChannel}
                   onChange={(e) =>
                     setConnectionsPerChannel(
-                      Math.max(1, Math.min(200, Number(e.target.value) || 1))
+                      Math.max(1, Math.min(maxConnectionsLimit, Number(e.target.value) || 1))
                     )
                   }
                   title={
                     useChannelConnections
                       ? '已启用按各通道自身配置的连接数建连'
-                      : '统一覆盖所有选中通道的连接数'
+                      : isPureHttpV3Selected
+                        ? 'HTTP V3 并发 Socket 池容量（单通道最高 2000）'
+                        : '统一覆盖所有选中通道的连接数'
                   }
                   className="w-full rounded-[5px] border border-line-strong bg-panel px-2.5 py-1.5 font-mono text-sm tabular-nums disabled:bg-well disabled:text-ink-3"
                 />
+                {isPureHttpV3Selected && !useChannelConnections && (
+                  <div className="mt-1.5 space-y-1">
+                    <div className="flex flex-wrap gap-1">
+                      {[64, 256, 500, 1000, 1500, 2000].map((preset) => (
+                        <button
+                          key={preset}
+                          type="button"
+                          onClick={() => setConnectionsPerChannel(preset)}
+                          className={`rounded border px-1.5 py-0.5 font-mono text-[10.5px] tabular-nums transition-colors ${
+                            connectionsPerChannel === preset
+                              ? 'border-brand bg-brand/12 font-semibold text-brand'
+                              : 'border-line bg-panel text-ink-2 hover:border-brand/50 hover:text-ink'
+                          }`}
+                        >
+                          {preset}
+                        </button>
+                      ))}
+                    </div>
+                    <p className="text-[10.5px] leading-snug text-ink-3 tabular-nums">
+                      {(() => {
+                        const rawPeak =
+                          loadMode === 'step'
+                            ? Math.max(stepStartQps, stepMaxQps)
+                            : loadMode === 'burst'
+                              ? Math.max(burstBaseQps, burstPeakQps)
+                              : loadMode === 'stages'
+                                ? Math.max(1, ...stages.map((s) => Math.max(s.startQps, s.endQps)))
+                                : targetQps;
+                        let avgBatch = Math.max(1, batchPhonesPerSubmit);
+                        if (customMixedScenarios && customMixedScenarios.length > 0) {
+                          const totalW = customMixedScenarios.reduce((s, x) => s + Math.max(0, x.weight), 0);
+                          if (totalW > 0) {
+                            const effReqPerSms = customMixedScenarios.reduce(
+                              (s, x) => s + (Math.max(0, x.weight) / totalW) / Math.max(1, x.batchSize ?? 1),
+                              0
+                            );
+                            avgBatch = effReqPerSms > 0 ? 1 / effReqPerSms : 1;
+                          }
+                        }
+                        const estHttpQps =
+                          rateLimitUnit === 'sms' ? Math.max(1, Math.round(rawPeak / avgBatch)) : rawPeak;
+                        const rec20 = Math.min(2000, Math.max(16, Math.ceil((estHttpQps * 0.02) / Math.max(1, selectedChannels.length))));
+                        const rec30 = Math.min(2000, Math.max(16, Math.ceil((estHttpQps * 0.03) / Math.max(1, selectedChannels.length))));
+                        return `约 ${estHttpQps.toLocaleString()} HTTP req/s：公网 20ms RTT 建议 >= ${rec20} · 30ms RTT 建议 >= ${rec30}`;
+                      })()}
+                    </p>
+                  </div>
+                )}
               </div>
               <div>
                 <label className="mb-1 block text-xs text-ink-2">滑动窗口大小</label>
@@ -1712,7 +1776,9 @@ export function LoadTestConfigPage({
                     <option value={1}>单核主线程 (1)</option>
                     <option value={2}>2 核并行 Worker</option>
                     <option value={4}>4 核并行 Worker（推荐万级 PDU）</option>
-                    <option value={8}>8 核并行 Worker（30,000+ PDU 冲刺）</option>
+                    <option value={8}>8 核并行 Worker（30,000+ 冲刺）</option>
+                    <option value={12}>12 核并行 Worker（公网高并发）</option>
+                    <option value={16}>16 核并行 Worker（公网极限并发）</option>
                   </select>
                 </div>
               </div>

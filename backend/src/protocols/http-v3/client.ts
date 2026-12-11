@@ -16,6 +16,7 @@ import {
   composeSrcId,
   normalizeDestPhone,
   WaiterQueue,
+  type ClientSocketStats,
   type DeliveryReportEvent,
   type ISmsClient,
   type MoDeliverEvent,
@@ -58,52 +59,122 @@ const TEXT_PLAIN_FAIL_HEADERS = {
   'Content-Length': FAIL_RESP_BUF.length,
 };
 
+export interface HttpV3ClientOptions {
+  socketPoolSize?: number;
+  workerCount?: number;
+  rampUpMs?: number;
+}
+
+export function isLoopbackHost(hostname: string): boolean {
+  const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h) return true;
+  if (h === 'localhost' || h === '::1' || h === '0.0.0.0' || h.startsWith('127.')) {
+    return true;
+  }
+  return false;
+}
+
+export function computeHttpV3MaxSockets(opts: {
+  hostname: string;
+  requestedSockets: number;
+  workerCount?: number;
+  platform?: NodeJS.Platform;
+}): number {
+  const requested = Math.max(1, Math.min(2000, Math.round(opts.requestedSockets || 1)));
+  const platform = opts.platform ?? process.platform;
+  const workers = Math.max(1, Math.round(opts.workerCount ?? 1));
+  if (platform === 'win32' && isLoopbackHost(opts.hostname)) {
+    // 严守 Windows 桌面版回环 SOMAXCONN=200 红线：多核总量<=192，单核<=128，零 SYN 队列溢出
+    const cap = workers > 1 ? Math.max(1, Math.floor(192 / workers)) : 128;
+    return Math.min(requested, cap);
+  }
+  return requested;
+}
+
 interface SharedAgentEntry {
   agent: http.Agent | https.Agent;
-  refCount: number;
+  consumers: Map<symbol, number>;
+  hostname: string;
+  workerCount: number;
 }
 
 const sharedAgents = new Map<string, SharedAgentEntry>();
 
-function acquireSharedAgent(
-  isHttps: boolean,
-  hostname: string,
-  port: number,
-  allowInsecureTls = false
-): {
+function recalcEntryMaxSockets(entry: SharedAgentEntry): void {
+  let sumRequested = 0;
+  for (const n of entry.consumers.values()) {
+    sumRequested += n;
+  }
+  const effective = computeHttpV3MaxSockets({
+    hostname: entry.hostname,
+    requestedSockets: Math.max(1, sumRequested),
+    workerCount: entry.workerCount,
+  });
+  entry.agent.maxSockets = effective;
+  entry.agent.maxFreeSockets = effective;
+}
+
+function acquireSharedAgent(params: {
+  channelId: string;
+  isHttps: boolean;
+  hostname: string;
+  port: number;
+  allowInsecureTls?: boolean;
+  desiredSockets: number;
+  workerCount: number;
+  token: symbol;
+}): {
   key: string;
   agent: http.Agent | https.Agent;
 } {
-  const key = `${isHttps ? 'https' : 'http'}://${hostname}:${port}${isHttps && allowInsecureTls ? '#insecure' : ''}`;
+  const { channelId, isHttps, hostname, port, allowInsecureTls = false, desiredSockets, workerCount, token } =
+    params;
+  const key = `${channelId}@${isHttps ? 'https' : 'http'}://${hostname}:${port}${isHttps && allowInsecureTls ? '#insecure' : ''}`;
   let entry = sharedAgents.get(key);
   if (!entry) {
-    // 严守 Windows 桌面版 SOMAXCONN=200 红线：单线程 64 / 每 Worker 24 (8×24=192 < 200)，零 SYN 队列溢出
-    const maxSockets = isMainThread ? 64 : 24;
-    const agentOpts = {
+    const initialMax = computeHttpV3MaxSockets({
+      hostname,
+      requestedSockets: desiredSockets,
+      workerCount,
+    });
+    const baseOpts: http.AgentOptions = {
       keepAlive: true,
       keepAliveMsecs: 30_000,
-      maxSockets,
-      maxFreeSockets: maxSockets,
-      scheduling: 'lifo' as const,
-      ...(isHttps && allowInsecureTls ? { rejectUnauthorized: false } : {}),
+      maxSockets: initialMax,
+      maxFreeSockets: initialMax,
+      scheduling: 'lifo',
     };
+    const agent = isHttps
+      ? new https.Agent({
+          ...baseOpts,
+          maxCachedSessions: Math.max(256, Math.min(4096, initialMax * 2)),
+          ...(allowInsecureTls ? { rejectUnauthorized: false } : {}),
+        })
+      : new http.Agent(baseOpts);
     entry = {
-      agent: isHttps ? new https.Agent(agentOpts) : new http.Agent(agentOpts),
-      refCount: 0,
+      agent,
+      consumers: new Map(),
+      hostname,
+      workerCount,
     };
     sharedAgents.set(key, entry);
+  } else {
+    entry.workerCount = Math.max(entry.workerCount, workerCount);
   }
-  entry.refCount++;
+  entry.consumers.set(token, Math.max(1, Math.min(2000, Math.round(desiredSockets || 1))));
+  recalcEntryMaxSockets(entry);
   return { key, agent: entry.agent };
 }
 
-function releaseSharedAgent(key: string): void {
+function releaseSharedAgent(key: string, token: symbol): void {
   const entry = sharedAgents.get(key);
   if (!entry) return;
-  entry.refCount = Math.max(0, entry.refCount - 1);
-  if (entry.refCount === 0) {
+  entry.consumers.delete(token);
+  if (entry.consumers.size === 0) {
     sharedAgents.delete(key);
     entry.agent.destroy();
+  } else {
+    recalcEntryMaxSockets(entry);
   }
 }
 
@@ -377,10 +448,16 @@ export class HttpV3Client implements ISmsClient {
   private readonly strictHeaders: boolean;
   private readonly signFormat: HttpV3SignFormat;
   private readonly timestampFormat: HttpV3TimestampFormat;
+  private readonly workerCount: number;
+  private readonly effectiveMaxSockets: number;
+  private readonly rampUpMs: number;
+  private readonly agentToken = Symbol('http_v3_client');
   private agentKey: string | null = null;
   private sharedAgent: http.Agent | https.Agent | null = null;
   private connected = false;
   private inFlight = 0;
+  private rampStartMs = 0;
+  private rampTimer: NodeJS.Timeout | null = null;
   private readonly windowWaiters = new WaiterQueue();
   private cbPool: SharedHttpV3CallbackServer | null = null;
   private removeCb: (() => void) | null = null;
@@ -392,7 +469,7 @@ export class HttpV3Client implements ISmsClient {
   onPacket?: (event: RawPacketEvent) => void;
   onClose?: (err?: Error) => void;
 
-  constructor(config: ChannelConfig) {
+  constructor(config: ChannelConfig, options?: HttpV3ClientOptions) {
     this.config = config;
     this.channelId = config.id;
     this.endpoint = resolveHttpEndpoint(config.host, config.port);
@@ -402,24 +479,44 @@ export class HttpV3Client implements ISmsClient {
     this.strictHeaders = Boolean(config.httpV3StrictHeaders);
     this.signFormat = config.httpV3SignFormat ?? 'hex';
     this.timestampFormat = config.httpV3TimestampFormat ?? 'ms13';
-    const acquired = acquireSharedAgent(
-      this.isHttps,
-      this.endpoint.hostname,
-      this.endpoint.port,
-      this.allowInsecureTls
-    );
+    this.workerCount = Math.max(1, Math.round(options?.workerCount ?? (isMainThread ? 1 : 8)));
+    const requestedSockets =
+      options?.socketPoolSize ?? Math.max(1, Math.min(2000, Number(config.connections ?? 2) || 2));
+    this.effectiveMaxSockets = computeHttpV3MaxSockets({
+      hostname: this.endpoint.hostname,
+      requestedSockets,
+      workerCount: this.workerCount,
+    });
+    this.rampUpMs =
+      this.effectiveMaxSockets > 64
+        ? Math.max(0, Math.min(10_000, Math.round(options?.rampUpMs ?? 0)))
+        : 0;
+    const acquired = acquireSharedAgent({
+      channelId: this.channelId,
+      isHttps: this.isHttps,
+      hostname: this.endpoint.hostname,
+      port: this.endpoint.port,
+      allowInsecureTls: this.allowInsecureTls,
+      desiredSockets: this.effectiveMaxSockets,
+      workerCount: this.workerCount,
+      token: this.agentToken,
+    });
     this.agentKey = acquired.key;
     this.sharedAgent = acquired.agent;
   }
 
   private ensureAgent(): http.Agent | https.Agent {
     if (!this.sharedAgent) {
-      const acquired = acquireSharedAgent(
-        this.isHttps,
-        this.endpoint.hostname,
-        this.endpoint.port,
-        this.allowInsecureTls
-      );
+      const acquired = acquireSharedAgent({
+        channelId: this.channelId,
+        isHttps: this.isHttps,
+        hostname: this.endpoint.hostname,
+        port: this.endpoint.port,
+        allowInsecureTls: this.allowInsecureTls,
+        desiredSockets: this.effectiveMaxSockets,
+        workerCount: this.workerCount,
+        token: this.agentToken,
+      });
       this.agentKey = acquired.key;
       this.sharedAgent = acquired.agent;
     }
@@ -439,7 +536,77 @@ export class HttpV3Client implements ISmsClient {
   }
 
   getWindowSize(): number {
-    return Math.max(1, this.config.windowSize || 32);
+    return this.effectiveMaxSockets;
+  }
+
+  getSocketStats(): ClientSocketStats {
+    const countBucket = (dict: Record<string, unknown[] | undefined> | undefined): number => {
+      if (!dict) return 0;
+      let total = 0;
+      for (const arr of Object.values(dict)) {
+        if (Array.isArray(arr)) total += arr.length;
+      }
+      return total;
+    };
+    const agent = this.sharedAgent;
+    return {
+      activeSockets: agent
+        ? countBucket(agent.sockets as unknown as Record<string, unknown[] | undefined>)
+        : 0,
+      freeSockets: agent
+        ? countBucket(agent.freeSockets as unknown as Record<string, unknown[] | undefined>)
+        : 0,
+      queuedRequests: agent
+        ? countBucket(agent.requests as unknown as Record<string, unknown[] | undefined>)
+        : 0,
+      maxSockets: this.effectiveMaxSockets,
+    };
+  }
+
+  private getCurrentInFlightLimit(): number {
+    if (this.rampUpMs <= 0 || this.rampStartMs <= 0) {
+      return this.effectiveMaxSockets;
+    }
+    const elapsed = performance.now() - this.rampStartMs;
+    if (elapsed >= this.rampUpMs) {
+      this.stopRampTimer();
+      return this.effectiveMaxSockets;
+    }
+    const startFloor = Math.min(64, this.effectiveMaxSockets);
+    const frac = Math.max(0, Math.min(1, elapsed / this.rampUpMs));
+    return Math.max(
+      startFloor,
+      Math.round(startFloor + (this.effectiveMaxSockets - startFloor) * frac)
+    );
+  }
+
+  private wakeWaiters(limit = this.getCurrentInFlightLimit()): void {
+    let woken = 0;
+    while (this.inFlight + woken < limit) {
+      const next = this.windowWaiters.shift();
+      if (!next) break;
+      woken++;
+      next();
+    }
+  }
+
+  private ensureRampTimer(): void {
+    if (this.rampTimer || this.rampUpMs <= 0) return;
+    this.rampTimer = setInterval(() => {
+      const limit = this.getCurrentInFlightLimit();
+      this.wakeWaiters(limit);
+      if (limit >= this.effectiveMaxSockets) {
+        this.stopRampTimer();
+      }
+    }, 100);
+    this.rampTimer.unref?.();
+  }
+
+  private stopRampTimer(): void {
+    if (this.rampTimer) {
+      clearInterval(this.rampTimer);
+      this.rampTimer = null;
+    }
   }
 
   private emitPacket(direction: 'outbound' | 'inbound', frame: Buffer): void {
@@ -527,6 +694,7 @@ export class HttpV3Client implements ISmsClient {
       );
       req.on('socket', (sock) => {
         sock.setNoDelay(true);
+        sock.setKeepAlive(true, 15_000);
       });
       req.on('timeout', () => {
         req.destroy(new Error('HTTP V3 request timeout'));
@@ -560,9 +728,11 @@ export class HttpV3Client implements ISmsClient {
   }
 
   async connect(): Promise<void> {
-    if (this.config.httpCallbackUrl && !this.config.httpCallbackPort) {
-      this.reportCallbackUrl = this.config.httpCallbackUrl;
-      this.moCallbackUrl = this.config.httpMoCallbackUrl || this.config.httpCallbackUrl;
+    const explicitReportUrl = (this.config.httpCallbackUrl || '').trim();
+    const explicitMoUrl = (this.config.httpMoCallbackUrl || '').trim();
+    if (explicitReportUrl) {
+      this.reportCallbackUrl = explicitReportUrl;
+      this.moCallbackUrl = explicitMoUrl || explicitReportUrl;
     } else {
       const pool = getCallbackPool(this.config.httpCallbackHost, this.config.httpCallbackPort);
       await pool.retain();
@@ -617,6 +787,7 @@ export class HttpV3Client implements ISmsClient {
       // 若远端客户未开放模板查询端点 (HTTP 404)，仅在非鉴权错误下放行连接
       if (res.statusCode === 404) {
         this.connected = true;
+        this.rampStartMs = performance.now();
         return;
       }
 
@@ -632,6 +803,7 @@ export class HttpV3Client implements ISmsClient {
         );
       }
       this.connected = true;
+      this.rampStartMs = performance.now();
     } catch (err) {
       await this.releaseCallback();
       throw err;
@@ -695,8 +867,8 @@ export class HttpV3Client implements ISmsClient {
 
   async submit(input: SubmitSegmentInput): Promise<SubmitAck> {
     if (!this.connected) throw new Error('HTTP V3 通道未连接');
-    const win = this.getWindowSize();
-    while (this.inFlight >= win) {
+    while (this.inFlight >= this.getCurrentInFlightLimit()) {
+      if (this.rampUpMs > 0) this.ensureRampTimer();
       await new Promise<void>((r) => this.windowWaiters.push(r));
     }
     this.inFlight++;
@@ -854,15 +1026,15 @@ export class HttpV3Client implements ISmsClient {
       };
     } finally {
       this.inFlight--;
-      const next = this.windowWaiters.shift();
-      if (next) next();
+      this.wakeWaiters();
     }
   }
 
   async disconnect(): Promise<void> {
     this.connected = false;
+    this.stopRampTimer();
     if (this.agentKey) {
-      releaseSharedAgent(this.agentKey);
+      releaseSharedAgent(this.agentKey, this.agentToken);
       this.agentKey = null;
       this.sharedAgent = null;
     }

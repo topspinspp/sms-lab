@@ -1,6 +1,6 @@
 {
   "name": "sms-lab",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "private": true,
   "description": "SMS-Lab · Ant Edition — China 3-Carrier, Global & HTTP V3 SMS Protocol Load Testing & Stub Platform (CMPP 2.0/3.0, SGIP 1.2, SMGP 3.0, SMPP 3.4, HTTP GW, HTTP V3)",
   "workspaces": [

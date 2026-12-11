@@ -115,6 +115,13 @@ export class WaiterQueue {
   }
 }
 
+export interface ClientSocketStats {
+  activeSockets: number;
+  freeSockets: number;
+  queuedRequests: number;
+  maxSockets: number;
+}
+
 export interface ISmsClient {
   readonly protocol: ProtocolType;
   readonly channelId: string;
@@ -124,6 +131,7 @@ export interface ISmsClient {
   isConnected(): boolean;
   getInFlight(): number;
   getWindowSize(): number;
+  getSocketStats?(): ClientSocketStats;
   cork?(): void;
   uncork?(): void;
   onReport?: (event: DeliveryReportEvent) => void;

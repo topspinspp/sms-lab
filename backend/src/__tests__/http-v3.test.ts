@@ -3,6 +3,10 @@ import http from 'node:http';
 import { describe, it } from 'node:test';
 import { createSmsLabApp } from '../index.js';
 import {
+  computeHttpV3MaxSockets,
+  isLoopbackHost,
+} from '../protocols/http-v3/client.js';
+import {
   buildHttpV3AuthHeaders,
   computeHttpV3Sign,
   HTTP_V3_PATHS,
@@ -658,6 +662,194 @@ describe('HTTP V3 (New SMS Platform) Protocol Codec, Server & Client Full-Stack 
       assert.ok((mixSum.reportRecoveryRate ?? 0) >= 99);
       assert.ok((mixSum.categoryMetrics?.length ?? 0) >= 2, 'Should produce per-category breakdown');
       assert.ok((mixSum.acceptanceChecks?.length ?? 0) >= 7, 'Should evaluate acceptance checks');
+    } finally {
+      await app.shutdown();
+    }
+  });
+
+  it('4. supports high-concurrency HTTP V3 socket pools (1..2000), dynamic OS/loopback maxSockets policy, multi-worker sharding & socket telemetry', async () => {
+    // 4.1 Pure function tests: isLoopbackHost & computeHttpV3MaxSockets
+    assert.equal(isLoopbackHost('127.0.0.1'), true);
+    assert.equal(isLoopbackHost('localhost'), true);
+    assert.equal(isLoopbackHost('::1'), true);
+    assert.equal(isLoopbackHost('[::1]'), true);
+    assert.equal(isLoopbackHost('127.0.1.1'), true);
+    assert.equal(isLoopbackHost('api.customer.com'), false);
+    assert.equal(isLoopbackHost('10.20.30.40'), false);
+
+    assert.equal(
+      computeHttpV3MaxSockets({
+        hostname: '127.0.0.1',
+        requestedSockets: 1000,
+        workerCount: 8,
+        platform: 'win32',
+      }),
+      24
+    );
+    assert.equal(
+      computeHttpV3MaxSockets({
+        hostname: 'localhost',
+        requestedSockets: 1000,
+        workerCount: 1,
+        platform: 'win32',
+      }),
+      128
+    );
+    assert.equal(
+      computeHttpV3MaxSockets({
+        hostname: 'sms.customer.com',
+        requestedSockets: 250,
+        workerCount: 8,
+        platform: 'win32',
+      }),
+      250
+    );
+    assert.equal(
+      computeHttpV3MaxSockets({
+        hostname: '127.0.0.1',
+        requestedSockets: 1500,
+        workerCount: 1,
+        platform: 'linux',
+      }),
+      1500
+    );
+    assert.equal(
+      computeHttpV3MaxSockets({
+        hostname: 'sms.customer.com',
+        requestedSockets: 2500,
+        workerCount: 4,
+        platform: 'linux',
+      }),
+      2000
+    );
+
+    // 4.2 End-to-end API validation, 1..2000 HTTP V3 channel config, multi-worker sharding & telemetry
+    const app = await createSmsLabApp({
+      port: 0,
+      dbPath: ':memory:',
+      mockHost: '127.0.0.1',
+      basePortOffset: 29600,
+      sgipCallbackPort: 38402,
+      stubWorkers: true,
+    });
+    const apiBase = `http://127.0.0.1:${app.port}`;
+    const v3Port = 38589;
+
+    try {
+      const pair = await postJson(`${apiBase}/api/stub/presets/http-v3-pair`, {
+        port: v3Port,
+        appKey: '100001',
+        appSecret: 'mock-secret',
+        sendMode: 'personality',
+        signFormat: 'hex',
+      });
+      assert.equal(pair.status, 201);
+      const v3ChannelId = (pair.json.channel as { id: string }).id;
+
+      // HTTP V3 accepts up to 2000 connections, rejects 2001; CMPP2 still rejects 201
+      const highV3Ch = await postJson(`${apiBase}/api/channels`, {
+        name: '公网高并发 HTTP V3 通道',
+        protocol: 'http_v3',
+        host: 'sms-api.example.com',
+        port: 443,
+        account: '100001',
+        password: 'mock-secret',
+        connections: 1500,
+        windowSize: 64,
+      });
+      assert.equal(highV3Ch.status, 201);
+      assert.equal(highV3Ch.json.connections, 1500);
+      const highV3Id = String(highV3Ch.json.id);
+
+      const overV3Ch = await postJson(`${apiBase}/api/channels`, {
+        name: '超限 HTTP V3',
+        protocol: 'http_v3',
+        host: 'sms-api.example.com',
+        port: 443,
+        connections: 2001,
+      });
+      assert.equal(overV3Ch.status, 400);
+
+      const overCmppCh = await postJson(`${apiBase}/api/channels`, {
+        name: '超限 CMPP2',
+        protocol: 'cmpp2',
+        host: '127.0.0.1',
+        port: 29600 + 7890,
+        connections: 201,
+      });
+      assert.equal(overCmppCh.status, 400);
+
+      // Mixed CMPP2 + HTTP V3 load test with connectionsPerChannel > 200 must return 400
+      const mixedBadStart = await postJson(`${apiBase}/api/load-tests/start`, {
+        name: '混选超限拦截检查',
+        channelIds: ['ch-mock-cmpp2', v3ChannelId],
+        connectionsPerChannel: 500,
+        useChannelConnections: false,
+        durationSec: 2,
+        targetQps: 10,
+        scenarios: [{ templateId: 'tpl-verify-code', weight: 1 }],
+      });
+      assert.equal(mixedBadStart.status, 400);
+
+      // Pure HTTP V3 multi-worker run with 120 connections across 4 workers (30/worker <= win32 loopback cap)
+      const highLoadStart = await postJson(`${apiBase}/api/load-tests/start`, {
+        name: 'HTTP V3 120 连接 4 Worker 遥测测试',
+        channelIds: [v3ChannelId],
+        loadMode: 'fixed_count',
+        rateLimitUnit: 'logical',
+        targetQps: 200,
+        totalMessages: 40,
+        durationSec: 5,
+        connectionsPerChannel: 120,
+        windowSize: 64,
+        batchPhonesPerSubmit: 1,
+        encodingMode: 'auto',
+        udhMode: '6byte',
+        phoneMode: 'sequence',
+        phonePrefix: '1393000',
+        phonePool: [],
+        scenarios: [{ templateId: 'tpl-short-cn', weight: 1 }],
+        enableReportTracking: true,
+        drainTimeoutSec: 2,
+        normalizeCrlf: false,
+        packetCaptureMode: 'off',
+        loadWorkers: 4,
+      });
+      assert.equal(highLoadStart.status, 201);
+      const runId = String(highLoadStart.json.id);
+
+      let runObj: Record<string, unknown> = {};
+      const deadline = Date.now() + 15_000;
+      while (Date.now() < deadline) {
+        const r = await fetch(`${apiBase}/api/load-tests/${runId}`);
+        const d = (await r.json()) as { run?: Record<string, unknown> };
+        runObj = d.run ?? {};
+        if (runObj.status === 'completed' || runObj.status === 'failed') break;
+        await new Promise((res) => setTimeout(res, 100));
+      }
+      assert.equal(runObj.status, 'completed');
+      const sum = runObj.summary as {
+        totalPduSuccess: number;
+        totalPduFailed: number;
+        channelMetrics: Array<{
+          channelId: string;
+          httpMaxSockets?: number;
+          httpActiveSockets?: number;
+          httpFreeSockets?: number;
+          httpQueuedRequests?: number;
+        }>;
+      };
+      assert.equal(sum.totalPduSuccess, 40);
+      assert.equal(sum.totalPduFailed, 0);
+      const cm = sum.channelMetrics.find((c) => c.channelId === v3ChannelId);
+      assert.ok(cm, 'channelMetrics should contain HTTP V3 channel');
+      assert.equal(cm.httpMaxSockets, 120, '4 workers × 30 sockets should aggregate to 120');
+      assert.notEqual(cm.httpActiveSockets, undefined);
+      assert.notEqual(cm.httpFreeSockets, undefined);
+      assert.equal(cm.httpQueuedRequests, 0);
+
+      // Cleanup temporary high-concurrency channel
+      await fetch(`${apiBase}/api/channels/${highV3Id}`, { method: 'DELETE' });
     } finally {
       await app.shutdown();
     }

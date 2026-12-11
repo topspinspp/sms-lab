@@ -257,6 +257,10 @@ export interface ChannelMetrics {
   activeConnections: number;
   inFlight: number;
   windowCapacity: number;
+  httpActiveSockets?: number;
+  httpFreeSockets?: number;
+  httpQueuedRequests?: number;
+  httpMaxSockets?: number;
 }
 
 export interface CategoryMetrics {

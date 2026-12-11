@@ -30,11 +30,13 @@ import {
 } from '../protocols/codec-helper.js';
 import {
   normalizeDestPhone,
+  type ClientSocketStats,
   type DeliveryReportEvent,
   type ISmsClient,
   type MoDeliverEvent,
   type RawPacketEvent,
 } from '../protocols/common.js';
+import { isLoopbackHost } from '../protocols/http-v3/client.js';
 import { createSmsClient } from '../protocols/inspector.js';
 import type {
   LoadWorkerChannelShard,
@@ -61,10 +63,9 @@ function gcd(a: number, b: number): number {
   return x || 1;
 }
 
-function buildChannelDispatchRing<T extends { config: ChannelConfig; clients: ISmsClient[] }>(
-  pools: T[],
-  config: LoadTestConfig
-): T[] {
+function buildChannelDispatchRing<
+  T extends { config: ChannelConfig; clients: ISmsClient[]; targetConnections?: number },
+>(pools: T[], config: LoadTestConfig): T[] {
   const live = pools.filter((p) => p.clients.length > 0);
   if (live.length <= 1) return live;
   const mode = config.channelDispatchMode ?? 'equal';
@@ -72,7 +73,7 @@ function buildChannelDispatchRing<T extends { config: ChannelConfig; clients: IS
 
   const rawWeights = live.map((p) => {
     if (mode === 'by_connections') {
-      return Math.max(1, p.clients.length);
+      return Math.max(1, p.targetConnections ?? p.clients.length);
     }
     return Math.max(1, Math.min(100, Math.round(config.channelWeights?.[p.config.id] ?? 1)));
   });
@@ -119,6 +120,7 @@ interface ActiveChannelPool {
   config: ChannelConfig;
   clients: ISmsClient[];
   rrIndex: number;
+  targetConnections?: number;
 }
 
 interface ProbeStatsState {
@@ -568,6 +570,27 @@ class SingleLoadRunner {
           ...ch,
           windowSize: effectiveWin,
         };
+        if (ch.protocol === 'http_v3') {
+          suspendedChannelIds.push(ch.id);
+          const rampUpMs =
+            chConns > 64 && config.durationSec >= 10
+              ? Math.min(3000, Math.ceil(chConns / 300) * 1000)
+              : 0;
+          const client = createSmsClient(effectiveCfg, {
+            socketPoolSize: chConns,
+            workerCount: 1,
+            rampUpMs,
+          });
+          wireClient(client, ch.id);
+          pools.push({
+            config: effectiveCfg,
+            clients: [client],
+            rrIndex: 0,
+            targetConnections: chConns,
+          });
+          pendingConnects.push(client);
+          continue;
+        }
         const borrowed = this.deps.channelPool
           ? this.deps.channelPool.borrowClients(ch.id, chConns, effectiveWin)
           : [];
@@ -665,10 +688,11 @@ class SingleLoadRunner {
   }
 
   private resolveChannelConnections(ch: ChannelConfig, config: LoadTestConfig): number {
+    const maxCap = ch.protocol === 'http_v3' ? 2000 : 200;
     if (config.useChannelConnections) {
-      return Math.max(1, Math.min(200, Number(ch.connections ?? 2) || 2));
+      return Math.max(1, Math.min(maxCap, Number(ch.connections ?? 2) || 2));
     }
-    return Math.max(1, Math.min(200, config.connectionsPerChannel || 1));
+    return Math.max(1, Math.min(maxCap, config.connectionsPerChannel || 1));
   }
 
   private planWorkerShards(
@@ -700,13 +724,19 @@ class SingleLoadRunner {
         ? os.availableParallelism()
         : os.cpus().length || 2;
 
+    const hasHighConcHttpV3 = channels.some(
+      (c) => c.protocol === 'http_v3' && this.resolveChannelConnections(c, config) >= 128
+    );
     let desiredWorkers: number;
     if (requested >= 2) {
       desiredWorkers = Math.min(16, requested);
     } else {
-      // Auto mode: stay on main thread for low/medium QPS, automatically scale for high QPS
-      if (peakQps < 2000) return [];
-      desiredWorkers = Math.min(8, Math.max(2, cpuCount - 1));
+      // Auto mode: stay on main thread for low/medium QPS unless HTTP V3 requests high concurrency
+      if (peakQps < 2000 && !hasHighConcHttpV3) return [];
+      const isWinLoopbackAll =
+        process.platform === 'win32' && channels.every((c) => isLoopbackHost(c.host));
+      const maxAutoWorkers = isWinLoopbackAll ? 8 : 16;
+      desiredWorkers = Math.min(maxAutoWorkers, Math.max(2, cpuCount - 1));
     }
 
     // Group SGIP channels sharing the same callback bind address into a single shard to avoid EADDRINUSE,
@@ -724,7 +754,9 @@ class SingleLoadRunner {
       const chConns = this.resolveChannelConnections(ch, config);
       const hasFixedCallbackPort =
         ch.protocol === 'sgip12' ||
-        (ch.protocol === 'http_v3' && Number(ch.httpCallbackPort ?? 0) > 0);
+        (ch.protocol === 'http_v3' &&
+          Number(ch.httpCallbackPort ?? 0) > 0 &&
+          !(ch.httpCallbackUrl && ch.httpCallbackUrl.trim().length > 0));
       if (hasFixedCallbackPort) {
         const cbKey =
           ch.protocol === 'sgip12'
@@ -743,6 +775,23 @@ class SingleLoadRunner {
         }
         buckets[targetBucket].set(ch.id, { channel: ch, connections: chConns });
         bucketConnCounts[targetBucket] += chConns;
+      } else if (ch.protocol === 'http_v3') {
+        // O(W) 均摊 HTTP V3 并发 Socket 配额到所有 Worker，避免 2000 次逐个循环
+        const activeBuckets = Math.min(desiredWorkers, chConns);
+        const base = Math.floor(chConns / activeBuckets);
+        const rem = chConns % activeBuckets;
+        for (let k = 0; k < activeBuckets; k++) {
+          const b = nextRr % desiredWorkers;
+          nextRr++;
+          const alloc = base + (k < rem ? 1 : 0);
+          const existing = buckets[b].get(ch.id);
+          if (existing) {
+            existing.connections += alloc;
+          } else {
+            buckets[b].set(ch.id, { channel: ch, connections: alloc });
+          }
+          bucketConnCounts[b] += alloc;
+        }
       } else {
         for (let c = 0; c < chConns; c++) {
           const b = nextRr % desiredWorkers;
@@ -905,6 +954,7 @@ class SingleLoadRunner {
 
         const worker = this.spawnLoadWorker({
           workerId: i,
+          totalWorkers: workerPlan.length,
           config: workerCfg,
           channelShards: plan.shards,
           workerChannelWeights: plan.workerChannelWeights,
@@ -1303,10 +1353,30 @@ class SingleLoadRunner {
     let lastSlaThrottleAtMs = 0;
     const snapshotTimer = setInterval(() => {
       for (const p of pools) {
-        const activeConns = p.clients.filter((c) => c.isConnected()).length;
+        let activeConns = p.clients.filter((c) => c.isConnected()).length;
         const totalInFlight = p.clients.reduce((s, c) => s + c.getInFlight(), 0);
         const totalCap = p.clients.reduce((s, c) => s + c.getWindowSize(), 0);
-        metrics.updateChannelPoolState(p.config.id, activeConns, totalInFlight, totalCap);
+        let httpStats: ClientSocketStats | undefined;
+        if (p.config.protocol === 'http_v3') {
+          let a = 0;
+          let f = 0;
+          let q = 0;
+          let m = 0;
+          for (const c of p.clients) {
+            const st = c.getSocketStats?.();
+            if (st) {
+              a += st.activeSockets;
+              f += st.freeSockets;
+              q += st.queuedRequests;
+              m += st.maxSockets;
+            }
+          }
+          if (m > 0) {
+            httpStats = { activeSockets: a, freeSockets: f, queuedRequests: q, maxSockets: m };
+            activeConns = activeConns > 0 ? Math.max(1, a + f) : 0;
+          }
+        }
+        metrics.updateChannelPoolState(p.config.id, activeConns, totalInFlight, totalCap, httpStats);
       }
       const elapsed = performance.now() - startMs;
       const curQps = rateLimiter.getTargetQps(elapsed);

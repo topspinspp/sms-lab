@@ -798,7 +798,26 @@ export function DashboardPage({
                           <ProtocolBadge protocol={c.protocol} />
                         </td>
                         <td className="px-3 py-2.5 text-ink-2 tabular-nums">
-                          {c.activeConnections} 条
+                          {c.protocol === 'http_v3' && c.httpMaxSockets !== undefined ? (
+                            <div className="space-y-0.5">
+                              <div>
+                                {c.activeConnections}/{c.httpMaxSockets} 条
+                              </div>
+                              <div className="text-[11px] text-ink-3">
+                                活跃 {c.httpActiveSockets ?? 0} · 空闲 {c.httpFreeSockets ?? 0}
+                                {(c.httpQueuedRequests ?? 0) > 0 && (
+                                  <span
+                                    title="请求正在 Agent 队列等待空闲 Socket，说明已触及公网 RTT 并发上限，建议调大并发连接数"
+                                    className="ml-1 inline-flex rounded bg-amber-500/15 px-1 py-0.5 font-medium text-amber-600 dark:text-amber-400"
+                                  >
+                                    排队 {c.httpQueuedRequests}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          ) : (
+                            <span>{c.activeConnections} 条</span>
+                          )}
                         </td>
                         <td className="px-3 py-2.5">
                           <div className="flex items-center gap-2">

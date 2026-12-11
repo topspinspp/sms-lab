@@ -479,7 +479,10 @@ export class SmsLabDatabase {
       sgipCallbackHost: String(row.sgip_callback_host),
       sgipCallbackPort: Number(row.sgip_callback_port),
       windowSize: Number(row.window_size),
-      connections: Math.max(1, Math.min(200, Number(row.connections ?? 2) || 2)),
+      connections: Math.max(
+        1,
+        Math.min(row.protocol === 'http_v3' ? 2000 : 200, Number(row.connections ?? 2) || 2)
+      ),
       enabled: row.enabled === undefined || row.enabled === null ? true : Number(row.enabled) !== 0,
       keepConnected: Number(row.keep_connected ?? 0) === 1,
       heartbeatIntervalMs: Number(row.heartbeat_interval_ms),
@@ -575,7 +578,10 @@ export class SmsLabDatabase {
         ch.sgipCallbackHost,
         ch.sgipCallbackPort,
         ch.windowSize,
-        Math.max(1, Math.min(200, Number(ch.connections ?? 2) || 2)),
+        Math.max(
+          1,
+          Math.min(ch.protocol === 'http_v3' ? 2000 : 200, Number(ch.connections ?? 2) || 2)
+        ),
         ch.enabled === false ? 0 : 1,
         ch.keepConnected ? 1 : 0,
         ch.heartbeatIntervalMs,

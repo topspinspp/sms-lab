@@ -4,7 +4,7 @@ import { CmppClient } from './cmpp/client.js';
 import { inspectCmppPacket } from './cmpp/codec.js';
 import { HttpGwClient } from './http-gw/client.js';
 import { inspectHttpGwPacket } from './http-gw/codec.js';
-import { HttpV3Client } from './http-v3/client.js';
+import { HttpV3Client, type HttpV3ClientOptions } from './http-v3/client.js';
 import { inspectHttpV3Packet } from './http-v3/codec.js';
 import { SgipClient } from './sgip/client.js';
 import { inspectSgipPacket } from './sgip/codec.js';
@@ -13,7 +13,10 @@ import { inspectSmgpPacket } from './smgp/codec.js';
 import { SmppClient } from './smpp/client.js';
 import { inspectSmppPacket } from './smpp/codec.js';
 
-export function createSmsClient(channel: ChannelConfig): ISmsClient {
+export function createSmsClient(
+  channel: ChannelConfig,
+  options?: HttpV3ClientOptions
+): ISmsClient {
   switch (channel.protocol) {
     case 'cmpp2':
     case 'cmpp3':
@@ -27,7 +30,7 @@ export function createSmsClient(channel: ChannelConfig): ISmsClient {
     case 'http_gw':
       return new HttpGwClient(channel);
     case 'http_v3':
-      return new HttpV3Client(channel);
+      return new HttpV3Client(channel, options);
   }
 }
 

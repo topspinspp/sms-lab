@@ -124,7 +124,7 @@ const ChannelSchema = z.object({
   httpV3TimestampFormat: HttpV3TimestampFormatSchema.optional(),
   httpV3BizProperties: z.string().max(256).optional(),
   windowSize: z.number().int().min(1).max(2048).default(32),
-  connections: z.number().int().min(1).max(200).default(2),
+  connections: z.number().int().min(1).max(2000).default(2),
   enabled: z.boolean().default(true),
   keepConnected: z.boolean().default(false),
   heartbeatIntervalMs: z.number().int().min(1000).max(120000).default(15000),
@@ -132,6 +132,14 @@ const ChannelSchema = z.object({
   isBuiltinMock: z.boolean().default(false),
   autoPrefix86: z.boolean().default(false),
   extCode: z.string().max(20).default(''),
+}).superRefine((val, ctx) => {
+  if (val.protocol !== 'http_v3' && val.connections > 200) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['connections'],
+      message: '非 HTTP V3 协议单通道连接数上限为 200',
+    });
+  }
 });
 
 const TemplateSchema = z.object({
@@ -181,7 +189,7 @@ const LoadTestSchema = z.object({
     .optional(),
   totalMessages: z.number().int().min(1).default(1000),
   durationSec: z.number().int().min(1).max(86400).default(20),
-  connectionsPerChannel: z.number().int().min(1).max(200).default(2),
+  connectionsPerChannel: z.number().int().min(1).max(2000).default(2),
   useChannelConnections: z.boolean().default(false),
   channelDispatchMode: z.enum(['equal', 'by_connections', 'weighted']).default('equal'),
   channelWeights: z.record(z.string(), z.number().int().min(1).max(100)).optional(),
@@ -760,6 +768,19 @@ export function createApiRouter(deps: {
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.flatten() });
       return;
+    }
+    if (!parsed.data.useChannelConnections && parsed.data.connectionsPerChannel > 200) {
+      const hasNonHttpV3 = parsed.data.channelIds.some((id) => {
+        const ch = deps.db.getChannel(id);
+        return ch && ch.protocol !== 'http_v3';
+      });
+      if (hasNonHttpV3) {
+        res.status(400).json({
+          error:
+            '仅 HTTP V3 通道支持超过 200 的每通道并发连接数，非 HTTP V3 协议上限为 200（请降低连接数或勾选“按通道配置”）',
+        });
+        return;
+      }
     }
     try {
       const run = await deps.loadRunner.startRun(parsed.data);
