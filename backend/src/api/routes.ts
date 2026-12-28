@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import express, { type Router } from 'express';
 import { z } from 'zod';
+import { dispatchTarget, isHttpUrl, isPhoneNumber, parseCsvText } from '@sms-lab/shared';
 import type {
   LoadTestPlan,
   ProtocolType,
@@ -43,59 +44,9 @@ function neutralizeCsvCell(val: unknown): string {
   return safe;
 }
 
-function parseCsvText(raw: string): Array<Record<string, string>> {
-  const rows: string[][] = [];
-  let row: string[] = [];
-  let field = '';
-  let inQuotes = false;
-  const text = raw.replace(/^\uFEFF/, '');
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if (inQuotes) {
-      if (ch === '"') {
-        if (text[i + 1] === '"') {
-          field += '"';
-          i++;
-        } else {
-          inQuotes = false;
-        }
-      } else {
-        field += ch;
-      }
-    } else if (ch === '"') {
-      inQuotes = true;
-    } else if (ch === ',') {
-      row.push(field.trim());
-      field = '';
-    } else if (ch === '\r') {
-      continue;
-    } else if (ch === '\n') {
-      row.push(field.trim());
-      if (row.some((cell) => cell.length > 0)) rows.push(row);
-      row = [];
-      field = '';
-    } else {
-      field += ch;
-    }
-  }
-  row.push(field.trim());
-  if (row.some((cell) => cell.length > 0)) rows.push(row);
-  if (rows.length < 2) return [];
-  const headers = rows[0].map((h) => h.trim());
-  const out: Array<Record<string, string>> = [];
-  for (let r = 1; r < rows.length; r++) {
-    const obj: Record<string, string> = {};
-    for (let c = 0; c < headers.length; c++) {
-      if (headers[c]) obj[headers[c]] = rows[r][c] ?? '';
-    }
-    out.push(obj);
-  }
-  return out;
-}
-
 const ChannelSchema = z.object({
   id: z.string().min(1).optional(),
-  name: z.string().min(1),
+  name: z.string().trim().min(1),
   protocol: ProtocolSchema,
   host: z.string().min(1),
   port: z.number().int().min(1).max(65535),
@@ -144,7 +95,7 @@ const ChannelSchema = z.object({
 
 const TemplateSchema = z.object({
   id: z.string().min(1).optional(),
-  name: z.string().min(1),
+  name: z.string().trim().min(1),
   category: z.enum([
     'normal',
     'long',
@@ -154,7 +105,7 @@ const TemplateSchema = z.object({
     'boundary',
     'mixed',
   ]),
-  content: z.string().min(1).max(16000),
+  content: z.string().min(1).max(16000).refine((s) => !!s.trim(), '模板正文不能为空'),
   encodingMode: EncodingSchema.default('auto'),
   udhMode: UdhSchema.default('6byte'),
   description: z.string().default(''),
@@ -239,22 +190,10 @@ const LoadTestSchema = z.object({
       autoThrottleOnBreach: z.boolean().default(false),
     })
     .optional(),
-  webhookUrl: z
-    .string()
-    .max(1000)
-    .optional()
-    .refine(
-      (v) => {
-        if (!v || !v.trim()) return true;
-        try {
-          const parsed = new URL(v.trim());
-          return parsed.protocol === 'http:' || parsed.protocol === 'https:';
-        } catch {
-          return false;
-        }
-      },
-      { message: 'Webhook 地址必须是合法的 http:// 或 https:// URL' }
-    ),
+  webhookUrl: z.string().trim().max(1000).optional().refine(
+    (v) => !v || isHttpUrl(v),
+    { message: 'Webhook 地址必须是合法的 http:// 或 https:// URL' }
+  ),
 });
 
 const PlanSchema = z.object({
@@ -700,10 +639,33 @@ export function createApiRouter(deps: {
     }
   });
 
+  // UI requests carry the destination as reviewed by the operator. This is
+  // checked again here so a concurrent edit cannot redirect the same ID.
+  const targetSchema = z.array(z.object({
+    id: z.string(), host: z.string(), port: z.number(), protocol: ProtocolSchema,
+    updatedAt: z.string().optional(), local: z.boolean(),
+  }));
+  function checkTargets(raw: unknown, ids: string[]) {
+    if (raw === undefined) return; // Existing API clients do not send this field.
+    const targets = targetSchema.safeParse(raw);
+    const mocks = deps.mockManager.getStatuses();
+    const valid = targets.success && targets.data.length === ids.length && ids.every((id, i) => {
+      const channel = deps.db.getChannel(id);
+      if (!channel || channel.enabled === false) return false;
+      const actual = dispatchTarget(channel, mocks);
+      const expected = targets.data[i];
+      return expected.id === id && expected.host === actual.host && expected.port === actual.port &&
+        expected.protocol === actual.protocol && expected.updatedAt === actual.updatedAt &&
+        expected.local === actual.local;
+    });
+    if (!valid) throw new Error('目标通道或挡板状态已变化，已取消发送。请刷新后重新核对目标');
+  }
+
+  const phoneNumber = z.string().trim().refine(isPhoneNumber, '号码格式不正确');
   router.post('/send-single', async (req, res) => {
     const schema = z.object({
       channelId: z.string().min(1),
-      phone: z.string().min(3),
+      phone: phoneNumber,
       content: z.string().min(1).max(16000),
       encodingMode: EncodingSchema.default('auto'),
       udhMode: UdhSchema.default('6byte'),
@@ -721,6 +683,7 @@ export function createApiRouter(deps: {
         res.status(400).json({ error: `通道「${ch.name}」已停用，请先启用后再发送` });
         return;
       }
+      checkTargets(req.body.expectedTargets, [parsed.data.channelId]);
       const result = await deps.loadRunner.sendSingle(parsed.data);
       res.json(result);
     } catch (err) {
@@ -731,7 +694,7 @@ export function createApiRouter(deps: {
   router.post('/conformance/run', async (req, res) => {
     const schema = z.object({
       channelId: z.string().min(1),
-      phone: z.string().optional(),
+      phone: phoneNumber.optional(),
       waitReportMs: z.number().int().min(100).max(5000).optional(),
     });
     const parsed = schema.safeParse(req.body);
@@ -745,6 +708,7 @@ export function createApiRouter(deps: {
         res.status(400).json({ error: `通道「${ch.name}」已停用，请先启用后再验收` });
         return;
       }
+      checkTargets(req.body.expectedTargets, [parsed.data.channelId]);
       const result = await deps.loadRunner.runConformanceSuite(parsed.data);
       res.json(result);
     } catch (err) {
@@ -783,6 +747,7 @@ export function createApiRouter(deps: {
       }
     }
     try {
+      checkTargets(req.body.expectedTargets, parsed.data.channelIds);
       const run = await deps.loadRunner.startRun(parsed.data);
       res.status(201).json(run);
     } catch (err) {
@@ -831,7 +796,12 @@ export function createApiRouter(deps: {
   });
 
   router.delete('/load-tests/:id', (req, res) => {
-    res.json({ ok: deps.db.deleteTestRun(req.params.id) });
+    const deleted = deps.db.deleteTestRun(req.params.id);
+    if (deleted === 'active') {
+      res.status(409).json({ error: '压测仍在运行或等待回执，结束后才能删除报告' });
+      return;
+    }
+    res.json({ ok: deleted });
   });
 
   router.get('/load-tests/:id/export', (req, res) => {
@@ -1672,27 +1642,17 @@ export function createApiRouter(deps: {
 
   const StubAlertConfigSchema = z.object({
     enabled: z.boolean().default(false),
-    webhookUrl: z
-      .string()
-      .max(1000)
-      .default('')
-      .refine(
-        (v) => {
-          if (!v || !v.trim()) return true;
-          try {
-            const p = new URL(v.trim());
-            return p.protocol === 'http:' || p.protocol === 'https:';
-          } catch {
-            return false;
-          }
-        },
-        { message: 'Webhook 地址必须是合法的 http:// 或 https:// URL' }
-      ),
+    webhookUrl: z.string().trim().max(1000).default('').refine(
+      (v) => !v || isHttpUrl(v),
+      { message: 'Webhook 地址必须是合法的 http:// 或 https:// URL' }
+    ),
     cooldownSec: z.number().int().min(10).max(3600).default(60),
     maxErrorRatePct: z.number().min(0).max(100).default(20),
     maxBackpressureDrops: z.number().int().min(0).max(1000000).default(100),
     maxThrottlePerMin: z.number().int().min(0).max(10000000).default(500),
     alertOnSessionDrop: z.boolean().default(true),
+  }).refine((v) => !v.enabled || !!v.webhookUrl, {
+    message: '启用告警时须填写 Webhook 地址', path: ['webhookUrl'],
   });
 
   router.get('/stub/alert-config', (_req, res) => {
@@ -1712,6 +1672,10 @@ export function createApiRouter(deps: {
 
   router.post('/stub/alert-config/test', async (req, res) => {
     const url = typeof req.body?.webhookUrl === 'string' ? req.body.webhookUrl : undefined;
+    if (url !== undefined && !isHttpUrl(url)) {
+      res.status(400).json({ error: '无效的 Webhook 地址' });
+      return;
+    }
     const result = await deps.mockManager.testAlertWebhook(url);
     res.status(result.ok ? 200 : 400).json(result);
   });
@@ -1724,7 +1688,7 @@ export function createApiRouter(deps: {
   router.post('/stub/mo-batch/start', (req, res) => {
     const schema = z.object({
       idOrProtocol: z.string().min(1),
-      srcPhonePrefix: z.string().default('1380013'),
+      srcPhonePrefix: z.string().regex(/^\d{1,7}$/).default('1380013'),
       destId: z.string().min(1).default('10690000'),
       content: z.string().min(1).max(16000),
       count: z.number().int().min(1).max(50000).default(50),
@@ -1758,7 +1722,7 @@ export function createApiRouter(deps: {
   const StubAccountSchema = z.object({
     id: z.string().min(1).optional(),
     instanceId: z.string().min(1).default('*'),
-    account: z.string().min(1).max(32),
+    account: z.string().trim().min(1).max(32),
     password: z.string().max(64).default(''),
     spId: z.string().max(32).optional(),
     maxConnections: z.number().int().min(0).max(512).default(0),
@@ -1824,6 +1788,12 @@ export function createApiRouter(deps: {
     res.send(JSON.stringify(list, null, 2));
   });
 
+  function csvEnabled(value?: string) {
+    if (!value || /^(true|1)$/i.test(value)) return true;
+    if (/^(false|0)$/i.test(value)) return false;
+    return value; // Let the per-row boolean schema report an invalid flag.
+  }
+
   router.post('/stub/accounts/import', (req, res) => {
     let rawItems: unknown[] = [];
     if (Array.isArray(req.body?.items)) {
@@ -1831,14 +1801,21 @@ export function createApiRouter(deps: {
     } else if (typeof req.body?.content === 'string') {
       const fmt = String(req.body.format ?? 'json').toLowerCase();
       if (fmt === 'csv') {
-        rawItems = parseCsvText(req.body.content).map((r) => ({
+        let rows;
+        try {
+          rows = parseCsvText(req.body.content, true);
+        } catch (err) {
+          res.status(400).json({ error: err instanceof Error ? err.message : 'CSV 格式无效' });
+          return;
+        }
+        rawItems = rows.map((r) => ({
           instanceId: r.instanceId || '*',
           account: r.account || '',
           password: r.password || '',
           spId: r.spId || undefined,
-          maxConnections: Number(r.maxConnections || 0) || 0,
-          maxTps: Number(r.maxTps || 0) || 0,
-          dailyQuota: Number(r.dailyQuota || 0) || 0,
+          maxConnections: Number(r.maxConnections || 0),
+          maxTps: Number(r.maxTps || 0),
+          dailyQuota: Number(r.dailyQuota || 0),
           allowedIps: r.allowedIps
             ? r.allowedIps
                 .split(/[;|]/)
@@ -1847,7 +1824,7 @@ export function createApiRouter(deps: {
             : [],
           sgipCallbackHost: r.sgipCallbackHost || undefined,
           sgipCallbackPort: r.sgipCallbackPort ? Number(r.sgipCallbackPort) : undefined,
-          enabled: r.enabled !== 'false' && r.enabled !== '0',
+          enabled: csvEnabled(r.enabled),
           description: r.description || undefined,
         }));
       } else {
@@ -1861,6 +1838,11 @@ export function createApiRouter(deps: {
       }
     } else {
       res.status(400).json({ error: '请提供 items 数组或 content 字符串' });
+      return;
+    }
+
+    if (!rawItems.length) {
+      res.status(400).json({ error: '没有可导入的记录，请提供非空 JSON 数组或含表头和数据行的 CSV' });
       return;
     }
 
@@ -1923,7 +1905,7 @@ export function createApiRouter(deps: {
 
   const StubRuleSchema = z.object({
     id: z.string().min(1).optional(),
-    name: z.string().min(1),
+    name: z.string().trim().min(1),
     instanceId: z.string().min(1).default('*'),
     priority: z.number().int().min(1).max(10000).default(100),
     enabled: z.boolean().default(true),
@@ -2008,11 +1990,18 @@ export function createApiRouter(deps: {
     } else if (typeof req.body?.content === 'string') {
       const fmt = String(req.body.format ?? 'json').toLowerCase();
       if (fmt === 'csv') {
-        rawItems = parseCsvText(req.body.content).map((r) => ({
-          name: r.name || '导入规则',
+        let rows;
+        try {
+          rows = parseCsvText(req.body.content, true);
+        } catch (err) {
+          res.status(400).json({ error: err instanceof Error ? err.message : 'CSV 格式无效' });
+          return;
+        }
+        rawItems = rows.map((r) => ({
+          name: r.name || '',
           instanceId: r.instanceId || '*',
-          priority: Number(r.priority || 100) || 100,
-          enabled: r.enabled !== 'false' && r.enabled !== '0',
+          priority: Number(r.priority || 100),
+          enabled: csvEnabled(r.enabled),
           phonePattern: r.phonePattern || undefined,
           contentKeyword: r.contentKeyword || undefined,
           accountPattern: r.accountPattern || undefined,
@@ -2036,6 +2025,11 @@ export function createApiRouter(deps: {
       }
     } else {
       res.status(400).json({ error: '请提供 items 数组或 content 字符串' });
+      return;
+    }
+
+    if (!rawItems.length) {
+      res.status(400).json({ error: '没有可导入的记录，请提供非空 JSON 数组或含表头和数据行的 CSV' });
       return;
     }
 
@@ -2135,7 +2129,7 @@ export function createApiRouter(deps: {
       return;
     }
     const bodySchema = z.object({
-      srcPhone: z.string().min(3),
+      srcPhone: phoneNumber,
       destId: z.string().min(1).default('10690000'),
       content: z.string().min(1).max(16000),
       encodingMode: EncodingSchema.default('auto'),
@@ -2377,7 +2371,7 @@ export function createApiRouter(deps: {
       return;
     }
     const schema = z.object({
-      phone: z.string().min(6).max(20).default('13800138000'),
+      phone: z.string().trim().min(6).max(20).refine(isPhoneNumber).default('13800138000'),
       content: z.string().min(1).max(1000).default('【SMS-Lab】HTTP V3 幂等与透传联调测试'),
       requestId: z.string().max(64).optional(),
       bizProperties: z.string().max(256).optional(),

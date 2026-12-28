@@ -1,8 +1,33 @@
 import type { PacketField, ProtocolType } from '@sms-lab/shared';
 
+// Message IDs are scoped to the channel that submitted them. Length-prefix
+// the channel ID so separators inside either field cannot alias another pair.
+export function messageKey(channelId: string, msgId: string): string {
+  return `${channelId.length}:${channelId}${msgId}`;
+}
+
+export function callbackListener<T extends { channelId: string }>(
+  listeners: Set<T>, path: string
+): T | undefined {
+  const query = path.indexOf('?');
+  const id = query < 0 ? null : new URLSearchParams(path.slice(query + 1)).get('channel');
+  let fallback: T | undefined;
+  for (const listener of listeners) {
+    if (id !== null) {
+      if (listener.channelId === id) return listener;
+    } else {
+      // Older gateways may omit the query. Never guess between channels.
+      if (fallback && listener.channelId !== fallback.channelId) return undefined;
+      fallback = listener;
+    }
+  }
+  return fallback;
+}
+
 export interface SubmitSegmentInput {
   destPhone: string;
   destPhones?: string[];
+  recipientTexts?: string[]; // HTTP V3 body per destination, in destPhones order
   srcId: string;
   serviceId: string;
   msgFmt: number;

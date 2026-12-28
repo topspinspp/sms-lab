@@ -179,7 +179,7 @@ export interface LoadTestConfig {
   channelDispatchMode?: ChannelDispatchMode; // 'equal' | 'by_connections' | 'weighted'
   channelWeights?: Record<string, number>; // Custom per-channel traffic weight (1..100) when channelDispatchMode='weighted'
   windowSize: number;
-  batchPhonesPerSubmit?: number; // 1..100
+  batchPhonesPerSubmit?: number; // SMPP: 1, HTTP V3: 1..1000, others: 1..100
   encodingMode: EncodingMode;
   udhMode: UdhMode;
   phoneMode: PhoneMode;
@@ -303,6 +303,7 @@ export interface AcceptanceCheckItem {
 }
 
 export interface MetricsSnapshot {
+  failureReason?: string;
   runId: string;
   status: TestRunStatus;
   elapsedMs: number;

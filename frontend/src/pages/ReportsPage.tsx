@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useConfirmAction } from '../components/ConfirmAction.tsx';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { LoadTestConfig, MetricsSnapshot, TestRunRecord } from '@sms-lab/shared';
 import {
   Archive,
@@ -22,7 +23,8 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { api, downloadAuthenticated } from '../api/client.ts';
+import { useDownload } from '../components/useDownload.ts';
+import { api } from '../api/client.ts';
 import { PerformanceAnalysisPanel } from '../components/PerformanceAnalysisPanel.tsx';
 import { ProtocolBadge, RunStatusBadge } from '../components/StatusBadge.tsx';
 import { StubTraceabilityPanel } from '../components/StubTraceabilityPanel.tsx';
@@ -118,36 +120,44 @@ function buildCompareRows(a: TestRunRecord, b: TestRunRecord): CompareRow[] {
 
 export function ReportsPage({
   onRerunConfig,
+  hasDraft,
+  onDeleted,
 }: {
+  hasDraft: boolean;
+  onDeleted: (id: string, next: TestRunRecord | null) => void;
   onRerunConfig?: (cfg: LoadTestConfig) => void;
 }) {
   const { pushToast } = useToast();
+  const confirm = useConfirmAction();
+  const download = useDownload();
   const [reportDomain, setReportDomain] = useState<'loadtest' | 'stub'>('loadtest');
   const [runs, setRuns] = useState<TestRunRecord[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [compareIds, setCompareIds] = useState<string[]>([]);
-  const [armDeleteId, setArmDeleteId] = useState<string | null>(null);
   const [replayWindowSec, setReplayWindowSec] = useState<TimeWindowSec>(0);
 
-  useEffect(() => {
-    if (!armDeleteId) return;
-    const t = window.setTimeout(() => setArmDeleteId(null), 3500);
-    return () => window.clearTimeout(t);
-  }, [armDeleteId]);
   const [detail, setDetail] = useState<{
     run: TestRunRecord;
     snapshots: MetricsSnapshot[];
   } | null>(null);
 
+  const [reload, setReload] = useState(0);
+  const [detailError, setDetailError] = useState(false);
+  const openFromKeyboard = useRef(false);
+  const selectedButton = useRef<HTMLButtonElement>(null);
+  const detailTitle = useRef<HTMLHeadingElement>(null);
+  const listVersion = useRef(0);
+  const retry = () => setReload(v => v + 1);
   const loadRuns = async () => {
-    const list = await api.listRuns().catch(() => []);
+    const version = ++listVersion.current;
+    const list = await api.listRuns().catch(() => {
+      pushToast('error', '压测报告列表加载失败，请稍后重试');
+      return null;
+    });
+    if (!list || version !== listVersion.current) return;
     setRuns(list);
-    if (list.length === 0) {
-      setSelectedId(null);
-      setDetail(null);
-    } else if (!selectedId || !list.some((r) => r.id === selectedId)) {
-      setSelectedId(list[0].id);
-    }
+    setSelectedId(current => list.some(r => r.id === current) ? current : list[0]?.id ?? null);
+    retry();
     setCompareIds((prev) => prev.filter((id) => list.some((r) => r.id === id)));
   };
 
@@ -157,10 +167,9 @@ export function ReportsPage({
 
   useEffect(() => {
     setReplayWindowSec(0);
-    if (!selectedId) {
-      setDetail(null);
-      return;
-    }
+    setDetailError(false);
+    setDetail(null);
+    if (!selectedId) return;
     let cancelled = false;
     api
       .getRunDetail(selectedId)
@@ -168,12 +177,22 @@ export function ReportsPage({
         if (!cancelled) setDetail(d);
       })
       .catch(() => {
-        if (!cancelled) setDetail(null);
+        if (!cancelled) {
+          setDetail(null);
+          setDetailError(true);
+        }
       });
     return () => {
       cancelled = true;
     };
-  }, [selectedId]);
+  }, [selectedId, reload]);
+
+  useEffect(() => {
+    if (detail && openFromKeyboard.current) {
+      detailTitle.current?.focus();
+      openFromKeyboard.current = false;
+    }
+  }, [detail]);
 
   const toggleCompare = (id: string) => {
     if (compareIds.includes(id)) {
@@ -191,6 +210,9 @@ export function ReportsPage({
   const handleDelete = async (id: string, name: string) => {
     try {
       await api.deleteRun(id);
+      ++listVersion.current;
+      onDeleted(id, runs.find(r => r.id !== id) ?? null);
+      setRuns((prev) => prev.filter((run) => run.id !== id));
       if (selectedId === id) {
         setSelectedId(null);
         setDetail(null);
@@ -311,12 +333,13 @@ export function ReportsPage({
             </div>
           ) : (
             runs.map((r) => {
-              const active = detail?.run.id === r.id && comparePair.length < 2;
+              const active = selectedId === r.id && comparePair.length < 2;
               const checkedCompare = compareIds.includes(r.id);
+              const inProgress = r.status === 'running' || r.status === 'draining';
               return (
                 <div
                   key={r.id}
-                  onClick={() => setSelectedId(r.id)}
+                  onClick={() => { setSelectedId(r.id); setCompareIds([]); retry(); }}
                   className={`cursor-pointer px-4 py-3 transition-colors ${
                     active ? 'bg-brand/10 border-l-2 border-l-brand' : 'hover:bg-hover'
                   }`}
@@ -331,30 +354,35 @@ export function ReportsPage({
                         title="勾选加入双报告对比"
                         className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-brand"
                       />
-                      <span className="line-clamp-2 min-w-0 flex-1 text-[13px] font-medium leading-snug text-ink">
+                      <button type="button" ref={active ? selectedButton : undefined} aria-pressed={active} title={r.name}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          openFromKeyboard.current = event.detail === 0;
+                          setSelectedId(r.id);
+                          setCompareIds([]);
+                          retry();
+                        }}
+                        className="line-clamp-2 min-w-0 flex-1 break-all text-left text-[13px] font-medium leading-snug text-ink focus-visible:ring-2 focus-visible:ring-brand">
                         {r.name}
-                      </span>
+                      </button>
                     </div>
                     <div className="flex shrink-0 items-center gap-1">
                       <RunStatusBadge status={r.status} />
                       <button
                         onClick={(e) => {
                           e.stopPropagation();
-                          if (armDeleteId !== r.id) {
-                            setArmDeleteId(r.id);
-                            return;
-                          }
-                          setArmDeleteId(null);
-                          void handleDelete(r.id, r.name);
+                          confirm({
+                            title: '删除压测报告',
+                            detail: `将永久删除「${r.name}」及该任务的全部快照。`,
+                            accept: '确认删除',
+                            run: () => handleDelete(r.id, r.name),
+                          });
                         }}
-                        title={armDeleteId === r.id ? '再次点击确认删除报告' : '删除报告'}
-                        className={`rounded-[4px] transition-colors ${
-                          armDeleteId === r.id
-                            ? 'bg-danger px-1.5 py-0.5 text-[11px] font-medium text-white'
-                            : 'p-1 text-ink-3 hover:bg-danger/10 hover:text-danger'
-                        }`}
+                        disabled={inProgress}
+                        title={inProgress ? '压测结束后才能删除报告' : '删除报告'}
+                        className="rounded-[4px] p-1 text-ink-3 transition-colors hover:bg-danger/10 hover:text-danger disabled:cursor-not-allowed disabled:opacity-40"
                       >
-                        {armDeleteId === r.id ? '确认?' : <Trash2 className="h-3.5 w-3.5" />}
+                        <Trash2 className="h-3.5 w-3.5" />
                       </button>
                     </div>
                   </div>
@@ -525,6 +553,13 @@ export function ReportsPage({
               </table>
             </div>
           </div>
+        ) : detailError ? (
+          <div role="alert" className="p-6 text-sm text-danger">
+            压测报告详情加载失败
+            <button className="ml-3 text-brand underline" onClick={retry}>重试加载</button>
+          </div>
+        ) : selectedId && !detail ? (
+          <p role="status" className="p-6 text-sm text-ink-2">正在加载报告详情…</p>
         ) : !detail ? (
           <div className="flex min-h-[420px] flex-col items-center justify-center rounded-[10px] border border-line bg-panel p-8 text-center shadow-panel">
             <p className="text-sm font-medium text-ink">未选中压测报告</p>
@@ -538,9 +573,10 @@ export function ReportsPage({
             <div className="flex flex-col gap-3 rounded-[12px] border border-line bg-panel px-5 py-4 shadow-panel xl:flex-row xl:items-center xl:justify-between">
               <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-center gap-2.5">
-                  <h2 className="truncate text-[15px] font-semibold text-ink">
+                  <h2 ref={detailTitle} tabIndex={-1} className="truncate text-[15px] font-semibold text-ink">
                     {detail.run.name}
                   </h2>
+                  <button className="text-xs text-brand" onClick={() => selectedButton.current?.focus()}>返回报告列表</button>
                   <RunStatusBadge status={detail.run.status} />
                   {summary?.sla?.enabled && (
                     <span
@@ -570,7 +606,14 @@ export function ReportsPage({
                 {onRerunConfig && (
                   <button
                     type="button"
-                    onClick={() => onRerunConfig(detail.run.config)}
+                    onClick={() => {
+                      const apply = () => onRerunConfig(detail.run.config);
+                      if (!hasDraft) return apply();
+                      confirm({
+                        title: '载入报告配置', detail: '将替换当前压测编排，载入后仍可恢复之前的草稿。',
+                        accept: '确认载入', run: async () => apply(),
+                      });
+                    }}
                     className="inline-flex h-8 items-center gap-1.5 rounded-[6px] border border-brand/40 bg-brand/10 px-3 text-xs font-medium text-brand transition-colors hover:bg-brand/15"
                   >
                     <RotateCcw className="h-3.5 w-3.5" />
@@ -587,12 +630,7 @@ export function ReportsPage({
                         download
                         onClick={(e) => {
                           e.preventDefault();
-                          downloadAuthenticated(
-                            exportUrl,
-                            `sms-lab-report-${detail.run.id}.${fmt}`
-                          ).catch((err) =>
-                            pushToast('error', err instanceof Error ? err.message : String(err))
-                          );
+                          void download(exportUrl, `sms-lab-report-${detail.run.id}.${fmt}`);
                         }}
                         className="inline-flex items-center gap-1 px-2.5 text-xs font-medium uppercase text-ink transition-colors hover:bg-panel hover:text-brand"
                       >
@@ -604,6 +642,12 @@ export function ReportsPage({
                 </div>
               </div>
             </div>
+
+            {summary?.failureReason && (
+              <div className="rounded-[8px] border border-danger/35 bg-danger/10 px-4 py-2.5 text-xs text-danger">
+                {summary.failureReason}
+              </div>
+            )}
 
             {summary?.sla?.breached && summary.sla.reasons.length > 0 && (
               <div className="rounded-[8px] border border-danger/35 bg-danger/10 px-4 py-2.5 text-xs text-danger">

@@ -255,7 +255,7 @@ describe('P1: Protocol Edge Fuzzing, Long-SMS Out-of-Order, Reconnect, SGIP Pool
         loadWorkers: 1,
         enableReportTracking: false,
         drainTimeoutSec: 0,
-        scenarios: [{ templateId: 'tpl-verify-code', weight: 1 }],
+        scenarios: [{ templateId: 'tpl-normal-otp', weight: 1 }],
       }),
     });
     assert.equal(startRes.status, 201);
@@ -333,7 +333,7 @@ describe('P1: Protocol Edge Fuzzing, Long-SMS Out-of-Order, Reconnect, SGIP Pool
         loadWorkers: 1,
         enableReportTracking: true,
         drainTimeoutSec: 3,
-        scenarios: [{ templateId: 'tpl-verify-code', weight: 1 }],
+        scenarios: [{ templateId: 'tpl-normal-otp', weight: 1 }],
       }),
     });
     assert.equal(startRes.status, 201);
@@ -374,7 +374,7 @@ describe('P1: Protocol Edge Fuzzing, Long-SMS Out-of-Order, Reconnect, SGIP Pool
         packetSampleRate: 10,
         enableReportTracking: false,
         drainTimeoutSec: 0,
-        scenarios: [{ templateId: 'tpl-verify-code', weight: 1 }],
+        scenarios: [{ templateId: 'tpl-normal-otp', weight: 1 }],
       }),
     });
     assert.equal(start1.status, 201);
@@ -440,7 +440,7 @@ describe('P1: Protocol Edge Fuzzing, Long-SMS Out-of-Order, Reconnect, SGIP Pool
             maxConsecutiveFailures: 5,
             autoStopOnBreach: true,
           },
-          scenarios: [{ templateId: 'tpl-verify-code', weight: 1 }],
+          scenarios: [{ templateId: 'tpl-normal-otp', weight: 1 }],
         }),
       });
       assert.equal(slaStart.status, 201);

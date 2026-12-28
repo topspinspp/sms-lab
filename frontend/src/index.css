@@ -536,3 +536,27 @@
     transition-duration: 0.01ms !important;
   }
 }
+
+/* Keep each channel's identity, handshake and actions together on narrow screens. */
+@media (max-width: 1199px) {
+  .channel-table, .channel-table tbody { display: block; width: 100%; }
+  .channel-table thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
+  .channel-table tbody tr {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
+    align-items: center;
+    gap: 6px 14px;
+    padding: 14px;
+  }
+  .channel-table tbody td {
+    min-width: 0;
+    padding: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .channel-table td > div, .channel-table td div.flex { flex-wrap: wrap; justify-content: flex-start; }
+  .channel-table td .truncate { white-space: normal; overflow-wrap: anywhere; }
+  .channel-table td:nth-child(2) { grid-column: 1 / -1; order: -1; }
+  .channel-table td:nth-child(3)::before { content: '网关地址  '; }
+  .channel-table td:last-child { grid-column: 1 / -1; }
+}

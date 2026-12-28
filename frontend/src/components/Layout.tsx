@@ -253,10 +253,13 @@ export function Layout({
   const activeEnvText = envBanner.label.trim() || activeEnvMeta.defaultTag;
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      if (e.defaultPrevented || e.isComposing || !e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      if (e.target instanceof Element && e.target.closest('input, textarea, select, [contenteditable]')) return;
+      if (document.querySelector('dialog[open], [role="dialog"][aria-modal="true"]')) return;
       const idx = Number.parseInt(e.key, 10) - 1;
       if (idx >= 0 && idx < NAV_ITEMS.length) {
         e.preventDefault();
+        setMobileNavOpen(false);
         onTabChange(NAV_ITEMS[idx].id);
       }
     };
@@ -289,7 +292,7 @@ export function Layout({
                 <span className="hidden text-[15px] font-bold tracking-[-0.025em] text-ink md:inline">
                   SMS-Lab
                 </span>
-                <span className="hidden items-center rounded-[4px] border border-brand/30 bg-brand/10 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-brand lg:inline-flex">
+                <span className="hidden items-center rounded-[4px] border border-brand/30 bg-brand/10 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-brand 2xl:inline-flex">
                   Ant Edition
                 </span>
               </button>
@@ -298,20 +301,20 @@ export function Layout({
                   className={`hidden items-center gap-1 rounded-[4px] border px-1.5 py-0.5 text-[11px] font-semibold xl:inline-flex ${activeEnvMeta.badgeCls}`}
                 >
                   {envBanner.mode === 'prod' && <ShieldAlert className="h-3 w-3" />}
-                  <span>{activeEnvText}</span>
+                  <span className="max-w-20 truncate" title={activeEnvText}>{activeEnvText}</span>
                 </span>
               )}
             </div>
 
             <span className="hidden h-4 w-px bg-line md:block" />
 
-            {/* Mobile Compact Page Switcher Trigger (< 768px) */}
+            {/* Mobile Compact Page Switcher Trigger (< 1280px) */}
             <button
               type="button"
               onClick={() => setMobileNavOpen((v) => !v)}
               aria-label="打开导航菜单"
               aria-expanded={mobileNavOpen}
-              className="inline-flex h-8 items-center gap-1.5 rounded-[6px] border border-line bg-bench px-2.5 text-xs font-semibold text-ink transition-colors hover:border-line-strong md:hidden"
+              className="inline-flex h-8 items-center gap-1.5 rounded-[6px] border border-line bg-bench px-2.5 text-xs font-semibold text-ink transition-colors hover:border-line-strong xl:hidden"
             >
               {mobileNavOpen ? <X className="h-3.5 w-3.5 text-brand" /> : <Menu className="h-3.5 w-3.5 text-brand" />}
               <span>{activeNavMeta.label}</span>
@@ -319,7 +322,7 @@ export function Layout({
 
             <nav
               aria-label="主导航"
-              className="no-scrollbar hidden items-center gap-0.5 overflow-x-auto md:flex"
+              className="no-scrollbar hidden items-center gap-0.5 overflow-x-auto xl:flex"
             >
               {NAV_ITEMS.map((item, idx) => {
                 const Icon = item.icon;
@@ -327,9 +330,10 @@ export function Layout({
                 return (
                   <button
                     key={item.id}
+                    aria-current={active ? 'page' : undefined}
                     onClick={() => onTabChange(item.id)}
                     title={`${item.label} (Alt+${idx + 1})`}
-                    className={`relative flex h-14 shrink-0 items-center gap-1.5 px-3 text-[13px] whitespace-nowrap transition-colors duration-150 focus:outline-none focus-visible:bg-well ${
+                    className={`relative flex h-14 shrink-0 items-center gap-1.5 px-2 2xl:px-2.5 text-[13px] whitespace-nowrap transition-colors duration-150 focus:outline-none focus-visible:bg-well ${
                       active ? 'font-semibold text-ink' : 'font-medium text-ink-2 hover:text-ink'
                     }`}
                   >
@@ -359,7 +363,7 @@ export function Layout({
             {isLoadRunning && (
               <button
                 onClick={() => onTabChange('dashboard')}
-                className="hidden h-8 items-center gap-1.5 rounded-[6px] border border-ok/35 bg-ok/10 px-2.5 text-xs font-medium text-ok transition-colors hover:bg-ok/15 md:inline-flex"
+                className="hidden h-8 items-center gap-1.5 rounded-[6px] border border-ok/35 bg-ok/10 px-2.5 text-xs font-medium text-ok transition-colors hover:bg-ok/15 md:inline-flex xl:hidden"
               >
                 <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-ok" />
                 <span>压测运行中</span>
@@ -467,7 +471,7 @@ export function Layout({
                 <div
                   role="menu"
                   aria-label="主题风格列表"
-                  className="absolute right-0 z-50 mt-1.5 w-[352px] max-w-[calc(100vw-24px)] space-y-3 overflow-hidden rounded-[10px] border border-line-strong bg-panel p-3 shadow-2xl"
+                  className="absolute right-0 z-50 mt-1.5 w-[352px] max-w-[calc(100vw-24px)] space-y-3 max-h-[calc(100dvh-100px)] overflow-y-auto overscroll-contain rounded-[10px] border border-line-strong bg-panel p-3 shadow-2xl"
                 >
                   <div>
                     <div className="mb-2 flex items-center justify-between text-[11px] font-semibold text-ink-2">
@@ -592,6 +596,7 @@ export function Layout({
                     </div>
                     {envBanner.mode !== 'none' && (
                       <input
+                        aria-label="自定义环境标签"
                         value={envBanner.label}
                         onChange={(e) =>
                           onChangeEnvBanner?.({ mode: envBanner.mode, label: e.target.value })
@@ -615,7 +620,7 @@ export function Layout({
 
         {/* Mobile Expandable 7-Page Navigation Panel */}
         {mobileNavOpen && (
-          <div className="border-t border-line bg-panel px-4 py-3 shadow-lg md:hidden">
+          <div role="navigation" aria-label="折叠导航" className="max-h-[calc(100dvh-72px)] overflow-y-auto overscroll-contain border-t border-line bg-panel px-4 py-3 shadow-lg xl:hidden">
             <div className="grid grid-cols-2 gap-1.5">
               {NAV_ITEMS.map((item) => {
                 const Icon = item.icon;
@@ -623,6 +628,7 @@ export function Layout({
                 return (
                   <button
                     key={item.id}
+                    aria-current={active ? 'page' : undefined}
                     type="button"
                     onClick={() => {
                       onTabChange(item.id);

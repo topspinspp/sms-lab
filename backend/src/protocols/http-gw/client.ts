@@ -3,6 +3,8 @@ import https from 'node:https';
 import { parseUdh, type ChannelConfig } from '@sms-lab/shared';
 import { decodeSmsBody, SequenceGenerator } from '../codec-helper.js';
 import {
+  callbackListener,
+  messageKey,
   composeSrcId,
   normalizeDestPhone,
   WaiterQueue,
@@ -16,6 +18,7 @@ import {
 import { encodeHttpGwPacket, HTTP_GW_CMD } from './codec.js';
 
 interface CallbackListeners {
+  channelId: string;
   onReport?: (e: DeliveryReportEvent) => void;
   onDeliver?: (e: MoDeliverEvent) => void;
   onPacket?: (e: RawPacketEvent) => void;
@@ -23,6 +26,7 @@ interface CallbackListeners {
 
 class SharedHttpCallbackServer {
   private server: http.Server | null = null;
+  private starting: Promise<void> | null = null;
   private refCount = 0;
   private actualPort = 0;
   private readonly listeners = new Set<CallbackListeners>();
@@ -50,7 +54,17 @@ class SharedHttpCallbackServer {
   async retain(): Promise<void> {
     this.refCount++;
     if (this.server) return;
-    await new Promise<void>((resolve, reject) => {
+    this.starting ??= this.listen().finally(() => { this.starting = null; });
+    try {
+      await this.starting;
+    } catch (err) {
+      this.refCount--;
+      throw err;
+    }
+  }
+
+  private listen(): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
       const srv = http.createServer((req, res) => {
         const chunks: Buffer[] = [];
         req.on('data', (c: Buffer) => chunks.push(c));
@@ -60,6 +74,12 @@ class SharedHttpCallbackServer {
               string,
               unknown
             >;
+            const first = callbackListener(this.listeners, req.url ?? '/');
+            if (!first) {
+              res.writeHead(404);
+              res.end();
+              return;
+            }
             if (payload.type === 'mo') {
               const evt: MoDeliverEvent = {
                 protocol: 'http_gw',
@@ -72,7 +92,6 @@ class SharedHttpCallbackServer {
                 text: String(payload.content ?? ''),
                 rawPayload: Buffer.from(String(payload.content ?? ''), 'utf8'),
               };
-              const first = this.listeners.values().next().value;
               first?.onDeliver?.(evt);
               first?.onPacket?.({
                 protocol: 'http_gw',
@@ -100,12 +119,12 @@ class SharedHttpCallbackServer {
                 errCode: Number(payload.errCode ?? (stat === 'DELIVRD' ? 0 : 1)),
                 isDelivered: stat.toUpperCase() === 'DELIVRD',
               };
-              const owner = this.msgOwners.get(msgId);
+              const key = messageKey(first.channelId, msgId);
+              const owner = this.msgOwners.get(key);
               if (owner) {
-                this.msgOwners.delete(msgId);
+                this.msgOwners.delete(key);
                 owner(evt);
               } else {
-                const first = this.listeners.values().next().value;
                 first?.onReport?.(evt);
               }
             }
@@ -117,10 +136,7 @@ class SharedHttpCallbackServer {
           }
         });
       });
-      srv.once('error', (err) => {
-        this.refCount = Math.max(0, this.refCount - 1);
-        reject(err);
-      });
+      srv.once('error', reject);
       srv.listen(0, '127.0.0.1', () => {
         const addr = srv.address();
         this.actualPort = typeof addr === 'object' && addr ? addr.port : 0;
@@ -245,8 +261,9 @@ export class HttpGwClient implements ISmsClient {
       this.callbackUrl = this.config.httpCallbackUrl;
     } else {
       await sharedCallback.retain();
-      this.callbackUrl = sharedCallback.getUrl();
+      this.callbackUrl = sharedCallback.getUrl() + '?channel=' + encodeURIComponent(this.channelId);
       this.removeCb = sharedCallback.addListeners({
+        channelId: this.channelId,
         onReport: (e) => this.onReport?.({ ...e, channelId: this.channelId }),
         onDeliver: (e) => this.onDeliver?.({ ...e, channelId: this.channelId }),
         onPacket: (e) =>
@@ -358,7 +375,7 @@ export class HttpGwClient implements ISmsClient {
       const msgId = String(res.body.msgId ?? '');
       if (code === 0 && msgId && this.onReport) {
         const cb = this.onReport;
-        sharedCallback.registerOwner(msgId, (e) => cb({ ...e, channelId: this.channelId }));
+        sharedCallback.registerOwner(messageKey(this.channelId, msgId), (e) => cb({ ...e, channelId: this.channelId }));
       }
       this.emitPacket(
         'inbound',

@@ -1,3 +1,4 @@
+import { useConfirmAction } from './ConfirmAction.tsx';
 import { useEffect, useMemo, useState } from 'react';
 import type {
   CarrierKey,
@@ -35,7 +36,8 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { api, downloadAuthenticated } from '../api/client.ts';
+import { useDownload } from '../components/useDownload.ts';
+import { api } from '../api/client.ts';
 import { ProtocolBadge } from './StatusBadge.tsx';
 import {
   downsampleSeries,
@@ -348,6 +350,8 @@ export function StubMonitorPanel({
   const [longTermHistory, setLongTermHistory] = useState<StubTelemetryRollupPoint[]>([]);
   const [loadingLongTerm, setLoadingLongTerm] = useState(false);
   const [actionBusy, setActionBusy] = useState<string | null>(null);
+  const confirm = useConfirmAction();
+  const downloadAuthenticated = useDownload();
   const [actionFeedback, setActionFeedback] = useState<string | null>(null);
   const [collapsed, setCollapsed] = useState(false);
 
@@ -1786,7 +1790,12 @@ export function StubMonitorPanel({
                             <button
                               type="button"
                               disabled={actionBusy === `acc:${acc.account}`}
-                              onClick={() => handleAccountKick(acc.account, 'graceful')}
+                              onClick={() => confirm({
+                                title: '断开账号全部连接',
+                                detail: `将断开账号「${acc.account}」的所有活动连接。`,
+                                accept: '确认断开',
+                                run: () => handleAccountKick(acc.account, 'graceful'),
+                              })}
                               className="rounded border border-danger/35 bg-danger/10 px-2 py-0.5 text-[11px] font-medium text-danger hover:bg-danger/20 disabled:opacity-50"
                             >
                               踢断全部
@@ -1930,9 +1939,12 @@ export function StubMonitorPanel({
                                 type="button"
                                 title="发送 TCP FIN 优雅断开"
                                 disabled={actionBusy === `${s.sessionId}:graceful`}
-                                onClick={() =>
-                                  handleSessionKick(s.instanceId, s.sessionId, 'graceful')
-                                }
+                                onClick={() => confirm({
+                                  title: '断开会话',
+                                  detail: `将断开挡板「${s.instanceId}」的会话 ${s.sessionId}。`,
+                                  accept: '确认断开',
+                                  run: () => handleSessionKick(s.instanceId, s.sessionId, 'graceful'),
+                                })}
                                 className="rounded border border-line bg-bench px-1.5 py-0.5 text-[10px] font-medium text-ink-2 hover:border-danger hover:text-danger"
                               >
                                 踢断
@@ -1941,7 +1953,12 @@ export function StubMonitorPanel({
                                 type="button"
                                 title="发送 TCP RST 模拟链路闪断"
                                 disabled={actionBusy === `${s.sessionId}:rst`}
-                                onClick={() => handleSessionKick(s.instanceId, s.sessionId, 'rst')}
+                                onClick={() => confirm({
+                                  title: '模拟 TCP 闪断',
+                                  detail: `将断开挡板「${s.instanceId}」的会话 ${s.sessionId}。`,
+                                  accept: '确认断开',
+                                  run: () => handleSessionKick(s.instanceId, s.sessionId, 'rst'),
+                                })}
                                 className="inline-flex items-center gap-0.5 rounded border border-danger/35 bg-danger/10 px-1.5 py-0.5 text-[10px] font-medium text-danger hover:bg-danger/20"
                               >
                                 <ZapOff className="h-3 w-3" />

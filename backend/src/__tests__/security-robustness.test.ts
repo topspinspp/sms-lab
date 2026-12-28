@@ -102,9 +102,9 @@ describe('Security, Concurrency & Robustness Verification', () => {
     assert.equal(snap.sla?.passed, true);
 
     metrics.recordSubmitSuccess(ch.id, 'cmpp2', 'batch-msg-1', 10, true, 3);
-    assert.equal(metrics.getPendingReportCount(), 1);
+    assert.equal(metrics.getPendingReportCount(), 3);
     metrics.recordReport('cmpp2', ch.id, 'batch-msg-1', true, 'DELIVRD', '13800130001');
-    assert.equal(metrics.getPendingReportCount(), 1);
+    assert.equal(metrics.getPendingReportCount(), 2);
     metrics.recordReport('cmpp2', ch.id, 'batch-msg-1', true, 'DELIVRD', '13800130002');
     assert.equal(metrics.getPendingReportCount(), 1);
     metrics.recordReport('cmpp2', ch.id, 'batch-msg-1', true, 'DELIVRD', '13800130003');

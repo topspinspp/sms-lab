@@ -125,6 +125,7 @@ test.describe.serial('SMS-Lab Full-Stack UI E2E Smoke Suite', () => {
     await expect(tempRow.locator('.text-ok')).toBeVisible({ timeout: 15_000 });
 
     await tempRow.locator('button[title="删除通道"]').click();
+    await page.getByRole('alertdialog').getByRole('button', { name: '确认删除' }).click();
     await expect(tempRow).toHaveCount(0);
 
     expect(pageErrors).toEqual([]);
@@ -235,22 +236,26 @@ test.describe.serial('SMS-Lab Full-Stack UI E2E Smoke Suite', () => {
     await expect(page.getByText('协议字段解码树')).toBeVisible();
     await expect(page.getByText('原始字节转储 (16 Bytes / Row)')).toBeVisible();
 
-    // Verify JSON & TXT export endpoints
-    const jsonHref = await page.locator('a[download]', { hasText: 'json' }).getAttribute('href');
-    const txtHref = await page.locator('a[download]', { hasText: 'txt' }).getAttribute('href');
-    expect(jsonHref).toBeTruthy();
-    expect(txtHref).toBeTruthy();
-
-    const jsonRes = await page.request.get(jsonHref!);
-    expect(jsonRes.status()).toBe(200);
-    const exportedJson = await jsonRes.json();
-    expect(Array.isArray(exportedJson)).toBe(true);
-    expect(exportedJson.length).toBeGreaterThan(0);
-
-    const txtRes = await page.request.get(txtHref!);
-    expect(txtRes.status()).toBe(200);
-    const exportedTxt = await txtRes.text();
-    expect(exportedTxt).toContain('SUBMIT');
+    // Exercise both confirmations and verify the downloaded, filtered content.
+    for (const format of ['json', 'txt']) {
+      await page.getByRole('button', { name: new RegExp('^' + format + '$', 'i') }).click();
+      const prompt = page.getByRole('alertdialog', { name: '导出原始抓包' });
+      await expect(prompt).toContainText('鉴权凭据');
+      const response = page.waitForResponse((r) => r.url().includes('/api/packets/export?'));
+      const download = page.waitForEvent('download');
+      await prompt.getByRole('button', { name: '确认导出' }).click();
+      const res = await response;
+      expect(res.status()).toBe(200);
+      expect(new URL(res.url()).searchParams.get('q')).toBe('SUBMIT');
+      expect((await download).suggestedFilename()).toBe('sms-lab-packets.' + format);
+      if (format === 'json') {
+        const frames = await res.json();
+        expect(Array.isArray(frames)).toBe(true);
+        expect(frames.length).toBeGreaterThan(0);
+      } else {
+        expect(await res.text()).toContain('SUBMIT');
+      }
+    }
 
     expect(pageErrors).toEqual([]);
   });
@@ -306,6 +311,13 @@ test.describe.serial('SMS-Lab Full-Stack UI E2E Smoke Suite', () => {
       }
     }
 
+    const remove = page.locator('aside button[title="删除报告"]').first();
+    await remove.click();
+    const prompt = page.getByRole('alertdialog', { name: '删除压测报告' });
+    await expect(prompt).toContainText('永久删除');
+    await prompt.getByRole('button', { name: '取消' }).click();
+    await expect(remove).toBeVisible();
+
     // One-click rerun prefill should switch to LoadTest tab with channel already selected
     await page.getByRole('button', { name: '以此配置复压' }).click();
     await expect(page.getByRole('heading', { name: '选择压测目标通道' })).toBeVisible();
@@ -330,6 +342,7 @@ test.describe.serial('SMS-Lab Full-Stack UI E2E Smoke Suite', () => {
     const ruleRow = page.locator('tbody tr', { hasText: '13800001* 流控拒收' });
     await expect(ruleRow).toBeVisible();
     await ruleRow.locator('button[title="删除规则"]').click();
+    await page.getByRole('alertdialog').getByRole('button', { name: '确认删除' }).click();
     await expect(ruleRow).toHaveCount(0);
 
     // SP Account tab: verify pre-seeded builtin account, create, verify, delete
@@ -342,6 +355,7 @@ test.describe.serial('SMS-Lab Full-Stack UI E2E Smoke Suite', () => {
     const accRow = page.locator('tbody tr', { hasText: 'e2e_sp_01' });
     await expect(accRow).toBeVisible();
     await accRow.locator('button[title="删除 SP 账号"]').click();
+    await page.getByRole('alertdialog').getByRole('button', { name: '确认删除' }).click();
     await expect(accRow).toHaveCount(0);
 
     // Return to instances tab & verify StubMonitorPanel (Global + Per-Carrier scopes)

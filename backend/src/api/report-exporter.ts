@@ -6,7 +6,9 @@ export interface RunDetailExport {
 }
 
 export function exportRunAsJson(detail: RunDetailExport): string {
-  return JSON.stringify(detail, null, 2);
+  // Webhook paths and query parameters often include credentials.
+  const { run } = detail;
+  return JSON.stringify({ ...detail, run: { ...run, config: { ...run.config, webhookUrl: undefined } } }, null, 2);
 }
 
 function escapeCsv(val: unknown): string {

@@ -1,4 +1,5 @@
 import type { CapturedPacket, PacketField } from '@sms-lab/shared';
+import { useReveal } from './SecretField.tsx';
 import { Copy, Maximize2, Minimize2 } from 'lucide-react';
 import { ProtocolBadge } from './StatusBadge.tsx';
 import { useToast } from './Toast.tsx';
@@ -64,6 +65,11 @@ function FieldTreeRows({
   );
 }
 
+// HTTP packets may include authentication headers or tokens, even outside login.
+export function hasCredentials(packet: CapturedPacket) {
+  return /^http/i.test(packet.protocol) || /(?:^|_)(?:BIND|CONNECT|LOGIN|AUTH)(?:_|$)/i.test(packet.commandName);
+}
+
 export function PacketInspectorPanel({
   packet,
   expanded = false,
@@ -74,6 +80,7 @@ export function PacketInspectorPanel({
   onToggleExpand?: () => void;
 }) {
   const { pushToast } = useToast();
+  const { visible, setVisible } = useReveal(packet?.id);
 
   if (!packet) {
     return (
@@ -86,7 +93,9 @@ export function PacketInspectorPanel({
     );
   }
 
-  const hexLines = formatHexLines(packet.rawHex);
+  const sensitive = hasCredentials(packet);
+  const masked = sensitive && !visible;
+  const hexLines = masked ? [] : formatHexLines(packet.rawHex);
 
   const handleCopyHex = async () => {
     try {
@@ -114,7 +123,14 @@ export function PacketInspectorPanel({
             {packet.source === 'client' ? '客户端' : 'Mock网关'}{' '}
             {packet.direction === 'outbound' ? '发送' : '接收'}
           </span>
+          {sensitive && (
+            <button type="button" className="rounded border border-scope-line px-2 py-1 text-scope-sky"
+              aria-pressed={visible} onClick={() => setVisible(!visible)}>
+              {visible ? '隐藏报文' : '显示敏感报文'}
+            </button>
+          )}
           <button
+            disabled={masked}
             onClick={handleCopyHex}
             className="inline-flex h-7 items-center gap-1 rounded-[4px] border border-scope-line bg-scope px-2 text-[11px] text-scope-ink-2 transition-colors hover:border-scope-sky hover:text-scope-ink"
           >
@@ -145,7 +161,7 @@ export function PacketInspectorPanel({
 
       <div className="scope-scroll flex-1 space-y-5 overflow-y-auto p-4">
         <div className="rounded-[4px] border border-scope-line bg-scope-bar px-3 py-2 text-xs text-scope-ink-2">
-          {packet.summary}
+          {masked ? '报文可能包含鉴权凭据，已隐藏字段和原始字节。手动显示后 15 秒自动隐藏。' : packet.summary}
         </div>
 
         {/* Field Tree */}
@@ -164,7 +180,7 @@ export function PacketInspectorPanel({
                 </tr>
               </thead>
               <tbody>
-                {packet.fields.map((f, idx) => (
+                {!masked && packet.fields.map((f, idx) => (
                   <FieldTreeRows key={`${f.name}-${idx}`} field={f} />
                 ))}
               </tbody>

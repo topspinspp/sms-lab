@@ -9,6 +9,14 @@ export function getStagesTotalDurationSec(stages?: LoadStage[]): number {
   return total;
 }
 
+export function getRunLimits(config: LoadTestConfig): { maxDurationMs: number; targetTotalMsgs: number } {
+  if (config.loadMode === 'fixed_count') {
+    return { maxDurationMs: Infinity, targetTotalMsgs: config.totalMessages };
+  }
+  const stagesSec = config.loadMode === 'stages' ? getStagesTotalDurationSec(config.stages) : 0;
+  return { maxDurationMs: Math.max(1, stagesSec || config.durationSec || 30) * 1000, targetTotalMsgs: Infinity };
+}
+
 export class DynamicRateLimiter {
   private readonly config: LoadTestConfig;
   private overrideQps: number | null = null;
@@ -17,6 +25,11 @@ export class DynamicRateLimiter {
 
   constructor(config: LoadTestConfig) {
     this.config = config;
+    this.reset();
+  }
+
+  reset(): void {
+    this.lastRefillMs = performance.now();
     // Start with small initial burst capacity (50ms worth) so QPS ramps smoothly
     this.tokens = Math.max(1, Math.min(20, this.getTargetQps(0) * 0.05));
   }

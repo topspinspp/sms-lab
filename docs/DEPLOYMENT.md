@@ -1,10 +1,23 @@
-# SMS-Lab 部署文档 (`v1.4.2`)
+# SMS-Lab 部署文档 (`v1.5.3`)
 
 本文档说明如何在 **离线发布包**、**Windows 服务器**、**Linux (systemd / RHEL 7/8/9)**、**Nginx 反向代理** 以及 **Docker 容器** 环境中构建与部署 SMS-Lab（包含 **全功能多核并行压测模式** 与 **纯运营商挡板 / 多核 Worker 隔离模式**），并给出对接真实三大运营商网关时的网络与防火墙配置规范。
 
-> 若您正在从 `v1.0.0` ~ `v1.4.1` 升级至 `v1.4.2`，请先阅读 [升级指南 (UPGRADE.md)](UPGRADE.md)。
+> 若您正在从 `v1.0.0` ~ `v1.5.2` 升级至 `v1.5.3`，请先阅读 [升级指南 (UPGRADE.md)](UPGRADE.md)。
 
 ---
+
+## 选择交付方式
+
+| 目标 | 选择 | 先确认 |
+|---|---|---|
+| 内网 Linux 服务器 | TAR.GZ 离线包，单机脚本或 systemd | Node.js、运行账号、数据目录写权限、开放范围 |
+| Windows 单机 | ZIP 离线包，PowerShell 或批处理 | Node.js、空闲端口、数据库路径和校验值 |
+| 源码或容器 | Git 标签 `v1.5.3` | 使用对应锁文件，容器将 `/app/backend/data` 挂到持久卷 |
+| 已有服务 | [升级与回滚](UPGRADE.md) | 先做一致性备份，不覆盖运行目录 |
+
+封版环境为 Node.js 24.3.0。先执行 `node -v` 和 `node -e "require('node:sqlite')"`。SQLite 实验性提示不等同于加载失败。离线包已含前端及运行依赖，解压后直接启动，勿在其中执行 `npm ci`。本次离线验收在 Windows 完成，其他环境需执行第 9 节。
+
+控制台监听所有网卡。`SMS_LAB_MOCK_HOST` 仅控制挡板，不能限制控制台访问。部署前先设置网络访问范围，通过服务环境注入管理口令。口令留空时，能访问控制台的客户端可直接操作。禁止将密钥写入 Git、共享截图或命令历史。
 
 ## 目录
 
@@ -43,6 +56,9 @@
 | **`8801`** | TCP | `0.0.0.0` | 内置 **中国联通 SGIP 1.2** 运营商挡板（SMG，反向回执默认 `auto` 自动回连客户端来源 IP） |
 | **`8802`** | TCP | 按通道配置 | 压测端 **SGIP 1.2 回调服务器**（按通道配置动态启停，接收 `SGIP_REPORT` / `SGIP_DELIVER`） |
 | **`8890`** | TCP | `0.0.0.0` | 内置 **中国电信 SMGP 3.0** 运营商挡板（SMGW） |
+| `2775` / `8088` | TCP / HTTP | 按实例 | 可选 SMPP 3.4 与 HTTP GW 挡板 |
+| `8089` | HTTP | 自测套件创建时默认 0.0.0.0 | HTTP V3 挡板，按需创建 |
+| `9090` | HTTP | 按接收器配置 | V3 常驻回调接收器默认端口，启动后以界面为准 |
 | `5173` | HTTP | `localhost` | 仅 `npm run dev` 开发模式下 Vite 前端热更新端口 |
 
 > **安全提示**：自 `v1.1.0` 起，内置四大协议端口默认绑定 `0.0.0.0` 以便局域网/测试网内其他压测客户端（JMeter / Java / Go SDK）开箱直连。请务必在防火墙限制仅允许内网测试网段访问，或在控制台开启 **「严格鉴权模式」+ SP IP 白名单**；若只需本机回环压测，设置 `SMS_LAB_MOCK_HOST=127.0.0.1` 或在「运营商挡板」页点击「切回本机」即可。
@@ -71,55 +87,56 @@
 ### 3.1 打包生成发布包（在构建机执行）
 
 ```bash
-# 全量构建 + 运行全量后端测试 + 生成 release/sms-lab-v1.4.2.tar.gz、.zip 及 SHA256SUMS.txt
+npm ci
+npx playwright install chromium
+# 全量构建、后端和浏览器测试、双包解压启动检查。生成 release/sms-lab-ant-edition-v1.5.3.tar.gz、.zip 及 SHA256SUMS.txt
 npm run release
 ```
 
 ### 3.2 Linux 离线解压启动（后台守护 & systemd 服务）
 
-`start.sh` 在 SSH / 交互终端下**默认以脱离控制终端的后台守护模式启动**（`nohup` + `detached/setsid` + 忽略 `SIGHUP` + 标准流重定向至 `logs/sms-lab.log` + PID 写入 `run/sms-lab.pid` + 启动健康探活），**关闭 SSH 客户端窗口后服务持续运行不中断**；在 `systemd` / Docker 环境或显式传入 `--foreground` (`-f`) 时自动切换为前台 `exec` 模式。
+Linux 交互终端中，默认以独立后台进程启动并记录 PID 与日志。在 systemd 或容器中通常以前台模式运行，调试时可显式传入 --foreground。
 
 ```bash
 # 1. 校验压缩包 SHA-256
-sha256sum -c SHA256SUMS.txt
+grep -F '  sms-lab-ant-edition-v1.5.3.tar.gz' SHA256SUMS.txt | sha256sum -c - || exit 1
 
 # 2. 解压至部署目录并授予脚本可执行权限
-tar -xzf sms-lab-v1.4.2.tar.gz -C /opt
-cd /opt/sms-lab-v1.4.2
+tar -xzf sms-lab-ant-edition-v1.5.3.tar.gz -C /opt
+cd /opt/sms-lab-ant-edition-v1.5.3
 chmod +x start.sh start-high-perf.sh stop.sh restart.sh status.sh install-service.sh
 
-# 3. 后台守护启动（关闭 SSH 会话服务不会停掉；默认开启 SMS_LAB_STUB_WORKERS=1）
-PORT=3100 ./start.sh
-# 或使用高性能入口 / 纯挡板模式 / 显式前台调试
-PORT=3100 ./start-high-perf.sh
-./start.sh --stub-only
-./start.sh --foreground
-
-# 4. 日常运维管理
-./status.sh          # 查看 PID、端口、健康状态与日志路径
-./restart.sh         # 优雅停机后重新拉起
-./stop.sh            # 发送 SIGTERM 优雅停机（自动归档挡板数据并刷盘 SQLite WAL）
-tail -f logs/sms-lab.log
+# 3. 在服务账号可写目录中启动。此示例仅对本机开放内置挡板
+export SMS_LAB_MOCK_HOST=127.0.0.1
+export SMS_LAB_DB_PATH=/var/lib/sms-lab/sms-lab.db
+: "${SMS_LAB_AUTH_TOKEN:?请先通过服务环境注入管理口令}"
+./start.sh
+./status.sh
+tail -n 50 logs/sms-lab.log
 ```
 
-> **生产服务器强烈推荐（免疫 `systemd-logind` `KillUserProcesses=yes` 与开机自启）**：
-> 若线上 Linux 主机在 `/etc/systemd/logind.conf` 中启用了 `KillUserProcesses=yes`，退出 SSH 时 `systemd-logind` 可能会清理该用户会话下的所有后台进程。离线包内置了一键系统服务安装脚本，直接注册为标准 `systemd` 服务即可彻底免疫并实现开机自启与崩溃自动拉起：
-> ```bash
-> sudo PORT=3100 ./install-service.sh
-> # 查看状态与日志
-> sudo systemctl status sms-lab
-> sudo journalctl -u sms-lab -f
-> # 如需卸载服务
-> sudo ./install-service.sh --uninstall
-> ```
+提前为运行账号准备 `/var/lib/sms-lab`，并保证安装目录中的 `logs` 和 `run` 可写。`./stop.sh` 停机，`./restart.sh` 重启。重启前重新载入原环境，避免切换端口、数据库或丢失鉴权。前台调试使用 `./start.sh --foreground`。纯挡板模式可用 `./start.sh --stub-only`，各模式只选一个启动。
+
+**systemd 托管**。生产服务建议采用第 5 节的独立账号和环境文件，将 WorkingDirectory 及 ExecStart 换成上面的实际解压路径。也可使用包内 `install-service.sh`，该脚本会注册并启动服务，读取 RUN_USER、RUN_GROUP、PORT、SMS_LAB_DB_PATH、SMS_LAB_MOCK_HOST 等环境变量。请确认 sudo 传入的环境。管理口令传给该脚本后会写入服务单元，优先采用独立受限环境文件。切换前停止已有的独立进程。使用 `systemctl status sms-lab`、`journalctl -u sms-lab -n 100` 检查。卸载脚本为 `sudo ./install-service.sh --uninstall`。
 
 ### 3.3 Windows 离线解压启动
 
-1. 验证哈希：`Get-FileHash sms-lab-v1.4.2.zip -Algorithm SHA256` 并对照 `SHA256SUMS.txt`。
-2. 解压 `sms-lab-v1.4.2.zip` 至如 `C:\opt\sms-lab-v1.4.2\`。
-3. 双击 **`start.bat`**，或在 PowerShell 中运行 **`.\start.ps1`**（支持透传参数如 `.\start.ps1 --stub-only` 或 `--no-stub-workers`）即可在 `http://127.0.0.1:3100` 启动服务。
+在包含 ZIP 和校验清单的目录打开 PowerShell，使用已注入口令的服务环境。首次安装在独立目录下操作，升级时参阅升级手册。
 
----
+```powershell
+$pkg = 'sms-lab-ant-edition-v1.5.3'
+$zip = "$pkg.zip"
+$entry = Get-Content -LiteralPath .\SHA256SUMS.txt | Where-Object { $_.EndsWith("  $zip") }
+if (-not $entry -or (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne ($entry -split '\s+')[0]) { throw '校验失败' }
+if (-not $env:SMS_LAB_AUTH_TOKEN) { throw '请先注入服务口令' }
+Expand-Archive -LiteralPath $zip -DestinationPath C:\opt
+Set-Location "C:\opt\$pkg"
+$env:SMS_LAB_MOCK_HOST = '127.0.0.1'
+$env:SMS_LAB_DB_PATH = 'C:\ProgramData\SMS-Lab\sms-lab.db'
+.\start.bat
+```
+
+确保服务账号可以写数据目录。也可以执行 `.\start.ps1`。启动后保持窗口打开，另开窗口执行 `Invoke-RestMethod http://127.0.0.1:3100/api/health`，按 Ctrl+C 停机。需要常驻时参阅 4.3。
 
 ## 4. 方案二：Windows 服务器源码部署
 
@@ -127,9 +144,9 @@ tail -f logs/sms-lab.log
 
 ```powershell
 cd C:\opt\sms-lab
-npm install
-npm test
+npm ci
 npm run build
+npm test
 $env:PORT = "3100"
 npm start
 ```
@@ -138,7 +155,7 @@ npm start
 
 ```powershell
 # 放行 Web 控制台端口（建议限定内网网段）
-New-NetFirewallRule -DisplayName "SMS-Lab Web Console" -Direction Inbound -Protocol TCP -LocalPort 3100 -Action Allow
+New-NetFirewallRule -DisplayName "SMS-Lab Web Console" -Direction Inbound -Protocol TCP -LocalPort 3100 -RemoteAddress <管理网段CIDR> -Action Allow
 
 # 对接外部真实联通网关时，放行 SGIP 回调端口并限定源 IP
 New-NetFirewallRule -DisplayName "SMS-Lab SGIP Callback" -Direction Inbound -Protocol TCP -LocalPort 8802 -RemoteAddress <联通网关IP> -Action Allow
@@ -172,7 +189,7 @@ sudo mkdir -p /opt/sms-lab/backend/data
 sudo chown -R smslab:smslab /opt/sms-lab
 ```
 
-创建 `/etc/systemd/system/sms-lab.service`：
+执行 `sudo install -d -o smslab -g smslab -m 0750 /var/lib/sms-lab`。使用受限管理工具创建仅 root 可读的 `/etc/sms-lab.env`，写入非空的 `SMS_LAB_AUTH_TOKEN` 环境赋值。用 `command -v node` 确认实际 Node 路径。创建 `/etc/systemd/system/sms-lab.service`：
 
 ```ini
 [Unit]
@@ -186,7 +203,9 @@ Group=smslab
 WorkingDirectory=/opt/sms-lab
 Environment=NODE_ENV=production
 Environment=PORT=3100
-Environment=SMS_LAB_DB_PATH=/opt/sms-lab/backend/data/sms-lab.db
+Environment=SMS_LAB_DB_PATH=/var/lib/sms-lab/sms-lab.db
+Environment=SMS_LAB_MOCK_HOST=127.0.0.1
+EnvironmentFile=/etc/sms-lab.env
 ExecStart=/usr/bin/node /opt/sms-lab/backend/dist/index.js
 Restart=always
 RestartSec=3
@@ -225,12 +244,10 @@ server {
     ssl_certificate     /etc/nginx/ssl/sms-lab.crt;
     ssl_certificate_key /etc/nginx/ssl/sms-lab.key;
 
-    # 建议限制管理网段或开启 Basic Auth
+    # 按现场管理网段配置允许列表。应用 Bearer 口令与 Basic Auth 共用 Authorization 头，不应叠加。
     # allow 10.0.0.0/8;
     # allow 192.168.0.0/16;
     # deny all;
-    # auth_basic "SMS-Lab Restricted";
-    # auth_basic_user_file /etc/nginx/.htpasswd;
 
     client_max_body_size 5m;
 
@@ -241,6 +258,7 @@ server {
         proxy_set_header Connection $connection_upgrade;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
+        access_log off;  # WebSocket URL 可能包含访问令牌，若需审计请另设不记录查询串的格式
         proxy_read_timeout 3600s;
         proxy_send_timeout 3600s;
     }
@@ -250,7 +268,7 @@ server {
         proxy_http_version 1.1;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Forwarded-Proto $scheme;
     }
 }
@@ -262,9 +280,12 @@ server {
 
 ## 7. 方案五：Docker 与 Docker Compose 容器部署
 
-项目根目录已内置生产就绪的 [Dockerfile](../Dockerfile)、[docker-compose.yml](../docker-compose.yml) 与 [.dockerignore](../.dockerignore)，镜像已包含多阶段编译、生产精简依赖、`/api/health` 健康检查探针，并默认暴露 `3100`（控制台）及 `7890 / 7891 / 8801 / 8802 / 8890`（四大运营商协议挡板端口，`SMS_LAB_MOCK_HOST=0.0.0.0`）。
+Git 源码根目录提供 `Dockerfile`、`docker-compose.yml` 与 `.dockerignore`，镜像已包含多阶段编译、生产精简依赖、`/api/health` 健康检查探针，并默认暴露 `3100`（控制台）及 `7890 / 7891 / 8801 / 8802 / 8890`（四大运营商协议挡板端口，`SMS_LAB_MOCK_HOST=0.0.0.0`）。
 
 ```bash
+# 先在 compose 的 environment 下添加 SMS_LAB_AUTH_TOKEN: "${SMS_LAB_AUTH_TOKEN:?required}"
+# 按需把端口绑定改为 127.0.0.1:3100:3100 等，检查可选 V3 端口映射
+docker compose config --quiet
 # 1. 构建并后台启动容器（SQLite 数据持久化至宿主机 ./data 目录）
 docker compose up -d --build
 
@@ -304,24 +325,15 @@ node backend/dist/index.js --stub-only --stub-workers
 ```bash
 # 1. 健康探针与版本核验
 curl -s http://127.0.0.1:3100/api/health
-# 预期返回: {"ok":true,"version":"1.4.2","mode":"full",...,"mockGateways":[{"id":"mock-cmpp2","protocol":"cmpp2","running":true,"host":"0.0.0.0","port":7890},...]}
+# 预期返回: {"ok":true,"version":"1.5.3","mode":"full",...,"mockGateways":[{"id":"mock-cmpp2","protocol":"cmpp2","running":true,"host":"0.0.0.0","port":7890},...]}
 
-# 2. 验证挡板监控遥测与 Prometheus 指标端点
-curl -sf http://127.0.0.1:3100/api/stub/telemetry | head -c 240
-curl -sf http://127.0.0.1:3100/metrics | grep sms_lab_stub_ | head -n 10
-
-# 3. 验证前端静态页面加载
-curl -I http://127.0.0.1:3100/
-
-# 4. 验证编解码预览与商业计费条数计算
-curl -s -X POST http://127.0.0.1:3100/api/codec/preview \
-  -H "Content-Type: application/json" \
-  -d '{"content":"部署自检👨‍👩‍👧‍👦𠮷","encodingMode":"auto","udhMode":"6byte"}'
+# 2. 使用与服务端相同的管理口令，在受控终端检查接口
+curl -fsS -H "Authorization: Bearer $SMS_LAB_AUTH_TOKEN" http://127.0.0.1:3100/api/stub/telemetry | head -c 240
+curl -fsS -H "Authorization: Bearer $SMS_LAB_AUTH_TOKEN" http://127.0.0.1:3100/metrics | grep sms_lab_stub_ | head
+curl -fsSI http://127.0.0.1:3100/
 ```
 
-最后打开浏览器访问控制台，进入 **「场景实验室」**，对内置 4 个通道逐一点击 **「一键全场景合规验收」**，确认全场景模板均返回 `PASS`，即表示平台可正式投入使用。
-
----
+确认实际模式、各挡板 host/port、控制台在线状态和页面静态资源。在启用管理口令的环境中，无口令访问 `/api/channels` 应返回 401。先排除已改指向的内置通道，再对一个已核实回环目标单发测试，核对提交、送达和重组。导入旧库时同时核对通道、账号、方案、历史报告和留存策略。任何目标不明时暂停实发。
 
 ## 10. Linux RHEL 7 / 8 / 9 兼容性与 30,000+ PDU/s 高并发部署指南
 
@@ -331,7 +343,7 @@ SMS-Lab 后端仅依赖纯 JavaScript 运行时依赖（`express` / `ws` / `zod`
 
 | 操作系统 | 系统 `glibc` | 推荐运行方式 | 注意事项 |
 | :--- | :--- | :--- | :--- |
-| **RHEL 9 / Rocky 9 / Alma 9** | `glibc 2.34` | 直接运行官方 Node.js 22.13+ / 24+ 或 Podman/Docker | 原生完美支持 `start-high-perf.sh` 与离线压缩包 |
+| **RHEL 9 / Rocky 9 / Alma 9** | `glibc 2.34` | 直接运行官方 Node.js 22.13+ / 24+ 或 Podman/Docker | 部署后验证 `start-high-perf.sh` 与离线压缩包 |
 | **RHEL 8 / Rocky 8 / CentOS Stream 8** | `glibc 2.28` | 直接运行官方 Node.js 22.13+ / 24+ 或 Podman/Docker | 满足官方 Node.js 22+/24+ 最低 `glibc 2.28` 要求 |
 | **RHEL 7 / CentOS 7** | `glibc 2.17` | **首选 Docker 容器 (`--network host`)**；无容器环境使用 Node 22 `linux-x64-glibc-217` 社区构建 | 官方 Node 22+ 二进制会报 `GLIBC_2.28 not found`；Docker 镜像内自带独立 glibc，可直接在 RHEL 7 (Kernel 3.10+) 无痛运行 |
 
@@ -347,19 +359,17 @@ SMS-Lab 后端仅依赖纯 JavaScript 运行时依赖（`express` / `ws` / `zod`
 > ```
 > **RHEL 7 非容器宿主机方案**：从 `https://unofficial-builds.nodejs.org/download/release/` 下载 `node-v22.x.x-linux-x64-glibc-217.tar.xz` 解压加入 `PATH`，即可直接执行 `./start-high-perf.sh`。
 
-### 10.2 RHEL 7 / 8 / 9 防火墙 (`firewalld`) 与 SELinux
+### 10.2 RHEL 防火墙与 SELinux
+
+先检查活动区域和现行策略，仅允许管理网段访问控制台，挡板及回调只允许已授权测试来源。无需跨机访问时维持本机绑定。以下命令只读取当前配置。
 
 ```bash
-# 1. 放行控制台与四大运营商协议端口（含 SGIP 反向回调端口 8802）
-sudo firewall-cmd --permanent --add-port=3100/tcp
-sudo firewall-cmd --permanent --add-port=7890-7891/tcp
-sudo firewall-cmd --permanent --add-port=8801-8802/tcp
-sudo firewall-cmd --permanent --add-port=8890/tcp
-sudo firewall-cmd --reload
-
-# 2. 若通过 Nginx 反向代理且启用了 SELinux Enforcing，放行 httpd 转发本地端口
-sudo setsebool -P httpd_can_network_connect 1
+sudo firewall-cmd --get-active-zones
+sudo firewall-cmd --list-all
+getenforce
 ```
+
+反代失败时检查 SELinux 拒绝记录和代理日志，按现场策略授予所需转发权限。勿通过关闭全部访问控制排障。
 
 ### 10.3 30,000+ PDU/s 系统内核与 `systemd` 调优
 
@@ -381,4 +391,4 @@ LimitNOFILE=65535
 Environment=SMS_LAB_STUB_WORKERS=1
 ```
 
-在 Web 控制台 **「压测编排」** 中开启 **「关闭抓包 (高速)」**（或按比例抽样 `1/1000`），将 **「发压多核并行引擎」** 设为 `自动` 或 `4~8 核并行 Worker`，每通道连接数设为 `4~8`、滑动窗口设为 `256~512`，同时在 **「运营商挡板」** 开启 **「一键高速挡板模式」** 并将模拟延迟设为 `0ms`，即可稳定冲击 **30,000+ PDU/s**。
+在 Web 控制台 **「压测编排」** 中开启 **「关闭抓包 (高速)」**（或按比例抽样 `1/1000`），将 **「发压多核并行引擎」** 设为 `自动` 或 `4~8 核并行 Worker`，每通道连接数设为 `4~8`、滑动窗口设为 `256~512`，同时在 **「运营商挡板」** 开启 **「一键高速挡板模式」** 并将模拟延迟设为 `0ms`，再分档记录实际吞吐和延迟。**30,000 PDU/s 是压测目标，实际容量取决于硬件、回执与报文长度**。

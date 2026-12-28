@@ -102,7 +102,7 @@ describe('P0: Channel Enable/Disable Live Release, 200-Connection Pool & DB Migr
           connectionsPerChannel: badPool,
           durationSec: 2,
           targetQps: 10,
-          scenarios: [{ templateId: 'tpl-verify-code', weight: 1 }],
+          scenarios: [{ templateId: 'tpl-normal-otp', weight: 1 }],
         }),
       });
       assert.equal(startRes.status, 400, `Expected 400 for connectionsPerChannel=${badPool}`);
@@ -162,7 +162,7 @@ describe('P0: Channel Enable/Disable Live Release, 200-Connection Pool & DB Migr
         durationSec: 2,
         targetQps: 10,
         connectionsPerChannel: 1,
-        scenarios: [{ templateId: 'tpl-verify-code', weight: 1 }],
+        scenarios: [{ templateId: 'tpl-normal-otp', weight: 1 }],
       }),
     });
     assert.equal(loadRes.status, 400);
@@ -198,7 +198,7 @@ describe('P0: Channel Enable/Disable Live Release, 200-Connection Pool & DB Migr
         loadWorkers: 1,
         enableReportTracking: true,
         drainTimeoutSec: 1,
-        scenarios: [{ templateId: 'tpl-verify-code', weight: 1 }],
+        scenarios: [{ templateId: 'tpl-normal-otp', weight: 1 }],
       }),
     });
     assert.equal(startRes.status, 201);
@@ -291,7 +291,7 @@ describe('P0: Channel Enable/Disable Live Release, 200-Connection Pool & DB Migr
         packetCaptureMode: 'off',
         enableReportTracking: false,
         drainTimeoutSec: 0,
-        scenarios: [{ templateId: 'tpl-verify-code', weight: 1 }],
+        scenarios: [{ templateId: 'tpl-normal-otp', weight: 1 }],
       }),
     });
     assert.equal(startRes.status, 201);
@@ -374,7 +374,7 @@ describe('P0: Channel Enable/Disable Live Release, 200-Connection Pool & DB Migr
           packetCaptureMode: 'off',
           enableReportTracking: false,
           drainTimeoutSec: 0,
-          scenarios: [{ templateId: 'tpl-verify-code', weight: 1 }],
+          scenarios: [{ templateId: 'tpl-normal-otp', weight: 1 }],
         }),
       });
       assert.equal(startRes.status, 201);

@@ -37,6 +37,13 @@ function sha256File(filePath) {
 }
 
 function main() {
+  if (!/^\d+\.\d+\.\d+$/.test(version) || path.dirname(stageDir) !== releaseDir) {
+    throw new Error('Expected a numeric release version');
+  }
+  for (const name of ['backend', 'frontend', 'shared']) {
+    const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, name, 'package.json'), 'utf8'));
+    if (pkg.version !== version) throw new Error('Version mismatch: ' + name);
+  }
   for (const required of ['shared/dist/index.js', 'backend/dist/index.js', 'frontend/dist/index.html']) {
     if (!fs.existsSync(path.join(rootDir, required))) {
       throw new Error(`Missing build artifact "${required}". Run "npm run build" first.`);
@@ -130,7 +137,9 @@ function main() {
     }
   }
   if (fs.existsSync(path.join(rootDir, 'docs'))) {
-    copyTreeFiltered(path.join(rootDir, 'docs'), path.join(stageDir, 'docs'));
+    // Keep historical manuals in Git, but ship only this release's edition.
+    copyTreeFiltered(path.join(rootDir, 'docs'), path.join(stageDir, 'docs'),
+      (_, name) => name.startsWith('SMS-Lab-v') && !name.startsWith('SMS-Lab-v' + version + '-'));
   }
 
   // 5. Cross-platform launcher scripts (forward CLI flags like --stub-only --stub-workers)

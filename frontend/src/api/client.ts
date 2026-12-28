@@ -1,3 +1,4 @@
+import type { DispatchTarget } from '@sms-lab/shared';
 import type {
   AuditLogEntry,
   CapturedPacket,
@@ -91,14 +92,18 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
           .map(([k, arr]) => `${k}: ${arr.join(', ')}`);
         msg = parts.length > 0 ? parts.join('；') : JSON.stringify(data.error);
       } else {
-        msg = JSON.stringify(data.error ?? data);
+        msg = '操作失败 (HTTP ' + res.status + ')';
       }
     } catch {
       // ignore
     }
-    throw new Error(msg);
+    throw Object.assign(new Error(msg), { status: res.status });
   }
-  return res.json() as Promise<T>;
+  const result = await res.json();
+  if (init?.method === 'DELETE' && result?.ok === false) {
+    throw new Error(result.error || '删除未成功，记录可能已经变更，请刷新后重试');
+  }
+  return result as T;
 }
 
 export async function downloadAuthenticated(
@@ -241,12 +246,13 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body),
     }),
-  sendSingle: (body: SingleSendRequest) =>
+  sendSingle: (body: SingleSendRequest & { expectedTargets: DispatchTarget[] }) =>
     request<SingleSendResult>('/api/send-single', {
       method: 'POST',
       body: JSON.stringify(body),
     }),
   runConformance: (body: {
+    expectedTargets: DispatchTarget[];
     channelId: string;
     phone?: string;
     waitReportMs?: number;
@@ -271,10 +277,10 @@ export const api = {
         ? `/api/load-tests/active/failures?runId=${encodeURIComponent(runId)}`
         : '/api/load-tests/active/failures'
     ),
-  startLoadTest: (config: LoadTestConfig) =>
+  startLoadTest: (config: LoadTestConfig, expectedTargets: DispatchTarget[]) =>
     request<TestRunRecord>('/api/load-tests/start', {
       method: 'POST',
-      body: JSON.stringify(config),
+      body: JSON.stringify({ ...config, expectedTargets }),
     }),
   stopLoadTest: (runId?: string) =>
     request<{ ok: boolean }>('/api/load-tests/stop', {
@@ -649,7 +655,7 @@ export const api = {
       q?: string;
     }
   ) => {
-    const qs = new URLSearchParams({ format });
+    const qs = new URLSearchParams({ format, limit: '500' });
     if (params?.protocol) qs.set('protocol', params.protocol);
     if (params?.direction) qs.set('direction', params.direction);
     if (params?.source) qs.set('source', params.source);

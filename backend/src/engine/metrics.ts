@@ -15,6 +15,7 @@ import type {
   SlaEvaluation,
   TestRunStatus,
 } from '@sms-lab/shared';
+import { PendingReports } from './pending-reports.js';
 import type { ClientSocketStats } from '../protocols/common.js';
 import type { WorkerCategoryDelta, WorkerMetricsDelta } from './load-worker.js';
 
@@ -186,14 +187,6 @@ class BoundedLatencySampler {
   }
 }
 
-interface PendingReportEntry {
-  sentAtMs: number;
-  channelId: string;
-  protocol: ProtocolType;
-  remaining: number;
-  category?: ScenarioCategory;
-}
-
 interface CategoryAccumulator {
   category: ScenarioCategory;
   requestsSent: number;
@@ -274,7 +267,7 @@ export class MetricsCollector {
   private readonly e2eReportLatency = new BoundedLatencySampler(REPORT_LATENCY_EDGES);
   private readonly categoryMap = new Map<ScenarioCategory, CategoryAccumulator>();
   private readonly errorCodes = new Map<string, number>();
-  private readonly pendingReports = new Map<string, PendingReportEntry>();
+  private readonly pendingReports = new PendingReports(200_000);
   private readonly channelMap = new Map<string, ChannelCounters>();
   private readonly failedSamples: FailedSample[] = [];
   private readonly maxFailedSamples = 100;
@@ -347,6 +340,9 @@ export class MetricsCollector {
       !(httpStats && httpStats.maxSockets > 0)
     ) {
       this.workerChannelState.delete(channelId);
+      if (c.httpMaxSockets !== undefined) {
+        c.httpActiveSockets = c.httpFreeSockets = c.httpQueuedRequests = c.httpMaxSockets = 0;
+      }
     }
     c.activeConnections = activeConnections;
     c.inFlight = inFlight;
@@ -576,16 +572,7 @@ export class MetricsCollector {
     }
 
     if (trackReport && msgId) {
-      if (this.pendingReports.size > 200_000) {
-        this.pruneStalePendingReports(60_000);
-      }
-      this.pendingReports.set(`${protocol}:${msgId}`, {
-        sentAtMs: performance.now(),
-        channelId,
-        protocol,
-        remaining: Math.max(1, returned || expectedReports),
-        category,
-      });
+      this.pendingReports.track(channelId, protocol, msgId, returned || expectedReports, category);
     }
   }
 
@@ -646,15 +633,10 @@ export class MetricsCollector {
       doneTime?: string;
     }
   ): void {
-    const mapKey = `${protocol}:${msgId}`;
-    const entry = this.pendingReports.get(mapKey);
     const isDuplicate = Boolean(opts?.isDuplicate);
+    const entry = this.pendingReports.receive(channelId, protocol, msgId, isDuplicate);
     let rptLatency: number | undefined;
     if (entry && !isDuplicate) {
-      entry.remaining = Math.max(0, entry.remaining - 1);
-      if (entry.remaining <= 0) {
-        this.pendingReports.delete(mapKey);
-      }
       rptLatency = performance.now() - entry.sentAtMs;
       this.reportLatency.record(rptLatency);
     }
@@ -667,8 +649,7 @@ export class MetricsCollector {
 
     this.totalReportsReceived++;
     this.tickReportCount++;
-    const cid = entry?.channelId ?? channelId;
-    const c = this.channelMap.get(cid);
+    const c = this.channelMap.get(channelId);
     const cat = entry?.category ? this.getOrCreateCategory(entry.category) : undefined;
 
     if (isDuplicate) {
@@ -700,8 +681,8 @@ export class MetricsCollector {
       const errKey = `${protocol}:RPT_${stat}`;
       this.errorCodes.set(errKey, (this.errorCodes.get(errKey) ?? 0) + 1);
       this.pushFailedSample({
-        channelId: cid,
-        channelName: c?.channelName ?? cid,
+        channelId,
+        channelName: c?.channelName ?? channelId,
         protocol,
         kind: 'report_failed',
         phone: destPhone,
@@ -772,12 +753,7 @@ export class MetricsCollector {
   }
 
   pruneStalePendingReports(maxAgeMs = 120_000): void {
-    const now = performance.now();
-    for (const [k, v] of this.pendingReports) {
-      if (now - v.sentAtMs > maxAgeMs) {
-        this.pendingReports.delete(k);
-      }
-    }
+    this.pendingReports.prune(maxAgeMs);
   }
 
   getPendingReportCount(): number {
@@ -786,7 +762,7 @@ export class MetricsCollector {
       for (const n of this.workerPendingMap.values()) total += n;
       return total;
     }
-    return this.pendingReports.size;
+    return this.pendingReports.count;
   }
 
   snapshot(targetQps: number, resetTick = true): MetricsSnapshot {

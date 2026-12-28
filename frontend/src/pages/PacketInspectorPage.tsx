@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useConfirmAction } from '../components/ConfirmAction.tsx';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { CapturedPacket, ChannelConfig, TestRunRecord } from '@sms-lab/shared';
 import {
   ArrowDownLeft,
@@ -11,7 +12,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { api, downloadAuthenticated } from '../api/client.ts';
-import { PacketInspectorPanel } from '../components/PacketInspectorPanel.tsx';
+import { hasCredentials, PacketInspectorPanel } from '../components/PacketInspectorPanel.tsx';
 import { PROTOCOL_META, ProtocolBadge } from '../components/StatusBadge.tsx';
 import { useToast } from '../components/Toast.tsx';
 
@@ -35,6 +36,7 @@ export function PacketInspectorPage({
   onClear: () => void;
 }) {
   const { pushToast } = useToast();
+  const confirm = useConfirmAction();
   const [protoFilter, setProtoFilter] = useState('all');
   const [dirFilter, setDirFilter] = useState('all');
   const [selectedChannelIds, setSelectedChannelIds] = useState<string[]>([]);
@@ -42,14 +44,6 @@ export function PacketInspectorPage({
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [expandedScope, setExpandedScope] = useState(false);
   const [channelFilterOpen, setChannelFilterOpen] = useState(false);
-  const [armClear, setArmClear] = useState(false);
-
-  useEffect(() => {
-    if (!armClear) return;
-    const t = window.setTimeout(() => setArmClear(false), 3500);
-    return () => window.clearTimeout(t);
-  }, [armClear]);
-
   const toggleChannelId = (id: string) => {
     setSelectedChannelIds((prev) =>
       prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
@@ -120,29 +114,24 @@ export function PacketInspectorPage({
     }
   }, [visiblePackets, selectedId]);
 
-  // ArrowUp / ArrowDown keyboard navigation across frames
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
-      const tag = (e.target as HTMLElement)?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-      if (visiblePackets.length === 0) return;
-
-      e.preventDefault();
-      const idx = visiblePackets.findIndex((p) => p.id === selectedId);
-      if (idx === -1) {
-        setSelectedId(visiblePackets[0].id);
-        return;
-      }
-      const nextIdx =
-        e.key === 'ArrowDown'
-          ? Math.min(visiblePackets.length - 1, idx + 1)
-          : Math.max(0, idx - 1);
-      setSelectedId(visiblePackets[nextIdx].id);
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [visiblePackets, selectedId]);
+  const stream = useRef<HTMLDivElement>(null);
+  const exportSnapshot = () => {
+    const snapshot = visiblePackets.slice();
+    confirm({
+      title: '导出当前快照',
+      detail: '仅导出点击时列表中的 ' + snapshot.length + ' 帧，按当前顺序保存为 JSON。文件可能含凭据、号码和短信正文，请妥善保管。',
+      accept: '确认导出',
+      run: async () => {
+        const url = URL.createObjectURL(new Blob([JSON.stringify(snapshot)], { type: 'application/json' }));
+        const anchor = document.createElement('a');
+        anchor.href = url;
+        anchor.download = 'sms-lab-snapshot.json';
+        anchor.click();
+        window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+        pushToast('success', '已导出当前快照，共 ' + snapshot.length + ' 帧');
+      },
+    });
+  };
 
   const activePacket =
     visiblePackets.find((p) => p.id === selectedId) ?? visiblePackets[0] ?? null;
@@ -153,7 +142,7 @@ export function PacketInspectorPage({
       <div className="overflow-hidden rounded-[12px] border border-line bg-panel shadow-panel">
         {/* Row 1: Protocol Switcher + Breathable Full-Text Search */}
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-4 py-3">
-          <div className="flex h-8 shrink-0 flex-wrap items-center rounded-[6px] border border-line bg-well p-0.5 text-xs">
+          <div className="flex min-w-0 flex-wrap items-center rounded-[6px] border border-line bg-well p-0.5 text-xs">
             {[
               { id: 'all', label: '全部' },
               { id: 'cmpp2', label: 'CMPP2' },
@@ -166,8 +155,9 @@ export function PacketInspectorPage({
             ].map((item) => (
               <button
                 key={item.id}
+                aria-pressed={protoFilter === item.id}
                 onClick={() => setProtoFilter(item.id)}
-                className={`h-full rounded-[4px] px-2.5 font-medium transition-colors ${
+                className={`h-7 rounded-[4px] px-2.5 font-medium transition-colors ${
                   protoFilter === item.id
                     ? 'bg-panel text-ink shadow-xs'
                     : 'text-ink-2 hover:text-ink'
@@ -182,7 +172,7 @@ export function PacketInspectorPage({
             value={cmdSearch}
             onChange={(e) => setCmdSearch(e.target.value)}
             placeholder="全链路追踪：手机号 / MsgID / Sequence / 命令 / Hex (↑/↓切帧)"
-            className="h-8 min-w-[260px] flex-1 rounded-[6px] border border-line-strong bg-bench px-3 text-[13px] text-ink focus:border-brand focus:bg-panel focus:outline-none lg:max-w-lg"
+            className="h-8 min-w-[min(100%,240px)] flex-1 rounded-[6px] border border-line-strong bg-bench px-3 text-[13px] text-ink focus:border-brand focus:bg-panel focus:outline-none lg:max-w-lg"
           />
         </div>
 
@@ -190,6 +180,7 @@ export function PacketInspectorPage({
         <div className="flex flex-wrap items-center justify-between gap-3 bg-bench/50 px-4 py-2.5">
           <div className="flex flex-wrap items-center gap-2">
             <select
+              aria-label="报文流向"
               value={dirFilter}
               onChange={(e) => setDirFilter(e.target.value)}
               className="h-8 shrink-0 rounded-[6px] border border-line-strong bg-panel px-2.5 text-xs text-ink"
@@ -222,10 +213,17 @@ export function PacketInspectorPage({
             </button>
           </div>
 
-          <div className="flex shrink-0 flex-wrap items-center gap-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
             <span className="text-xs font-medium text-ink-2 tabular-nums">
-              {filtered.length} 帧
+              {paused ? '已暂停' : '实时'} · 显示 <strong>{visiblePackets.length} 帧</strong>
+              {' · 匹配 '}{filtered.length} / 缓存 {packets.length}
+              {filtered.length > visiblePackets.length && '（仅显示最新 200 帧）'}
             </span>
+            <button disabled={!visiblePackets.length} onClick={exportSnapshot}
+              className="h-8 rounded-md border border-line-strong bg-panel px-2 text-xs text-brand disabled:opacity-50">
+              导出当前快照
+            </button>
+            <span className="text-xs text-ink-2">服务端匹配（最多 500 帧）</span>
             <div className="inline-flex h-8 divide-x divide-line overflow-hidden rounded-[6px] border border-line-strong bg-panel">
               {(['json', 'txt'] as const).map((fmt) => {
                 const exportUrl = api.getPacketsExportUrl(fmt, {
@@ -235,21 +233,23 @@ export function PacketInspectorPage({
                   q: cmdSearch || undefined,
                 });
                 return (
-                  <a
+                  <button
                     key={fmt}
-                    href={exportUrl}
-                    download
-                    onClick={(e) => {
-                      e.preventDefault();
-                      downloadAuthenticated(exportUrl, `sms-lab-packets.${fmt}`).catch((err) =>
-                        pushToast('error', err instanceof Error ? err.message : String(err))
-                      );
-                    }}
+                    type="button"
+                    onClick={() => confirm({
+                      title: '导出原始抓包',
+                      detail: '按当前筛选导出服务端最近最多 500 帧，暂停仅冻结页面，仍可能包含新增报文。导出文件可能包含鉴权凭据、手机号和短信正文。请确认接收方可信，并妥善保存。',
+                      accept: '确认导出',
+                      run: async () => {
+                        await downloadAuthenticated(exportUrl, 'sms-lab-packets.' + fmt);
+                        pushToast('success', '已开始下载抓包文件');
+                      },
+                    })}
                     className="inline-flex items-center gap-1 px-2.5 text-xs font-medium uppercase text-ink transition-colors hover:bg-hover hover:text-brand"
                   >
                     <Download className="h-3 w-3" />
                     <span>{fmt}</span>
-                  </a>
+                  </button>
                 );
               })}
             </div>
@@ -265,29 +265,21 @@ export function PacketInspectorPage({
               <span>{paused ? '恢复抓取' : '暂停刷新'}</span>
             </button>
             <button
-              onClick={async () => {
-                if (!armClear) {
-                  setArmClear(true);
-                  return;
-                }
-                setArmClear(false);
-                try {
+              onClick={() => confirm({
+                title: '清空抓包缓存',
+                detail: '将清空所有通道的抓包记录，包括被筛选条件隐藏的报文。此操作无法撤销。',
+                accept: '确认清空',
+                run: async () => {
                   await api.clearPackets();
                   setSelectedId(null);
                   onClear();
                   pushToast('info', '已清空抓包缓冲区');
-                } catch (err) {
-                  pushToast('error', err instanceof Error ? err.message : String(err));
-                }
-              }}
-              className={`inline-flex h-8 items-center gap-1.5 rounded-[6px] border px-3 text-xs font-medium transition-colors ${
-                armClear
-                  ? 'border-danger/50 bg-danger/10 text-danger'
-                  : 'border-line-strong bg-panel text-ink-2 hover:bg-hover hover:text-ink'
-              }`}
+                },
+              })}
+              className="inline-flex h-8 items-center gap-1.5 rounded-[6px] border border-line-strong bg-panel px-3 text-xs font-medium text-ink-2 transition-colors hover:bg-hover hover:text-ink"
             >
               <Trash2 className="h-3.5 w-3.5" />
-              <span>{armClear ? '确认清空?' : '清空缓存'}</span>
+              <span>清空缓存</span>
             </button>
           </div>
         </div>
@@ -378,7 +370,17 @@ export function PacketInspectorPage({
         {/* Left Packet Stream */}
         {!expandedScope && (
           <section className="flex h-[calc(100vh-256px)] min-h-[520px] max-h-[760px] flex-col overflow-hidden rounded-[12px] border border-line bg-panel shadow-panel">
-            <div className="flex-1 overflow-y-auto">
+            <div ref={stream} role="region" aria-label="抓包列表" title="聚焦列表后，使用上下方向键切换报文" tabIndex={0}
+              className="flex-1 overflow-auto scroll-pt-12 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand"
+              onKeyDown={e => {
+                if (e.target !== e.currentTarget || e.nativeEvent.isComposing || !visiblePackets.length) return;
+                if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+                e.preventDefault();
+                const index = visiblePackets.findIndex(p => p.id === activePacket?.id);
+                const next = Math.max(0, Math.min(visiblePackets.length - 1, index + (e.key === 'ArrowDown' ? 1 : -1)));
+                setSelectedId(visiblePackets[next].id);
+                e.currentTarget.querySelectorAll('tbody tr')[next]?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+              }}>
               <table className="w-full text-left text-[13px]">
                 <thead className="sticky top-0 z-10 border-b border-line bg-bench text-xs text-ink-2">
                   <tr>
@@ -406,7 +408,12 @@ export function PacketInspectorPage({
                       return (
                         <tr
                           key={pkt.id}
-                          onClick={() => setSelectedId(pkt.id)}
+                          data-packet-id={pkt.id}
+                          aria-selected={selected}
+                          onClick={() => {
+                            stream.current?.focus({ preventScroll: true });
+                            setSelectedId(pkt.id);
+                          }}
                           className={`cursor-pointer transition-colors ${
                             selected ? 'bg-brand/12' : 'hover:bg-hover'
                           }`}
@@ -445,9 +452,9 @@ export function PacketInspectorPage({
                           </td>
                           <td
                             className="max-w-[320px] truncate py-2 pl-2 pr-3 font-mono text-xs text-ink-2"
-                            title={pkt.summary}
+                            title={hasCredentials(pkt) ? undefined : pkt.summary}
                           >
-                            {pkt.summary}
+                            {hasCredentials(pkt) ? '可能包含鉴权凭据，点击查看详情' : pkt.summary}
                           </td>
                         </tr>
                       );

@@ -1,8 +1,21 @@
-# SMS-Lab 运维手册 (`v1.4.2`)
+# SMS-Lab 运维手册 (`v1.5.3`)
 
 本文档面向平台管理员与测试运维人员，涵盖 SMS-Lab 的多核并发架构与有界资源模型（含 **发压/挡板双侧 Worker 线程隔离**、`DelayWheel` 时间轮与客户端抓包抽样）、Prometheus `/metrics` 监控与日常巡检、SQLite 数据库备份/迁移/容灾恢复、30,000+ PDU/s 高并发调优、安全基线、三大运营商协议错误码及故障排查 SOP。
 
 ---
+
+## 值班入口
+
+按实际部署方式选择一个管理入口。先记录版本、模式、服务 PID、库路径、任务 ID 与故障起止时间，保护日志中的号码和口令。生产操作只针对已确认的实例。
+
+| 方式 | 查看和跟踪 | 停止与恢复 |
+|---|---|---|
+| 独立 Linux 守护 | `./status.sh`，`tail -n 100 logs/sms-lab.log` | `./stop.sh`，重新载入原环境后 `./start.sh` |
+| systemd | `systemctl status sms-lab`，`journalctl -u sms-lab --since "-15min"` | `sudo systemctl stop sms-lab`，`sudo systemctl start sms-lab` |
+| Windows | `Invoke-RestMethod http://127.0.0.1:3100/api/health`，`Get-NetTCPConnection -LocalPort 3100` | 前台 Ctrl+C 后加载原环境运行 `.\start.bat`，托管服务使用对应服务管理器 |
+| Compose | `docker compose ps`，`docker compose logs --tail 100 sms-lab` | `docker compose stop sms-lab` 和 `docker compose start sms-lab`，保留数据挂载 |
+
+每班检查健康探针、失联实例、活动任务、最近失败样本、待回执积压和数据盘剩余空间。每次变更都要验证口令、WebSocket 连接和一个受控回环目标。定期在隔离环境恢复最新备份，记录耗时和恢复点。
 
 ## 目录
 
@@ -21,7 +34,7 @@ SMS-Lab 默认同时采用 **挡板多核 Worker 隔离（`SMS_LAB_STUB_WORKERS=
 
 | 组件 | 内存 / 存储策略 | 说明 |
 | :--- | :--- | :--- |
-| **TCP 连接池、常驻保活与同步滑动窗口** | 按 `通道数 × 连接数(上限200) × 窗口大小` 严格限流（`pendingSubmits + windowReserved <= windowSize`），20 条/批并发建连并全协议启用 `TCP KeepAlive (30s)`；`ChannelPoolManager` 支持空闲常驻在线与心跳保活 | 在途等待达到 `3 × 总窗口容量` 时发包循环自动让出调度；压测启动自动让渡空闲常驻连接，结束后自动恢复；停用通道立即释放断开全部常驻及发压 TCP 连接；SGIP 回调按全局唯一序列号精确路由防多连接重复计数 |
+| **TCP 连接池、常驻保活与同步滑动窗口** | 按 `通道数 × 连接数(一般协议上限 200，HTTP V3 为 2000) × 窗口大小` 严格限流（`pendingSubmits + windowReserved <= windowSize`），20 条/批并发建连并全协议启用 `TCP KeepAlive (30s)`；`ChannelPoolManager` 支持空闲常驻在线与心跳保活 | 在途等待达到 `3 × 总窗口容量` 时发包循环自动让出调度；压测启动自动让渡空闲常驻连接，结束后自动恢复；停用通道立即释放断开全部常驻及发压 TCP 连接；SGIP 回调按全局唯一序列号精确路由防多连接重复计数 |
 | **SQLite 历史保留与运维审计日志** | `PRAGMA busy_timeout = 5000`；`test_runs` 默认按 `SMS_LAB_MAX_RUNS=200` 在 `BEGIN IMMEDIATE` 事务内淘汰非活跃旧记录并执行非阻塞 `wal_checkpoint(PASSIVE)`；`audit_logs` 保留最近 500 条高危操作 | 防止长期运行磁盘无限膨胀与锁冲突；`bind-host` 切换、通道启停/删除、规则创建均记录来源 IP（支持 `SMS_LAB_TRUST_PROXY=1`）与参数，支持 `GET /api/audit-logs` 溯源 |
 | **流式零拷贝分帧与批写** | $O(N)$ 游标扫描 (`pushInto`) + `socket.cork()` / `uncork()` | 消除突发粘包下的 $O(N^2)$ Buffer 分配与高频内核写 syscall |
 | **分桶时间轮 (`DelayWheel`)** | 10ms 粗粒度时间轮，单调时钟 (`performance.now()`)，待调度上限 `250,000` 条 | 替代每条延迟响应/回执独立 `setTimeout`，空闲时自动停表零 CPU 占用 |
@@ -49,7 +62,7 @@ curl -sf http://127.0.0.1:3100/api/health
 ```json
 {
   "ok": true,
-  "version": "1.4.2",
+  "version": "1.5.3",
   "mode": "full",
   "timestamp": "2026-12-01T10:00:00.000Z",
   "runningLoadTest": false,
@@ -61,6 +74,17 @@ curl -sf http://127.0.0.1:3100/api/health
   ]
 }
 ```
+
+探针成功仅代表管理服务可响应。应按期望清单核对 `mockGateways` 的端口、绑定地址及 running。若开启口令，以下命令需要在已加载口令的受控终端执行。不要输出全部环境或将令牌放入 URL。
+
+```bash
+BASE=http://127.0.0.1:3100
+curl -fsS -H "Authorization: Bearer $SMS_LAB_AUTH_TOKEN" "$BASE/api/load-tests/active"
+curl -fsS -H "Authorization: Bearer $SMS_LAB_AUTH_TOKEN" "$BASE/api/stub/telemetry"
+curl -fsS -H "Authorization: Bearer $SMS_LAB_AUTH_TOKEN" "$BASE/metrics" | head
+```
+
+遇到疑似误发，先在大盘选定任务并停止，核对其他并行任务仍符合预期。若界面不可用，`POST /api/load-tests/stop` 的 JSON 体必须明确指定要停止的 `runId`，例如 `{"runId":"已核实的任务ID"}`。在途报文不能撤回，停止后仍应等待并核对回执。隔离目标通道时，停用操作还会影响使用此通道的任务和常驻连接。
 
 ### 2.2 Prometheus `/metrics` 指标说明
 
@@ -121,16 +145,32 @@ scrape_configs:
 
 ### 3.1 安全在线热备份
 
-```bash
-node -e "
-import('node:sqlite').then(async ({ DatabaseSync, backup }) => {
-  const db = new DatabaseSync('backend/data/sms-lab.db');
-  await backup(db, 'backend/data/backup-' + new Date().toISOString().slice(0,10) + '.db');
-  db.close();
-  console.log('SQLite online backup completed.');
-});
-"
+维护窗口优先按[升级指南](UPGRADE.md)停写备份。在线备份可用下方 Node.js 24 脚本。源路径必须指向实际库，目标必须在独立、受限、已存在的目录。若当前 Node 不提供 backup，改用停机目录备份。将以下脚本保存为维护目录下的 `backup.mjs`，使用 `node backup.mjs 源库绝对路径 新备份绝对路径` 执行。
+
+```js
+import { DatabaseSync, backup } from 'node:sqlite';
+import { existsSync, statSync } from 'node:fs';
+const [source, target] = process.argv.slice(2);
+if (!source || !target || !statSync(source).size || existsSync(target)) {
+  throw new Error('请检查源库和全新的目标文件名');
+}
+const src = new DatabaseSync(source, { readOnly: true });
+try {
+  await backup(src, target);
+} finally {
+  src.close();
+}
+const copy = new DatabaseSync(target, { readOnly: true });
+try {
+  const rows = copy.prepare('PRAGMA integrity_check').all();
+  if (rows.length !== 1 || rows[0].integrity_check !== 'ok') throw new Error('备份完整性检查失败');
+  console.log('备份完整性检查通过');
+} finally {
+  copy.close();
+}
 ```
+
+记录时间、源实例、版本、路径、文件大小及 SHA-256。在线备份仅包含该恢复点的 SQLite 数据。环境文件、反向代理、服务单元与外部证书需按各自权限另行备份。
 
 ### 3.2 旧库平滑迁移与异常关机自愈
 
@@ -138,29 +178,15 @@ import('node:sqlite').then(async ({ DatabaseSync, backup }) => {
 - **宕机残留任务自愈 (`recoverInterruptedRuns`)**：若进程此前因断电或 `SIGKILL` 意外退出导致数据库内残留 `running` / `draining` 状态记录，服务重启后会自动提取该任务最后一条采样快照（将状态更新为 `failed`）并补全 `finished_at`，确保前端监控与报告列表不出现永久卡死状态。
 - **优雅停机**：直接运行服务时响应 `SIGINT` / `SIGTERM`，自动停止压测任务、关闭 Mock 网关与监听套接字、刷新并关闭 SQLite 连接。
 
-### 3.3 清理历史压测快照与空间回收 (`VACUUM`)
+### 3.3 清理历史压测快照与空间回收
 
-```bash
-# 建议先停止 sms-lab 服务或确认无活跃压测任务
-node -e "
-import('node:sqlite').then(({ DatabaseSync }) => {
-  const db = new DatabaseSync('backend/data/sms-lab.db');
-  const cutoff = new Date(Date.now() - 30 * 86400 * 1000).toISOString();
-  db.exec('DELETE FROM run_snapshots WHERE run_id IN (SELECT id FROM test_runs WHERE started_at < \"' + cutoff + '\")');
-  db.exec('DELETE FROM test_runs WHERE started_at < \"' + cutoff + '\"');
-  db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
-  db.exec('VACUUM;');
-  db.close();
-  console.log('Cleanup & VACUUM completed.');
-});
-"
-```
+1. 在历史报告页按任务核对后导出。仅删除已结束、已确认不再留存的报告。系统按 `SMS_LAB_MAX_RUNS` 管理历史保留数量，默认 200。
+2. 挡板数据在「数据留存与追溯」中配置。先保存策略，核对天数和条数，再单独确认清理。手动裁剪按已保存策略执行。清空实时收件箱和删除归档属于不同操作。
+3. SQLite 释放记录后文件大小可能不变。计划回收物理空间时，先停机、备份并核验副本。确认剩余磁盘足够重写数据库，再由数据库维护人员对已核实的实际库执行 `VACUUM` 和 `PRAGMA integrity_check`。不要手工清除运行中的 WAL/SHM。
 
 ### 3.4 灾难恢复
 
-1. 停止 `sms-lab` 服务。
-2. 移走损坏的 `sms-lab.db`、`sms-lab.db-wal`、`sms-lab.db-shm`。
-3. 还原热备份文件为 `backend/data/sms-lab.db`（或直接删除损坏文件重启，系统将自动重建表结构及 4 条内置 Mock 通道、12 套内置场景模板）。
+先停止写入并保留损坏目录及日志。选择已验证备份，恢复至新目录，不把旧 WAL 和其他时间点的主库混用。核对库文件权限、版本、启动路径、持久化挂载和配置后启动。以 `PRAGMA integrity_check` 返回 ok、历史记录与基线一致、仅本机挡板的联调成功作为恢复条件。详细步骤见[回滚流程](UPGRADE.md)。
 
 ---
 
@@ -209,6 +235,17 @@ $$\text{Max PDU TPS} \approx \frac{\text{通道数} \times \text{每通道连接
 
 ### 5.2 常见故障排查 SOP
 
+| 现象 | 处理顺序与恢复判据 |
+|---|---|
+| 页面可访问但数据不刷新 | 检查 /ws 升级、口令和代理超时。重新解锁后检查在线状态与实时采样时间 |
+| HTTP V3 连接池排队上升 | 区分发压侧在用、空闲、排队 Socket 与挡板真实连接、在途请求及回调池。先降速，核对 RTT、超时和回调消费，再评估连接上限。空闲连接存在不代表仍有发压 |
+| 已提交但未送达 | 对照通道、消息 ID、分片序号、回调端口及签名状态。等待排空窗口，区分待回执、失败和重复回执，先核实实际送达再决定是否补发 |
+| 固定总量未完成 | 查看任务终态、停用记录和 Worker 退出信息。保留报告与日志。异常退出后检查锁释放和连接恢复，禁止直接全量重放 |
+| 目标已变化或模拟通道不可选 | 刷新通道和挡板列表，核实协议、地址、端口和运行状态。不要为绕过拦截改为全选 |
+| 启动后历史为空 | 暂停写入，核对工作目录、SMS_LAB_DB_PATH 和容器挂载，确认没有误用新库后再恢复 |
+
+
+
 | 现象 | 可能原因与排查步骤 |
 | :--- | :--- |
 | **1. 启动报错 `EADDRINUSE`** | `3100` 或 Mock 端口 `7890/7891/8801/8890` 被占用，检查 `netstat`/`ss` 后释放端口或设置 `PORT=3200`。 |
@@ -225,49 +262,29 @@ $$\text{Max PDU TPS} \approx \frac{\text{通道数} \times \text{每通道连接
 ### 6.1 内置安全基线清单
 
 - **导出防护**：CSV 导出自动中和公式注入字符（`=`、`+`、`-`、`@`、`\t`、`\r`）；HTML 导出全面转义 `<`、`>`、`&`、`"`、`'` 杜绝 XSS。
-- **接口与 SSRF 基础校验**：Webhook URL 仅允许 `http://` 与 `https://`；拒绝通过 API 删除内置 Mock 通道或内置场景模板；畸形 JSON 请求体返回干净 HTTP `400` JSON（不泄露堆栈）；所有列表/导出 `limit` 严格有界（`1..500`）；未知 `/api/*` 路径返回 `404` JSON。
+- **接口与 SSRF 基础校验**：Webhook URL 仅允许 `http://` 与 `https://`；拒绝通过 API 删除内置 Mock 通道或内置场景模板；畸形 JSON 请求体返回干净 HTTP `400` JSON（不泄露堆栈）；抓包导出默认最多返回 500 帧；未知 `/api/*` 路径返回 `404` JSON。
 - **网络与正则抗压**：所有协议长连接帧解析器拒绝 `< minLen` 或 `> 65536B` 畸形长度帧，且解码器严格校验载荷边界；规则引擎 `/regex/` 静态拦截嵌套量词、反向引用与超长正则防范 ReDoS；WebSocket 为每个客户端绑定 `error` 监听与 `4MB` 发送缓冲上限。
 
 ### 6.2 升级与回滚流程
 
-完整版本升级矩阵、数据库迁移细节与回滚 SOP 请参见独立文档 **[升级指南 (docs/UPGRADE.md)](UPGRADE.md)**。简要流程：
-
-1. 按第 3.1 节对 `backend/data/sms-lab.db` 做在线热备份。
-2. 发送 `SIGTERM` 停止现有服务，确认进程退出干净（无活跃发压）。
-3. 替换新版离线发布包（或源码 `git pull && npm run release`），确认 `SHA256SUMS.txt` 校验无误。
-4. 启动新版服务并访问 `/api/health` 核对 `version` 字段与挡板在线状态；如遇异常，停服后切回旧版目录与备份 `.db` 即可秒级回滚。
-
----
+按[升级指南](UPGRADE.md)执行。任何回滚都应恢复匹配版本的程序、数据库和运行配置。保留切换后产生的现场数据，确认新增数据的处理方式。
 
 ## 7. CI/CD 自动化校验与 Playwright 全栈回归
 
 ### 7.1 本地全栈回归命令
 
-每次发布或变更关键页面/协议链路前，建议在仓库根目录执行完整回归：
-
 ```bash
-# 1. 编译前后端及共享协议层
+npm ci
+npx playwright install chromium
 npm run build
-
-# 2. 后端 13 套 / 77 项单测、安全、常驻连接池、挡板、多核 Worker 及高性能发压测试
-npm test
-
-# 3. 前端 + 后端真实浏览器 E2E 全栈测试（2 套 / 12 项，使用独立端口 3310、内存库与 +19000 Mock 端口偏移，不干扰 3100 线上进程）
-npm run test:e2e
-
-# 4. 可选：运行真实 TCP 流水线挡板吞吐基准
-npm run bench:stub
+npm run test:all
+node scripts/package-release.mjs
+node scripts/verify-release.mjs
 ```
 
-Playwright 套件（[e2e/smoke.spec.ts](../e2e/smoke.spec.ts) 与 [e2e/full-workflow.spec.ts](../e2e/full-workflow.spec.ts)）覆盖以下 12 条端到端关键路径：
-1. 顶栏实时 WS 状态、运营商挡板 4/4 状态胶囊、浅色/深色/跟随系统三态主题切换（含监控框 `.scope-surface` 明暗亮度校验）与 7 页签切换；
-2. 通道管理全量握手巡检、外部通道新增/握手/删除、50 连接配置、通道独立启停及内置 Mock 防误删校验；
-3. 场景实验室 Emoji/生僻字/长短信无损编码校验、禁用通道隔离、单条实发与 12 项全场景自动化验收；
-4. 压测编排默认零通道防误触校验、200 连接上限与权重分流校验、固定总量压测执行、监控大盘实时图表与 **`1m / 5m / 15m / 30m / 1h` 采样窗口切换**；
-5. 抓包审计按压测通道过滤、关键词搜索、解码树与 Hex 详情检查及安全鉴权 JSON/TXT 导出；
-6. 运营商挡板总览与三网监控时间窗口切换、切回本机防误断连取消守卫、MT 收件箱核验与上行 MO 反向推送入库；
-7. 历史报告安全鉴权 JSON/CSV/HTML 下载校验、双报告对比摘要带与「以此配置复压」回填；
-8. 运营商挡板工作台规则引擎 CRUD、SP 鉴权账号 CRUD 与持久化验证。
+也可在依赖和浏览器已安装后执行 `npm run release`。Windows 需要 tar，Linux 需要 tar 和 unzip。只在构建机的 release 目录生成包，同版本暂存目录会重建，勿作为运行数据目录。校验程序在系统临时目录分别解压 ZIP 和 TAR.GZ，校验 SHA-256、版本、文档、认证、静态资源及挡板后关闭临时服务。默认使用挡板端口偏移 29000，可用 `RELEASE_TEST_OFFSET` 调整。
+
+本版有 120 个后端用例和 53 个 Chromium 用例。浏览器回归使用内存库、管理端口 3310 和偏移 19000 的挡板。失败时查看 `test-results` 和 `playwright-report`。可通过 `npx playwright test e2e/responsive.spec.ts` 单独检查九种窗口。开发测试中注入 Worker 异常会产生预期错误日志，以对应断言和最终退出码为准。
 
 ### 7.2 GitHub Actions 工作流
 

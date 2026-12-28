@@ -1,4 +1,4 @@
-# SMS-Lab · Ant Edition · 运营商与新短信平台协议压测及挡板平台 (`v1.5.2`)
+# SMS-Lab · Ant Edition · 运营商与新短信平台协议压测及挡板平台 (`v1.5.3`)
 
 全功能、开箱即用、可独立部署的运营商短信协议压力测试、**全规则运营商挡板服务**、混沌故障仿真与客户实战联调平台（**Ant Edition 定制版**），完整支持：
 
@@ -22,7 +22,7 @@
    - **通道热启停、空闲常驻连接池、零断连借用与即时释放 (`POST /api/channels/:id/enabled` / `connect` / `disconnect`)**：支持对任意通道一键开启 **「空闲常驻在线」**（未压测时长期保持 `1..200` 条 TCP 长连接、协议心跳保活与免压测上行 MO 直收；单线程同窗口压测时支持 **零断连借用与无感归还**，多核压测自动让渡防撞 `maxConnections` 上限并在结束后恢复）；停用通道时立即释放断开全部常驻及发压长连接；全协议客户端与挡板统一开启 OS 级 `TCP KeepAlive (30s)` 保活防护。
    - **多核 `worker_threads` 并行发压引擎 (`loadWorkers`)**：支持 `自动`（高 QPS 或 HTTP V3 高并发自动开启）/ `1` / `2` / `4` / `8` / `12` / `16` 核并行发压，结合协议客户端单连接周期超时巡检（零每包 `setTimeout`）、O(1) `WaiterQueue`、批量 `socket.cork()/uncork()` 写包及无占位符模板预编译直编路径，本机多核实测可达 **31,000 ~ 48,900+ PDU/s**。
    - **客户端报文抓包开关与按比例抽样 (`packetCaptureMode`)**：支持 **全量抓包 (`all`) / 按比例抽样 (`sample`，preset `10%`/`1%`/`0.1%` 或 `1/N`) / 关闭抓包 (`off`)**，消除极限吞吐场景下逐帧解码 CPU 开销。
-   - 支持 **限速口径切换**（逻辑短信/s vs 底层 PDU/s）、**单包群发多号码**（`batchPhonesPerSubmit: 1..100`）、被叫 **`+86` 前缀规范化**、SP **扩展码后缀拼接 (`extCode`)**、顺序/随机/自定义号码池/**多列 CSV 参数化数据池 (`{colName}` 占位符替换)**，以及 **高并发伴随端到端正确性探针 (`probeConfig`)**。
+   - 支持 **限速口径切换**（逻辑短信、底层 PDU 或收件人数每秒）、**单包群发多号码**（`batchPhonesPerSubmit` 在 HTTP V3 下最多 1000 人，SMPP 仅限 1 人，其他协议最多 100 人）、被叫 **`+86` 前缀规范化**、SP **扩展码后缀拼接 (`extCode`)**、顺序/随机/自定义号码池/**多列 CSV 参数化数据池 (`{colName}` 占位符替换)**，以及 **高并发伴随端到端正确性探针 (`probeConfig`)**。
    - 内置 **压测方案 (`plans`) 保存与复用**、**历史报告一键复压**、**SLA 断言（最低成功率 / 最大 P99 延迟 / 最大连续失败）与自动熔断停压**、最近 100 条**失败与异常回执样本留样**，以及完成后自动推送 **Webhook 告警通知**（兼容钉钉、企业微信、飞书及通用 JSON）。
 
 3. **企业级三大运营商协议挡板服务 & 分运营商实时监控面板**
@@ -42,32 +42,32 @@
 
 ## 快速启动
 
+离线交付请下载同一批次的安装包和 SHA256SUMS.txt，按[部署手册](docs/DEPLOYMENT.md)校验、解压后启动。以下命令供源码目录使用。仅在受控测试网内运行，启动前配置管理口令并核对网关目标。
+
 ```bash
 # 1. 安装依赖（要求 Node.js v22.13+ 或 v24+）
-npm install
-
-# 2. 运行后端全量单元测试、安全/韧性/并发/挡板性能与 HTTP V3 回归测试 (16 个套件, 90 项测试)
-npm test
-
-# 3. 编译构建全部工作区 (shared + backend + frontend，含 Vite vendor 分包)
+npm ci
 npm run build
 
-# 4. 运行 Playwright 全栈 UI 端到端回归测试 (13 项端到端用例，首次运行需安装 Chromium: npx playwright install chromium)
+# 2. 运行后端全量单元测试、安全/韧性/并发/挡板性能与 HTTP V3 回归测试
+npm test
+
+# 3. 运行 Playwright 全栈 UI 端到端回归测试（首次运行需执行 npx playwright install chromium）
 npm run test:e2e
 
 # 或一键执行全部前后端测试
 npm run test:all
 
-# 5. 运行真实 TCP 流水线挡板吞吐基准测试（对比单进程与 Worker 多核隔离模式）
+# 4. 运行真实 TCP 流水线挡板吞吐基准测试（对比单进程与 Worker 多核隔离模式）
 npm run bench:stub
 
-# 6. 启动生产服务 (默认端口 http://127.0.0.1:3100，已默认启用挡板 Worker 多核隔离)
+# 5. 启动生产服务 (默认端口 http://127.0.0.1:3100，已默认启用挡板 Worker 多核隔离)
 npm start
 
 # 或仅启动纯运营商挡板模式（如需回退单进程模式可加 --no-stub-workers）
 SMS_LAB_MODE=stub npm start
 
-# 7. 一键校验构建、测试并封版生成离线发布包 (release/sms-lab-ant-edition-v1.5.2.tar.gz & .zip)
+# 6. 一键校验构建、测试并封版生成离线发布包 (release/sms-lab-ant-edition-v1.5.3.tar.gz & .zip)
 npm run release
 
 # 或开发模式（同时启动后端热重载与 Vite 前端 dev server http://localhost:5173）
@@ -85,12 +85,13 @@ docker compose up -d --build
 ## 文档导航
 
 - [用户操作手册 (docs/USER_MANUAL.md)](docs/USER_MANUAL.md) — 控制台使用、通道空闲常驻连接与 MO 直收、全场景长短信/Emoji/生僻字与合规验收、运营商挡板工作台与三网 1 小时监控、SLA 压测编排、客户端抓包/抽样及全量 API/WS 速查
-- 图文版用户使用操作手册：[PDF 版本 (docs/SMS-Lab-v1.4.2-用户使用操作手册.pdf)](docs/SMS-Lab-v1.4.2-用户使用操作手册.pdf) / [Word 版本 (docs/SMS-Lab-v1.4.2-用户使用操作手册.docx)](docs/SMS-Lab-v1.4.2-用户使用操作手册.docx) — 含 `v1.4.2` 最新系统架构与协议时序图及全功能真实控制台运行截图的详尽实操指南
+- 图文操作手册 [PDF](docs/SMS-Lab-v1.5.3-用户使用操作手册.pdf) 和 [Word](docs/SMS-Lab-v1.5.3-用户使用操作手册.docx)，覆盖七个主页面与联调流程。
 - [部署文档 (docs/DEPLOYMENT.md)](docs/DEPLOYMENT.md) — 离线发布包部署（含 SSH 断开保活守护脚本与一键 `systemd` 服务安装）、Windows/Linux/Nginx/Docker/RHEL 7/8/9 部署与 30,000+ PDU 调优指南
-- [升级指南 (docs/UPGRADE.md)](docs/UPGRADE.md) — `v1.0.0 ~ v1.4.1 → v1.4.2` 行为变更评估、SQLite 自动迁移清单、在线备份、平滑升级与秒级回滚 SOP
+- [升级指南 (docs/UPGRADE.md)](docs/UPGRADE.md) — v1.5.2 升级、早期版本迁移、停机备份与回滚。
 - [运维文档 (docs/OPERATIONS.md)](docs/OPERATIONS.md) — 有界内存模型、通道常驻连接池、1 小时环形缓冲、多核 Worker 发压/挡板隔离架构、可选口令鉴权与审计日志、Prometheus `/metrics` 告警、SQLite 热备份与自动清理、3 万级 PDU 调优及三大运营商错误码 SOP
-- [版本发布说明 (RELEASE_NOTES.md)](RELEASE_NOTES.md) — `v1.5.2 (Ant Edition)` 封版能力清单、20,000 条/s HTTP V3 实测性能基准、关键改进汇总与产物校验指引
-- [更新日志 (CHANGELOG.md)](CHANGELOG.md) — `v1.5.2` 至 `v1.0.0` 完整变更记录
+- [版本发布说明 (RELEASE_NOTES.md)](RELEASE_NOTES.md) — 本版行为变化、运行要求、交付物与校验方法。
+- [缺陷修复与验收记录](docs/BUGS.md) — 核心引擎、操作保护和 24 项界面复测。
+- [更新日志 (CHANGELOG.md)](CHANGELOG.md) — `v1.5.3` 至 `v1.0.0` 完整变更记录
 
 ---
 

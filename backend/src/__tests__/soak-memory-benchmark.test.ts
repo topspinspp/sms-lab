@@ -81,7 +81,7 @@ describe('P2: High-Throughput Soak Test, Memory Stability & Event-Loop Latency G
           packetCaptureMode: 'off',
           enableReportTracking: false,
           drainTimeoutSec: 0,
-          scenarios: [{ templateId: 'tpl-verify-code', weight: 1 }],
+          scenarios: [{ templateId: 'tpl-normal-otp', weight: 1 }],
         }),
       });
       assert.equal(startRes.status, 201);

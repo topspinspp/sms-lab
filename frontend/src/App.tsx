@@ -20,8 +20,11 @@ import {
   type NavTab,
   type ThemePreference,
 } from './components/Layout.tsx';
-import { ToastProvider } from './components/Toast.tsx';
-import { ChannelsPage } from './pages/ChannelsPage.tsx';
+import { ConfirmProvider } from './components/ConfirmAction.tsx';
+import { WorkspaceDrafts } from './components/WorkspaceDrafts.tsx';
+import { ToastProvider, useToast } from './components/Toast.tsx';
+import { useUnsavedWarning } from './components/EditDialog.tsx';
+import { ChannelsPage, hasChannelChanges, type ChannelDraft } from './pages/ChannelsPage.tsx';
 import { DashboardPage } from './pages/DashboardPage.tsx';
 import {
   LoadTestConfigPage,
@@ -111,6 +114,18 @@ function resolveTheme(pref: ThemePreference): Exclude<ThemePreference, 'system'>
 }
 
 export default function App() {
+  return (
+    <ToastProvider>
+      <WorkspaceDrafts><Workspace /></WorkspaceDrafts>
+    </ToastProvider>
+  );
+}
+
+function Workspace() {
+  const { pushToast } = useToast();
+  const refreshFailed = useCallback((label: string) => {
+    pushToast('error', label + '刷新失败，当前数据可能已过期，请刷新页面重试');
+  }, [pushToast]);
   const [activeTab, setActiveTabState] = useState<NavTab>(getInitialTab);
   const [themePref, setThemePref] = useState<ThemePreference>(getInitialThemePref);
   const [accentPref, setAccentPref] = useState<AccentPreference>(getInitialAccentPref);
@@ -145,7 +160,14 @@ export default function App() {
   const [latestHistoryRun, setLatestHistoryRun] = useState<TestRunRecord | null>(null);
   const [prefillConfig, setPrefillConfig] = useState<LoadTestConfig | null>(null);
   const [loadTestChannelIds, setLoadTestChannelIds] = useState<string[]>([]);
+  // Preserve drafts across in-app navigation without storing credentials in browser storage.
+  const [channelDraft, setChannelDraft] = useState<ChannelDraft | null>(null);
+  useUnsavedWarning(activeTab !== 'channels' && (hasChannelChanges(channelDraft) || !!channelDraft?.saving));
+
   const loadTestDraftRef = useRef<LoadTestDraftState | null>(null);
+  const [undoDraft, setUndoDraft] = useState<LoadTestDraftState | null>(null);
+  const [editorVersion, setEditorVersion] = useState(0);
+  const rememberDraft = () => setUndoDraft(loadTestDraftRef.current);
   const handleLoadTestDraftChange = useCallback((nextDraft: LoadTestDraftState) => {
     loadTestDraftRef.current = nextDraft;
   }, []);
@@ -234,43 +256,35 @@ export default function App() {
 
   const refreshStatic = useCallback(async () => {
     const [chs, poolList, tpls, mks, ibx, moIbx, pkts, act, runs, telemetry] = await Promise.all([
-      api.listChannels().catch(() => []),
-      api.getChannelPoolStatus().catch(() => []),
-      api.listTemplates().catch(() => []),
-      api.listMocks().catch(() => []),
-      api.listMockInbox().catch(() => []),
-      api.listMoInbox().catch(() => []),
-      api.listPackets({ limit: 150 }).catch(() => []),
-      api.getActiveLoadTest().catch(() => ({
-        running: false,
-        run: null,
-        runs: [] as Array<{ run: TestRunRecord; latestSnapshot: MetricsSnapshot | null }>,
-        latestSnapshot: null,
-        snapshots: undefined as MetricsSnapshot[] | undefined,
-      })),
-      api.listRuns().catch(() => []),
+      api.listChannels().catch(() => null),
+      api.getChannelPoolStatus().catch(() => null),
+      api.listTemplates().catch(() => null),
+      api.listMocks().catch(() => null),
+      api.listMockInbox().catch(() => null),
+      api.listMoInbox().catch(() => null),
+      api.listPackets({ limit: 150 }).catch(() => null),
+      api.getActiveLoadTest().catch(() => null),
+      api.listRuns().catch(() => null),
       api.getStubTelemetry().catch(() => null),
     ]);
-    setChannels(chs);
-    setChannelPoolStatuses(
-      Object.fromEntries(poolList.map((st) => [st.channelId, st]))
-    );
-    setTemplates(tpls);
-    setMocks(mks);
+    if ([chs, poolList, tpls, mks, ibx, moIbx, pkts, act, runs].includes(null)) refreshFailed('部分数据');
+    if (chs) setChannels(chs);
+    if (poolList) setChannelPoolStatuses(Object.fromEntries(poolList.map((st) => [st.channelId, st])));
+    if (tpls) setTemplates(tpls);
+    if (mks) setMocks(mks);
     if (telemetry) {
       setStubTelemetry(telemetry);
       setStubTelemetryError(false);
     } else {
       setStubTelemetryError(true);
     }
-    setInbox(ibx);
-    setMoInbox(moIbx);
-    if (!pausedRef.current) {
-      setPackets(pkts);
-    }
+    if (ibx) setInbox(ibx);
+    if (moIbx) setMoInbox(moIbx);
+    if (pkts && !pausedRef.current) setPackets(pkts);
+    if (runs) setLatestHistoryRun(runs[0] ?? null);
+    if (!act) return;
     setActiveRun(act.run);
     setActiveRuns((act.runs ?? []).map((item) => item.run));
-    setLatestHistoryRun(runs[0] ?? null);
 
     if (act.snapshots && act.snapshots.length > 0) {
       const incomingRunId = act.snapshots[0].runId;
@@ -291,11 +305,11 @@ export default function App() {
     }
     if (act.latestSnapshot) {
       setLatestSnapshot(act.latestSnapshot);
-    } else if (runs[0]?.summary) {
+    } else if (runs?.[0]?.summary) {
       // Echo most recent completed run summary on initial load so Dashboard isn't blank
       setLatestSnapshot((prev) => prev ?? runs[0].summary ?? null);
     }
-  }, []);
+  }, [refreshFailed]);
 
   useEffect(() => {
     if (authState === 'unlocked' && (activeTab === 'mock' || activeTab === 'dashboard')) {
@@ -305,18 +319,20 @@ export default function App() {
 
   const handleLoadLastReport = useCallback(async (): Promise<boolean> => {
     if (!latestHistoryRun) return false;
-    try {
-      const detail = await api.getRunDetail(latestHistoryRun.id);
-      if (detail.snapshots.length > 0) {
-        setHistorySeries(detail.snapshots);
-        setLatestSnapshot(detail.run.summary ?? detail.snapshots[detail.snapshots.length - 1]);
-        return true;
+    const detail = await api.getRunDetail(latestHistoryRun.id).catch((err) => {
+      if (err?.status === 404) {
+        setLatestHistoryRun(current => current?.id === latestHistoryRun.id ? null : current);
+        setHistorySeries([]);
+        setLatestSnapshot(null);
+        void refreshStatic();
       }
-      return false;
-    } catch {
-      return false;
-    }
-  }, [latestHistoryRun]);
+      throw err;
+    });
+    if (!detail.snapshots.length) return false;
+    setHistorySeries(detail.snapshots);
+    setLatestSnapshot(detail.run.summary ?? detail.snapshots[detail.snapshots.length - 1]);
+    return true;
+  }, [latestHistoryRun, refreshStatic]);
 
   useEffect(() => {
     let cancelled = false;
@@ -355,6 +371,7 @@ export default function App() {
         setAuthError('口令无效，请核对服务端 SMS_LAB_AUTH_TOKEN 配置');
       }
     } catch {
+      setStoredAuthToken('');
       setAuthError('验证请求失败，请检查服务连通性');
     }
   };
@@ -522,8 +539,7 @@ export default function App() {
     };
   }, [refreshStatic, authState]);
 
-  return (
-    <ToastProvider>
+  const workspace = (
       <Layout
         activeTab={activeTab}
         onTabChange={setActiveTab}
@@ -547,9 +563,10 @@ export default function App() {
               if (found) {
                 setActiveRun(found);
                 void api.getActiveLoadTest(runId).then((res) => {
+                  if (activeRunIdRef.current !== runId) return;
                   if (res.snapshots) setHistorySeries(res.snapshots);
                   if (res.latestSnapshot) setLatestSnapshot(res.latestSnapshot);
-                });
+                }).catch(() => refreshFailed('压测指标'));
               }
             }}
             latestSnapshot={latestSnapshot}
@@ -566,13 +583,21 @@ export default function App() {
         )}
         {activeTab === 'loadtest' && (
           <LoadTestConfigPage
+            mocks={mocks}
             channels={channels}
             templates={templates}
             isRunning={activeRuns.length > 0 || activeRun !== null}
             occupiedChannelIds={Array.from(
               new Set(activeRuns.flatMap((r) => r.config.channelIds))
             )}
+            key={editorVersion}
             draft={loadTestDraftRef.current}
+            onBeforeReplace={rememberDraft}
+            onRestore={undoDraft ? () => {
+              loadTestDraftRef.current = undoDraft;
+              setUndoDraft(null);
+              setEditorVersion(v => v + 1);
+            } : undefined}
             onDraftChange={handleLoadTestDraftChange}
             prefillConfig={prefillConfig}
             onConsumePrefill={() => setPrefillConfig(null)}
@@ -585,9 +610,10 @@ export default function App() {
         )}
         {activeTab === 'lab' && (
           <ScenarioLabPage
+            mocks={mocks}
             channels={channels}
             templates={templates}
-            onTemplatesChange={() => api.listTemplates().then(setTemplates).catch(() => {})}
+            onTemplatesChange={() => api.listTemplates().then(setTemplates).catch(() => refreshFailed('模板列表'))}
           />
         )}
         {activeTab === 'mock' && (
@@ -598,19 +624,22 @@ export default function App() {
             inbox={inbox}
             moInbox={moInbox}
             onRefresh={() => {
-              api.listMocks().then(setMocks).catch(() => {});
+              api.listMocks().then(setMocks).catch(() => refreshFailed('挡板列表'));
               void refreshStubTelemetry();
-              api.listMockInbox().then(setInbox).catch(() => {});
-              api.listMoInbox().then(setMoInbox).catch(() => {});
+              api.listMockInbox().then(setInbox).catch(() => refreshFailed('下行收件箱'));
+              api.listMoInbox().then(setMoInbox).catch(() => refreshFailed('上行记录'));
             }}
           />
         )}
         {activeTab === 'channels' && (
           <ChannelsPage
+            mocks={mocks}
+            draft={channelDraft}
+            setDraft={setChannelDraft}
             channels={channels}
             poolStatuses={channelPoolStatuses}
             onRefresh={() => {
-              api.listChannels().then(setChannels).catch(() => {});
+              api.listChannels().then(setChannels).catch(() => refreshFailed('通道列表'));
               api
                 .getChannelPoolStatus()
                 .then((list) =>
@@ -618,7 +647,7 @@ export default function App() {
                     Object.fromEntries(list.map((st) => [st.channelId, st]))
                   )
                 )
-                .catch(() => {});
+                .catch(() => refreshFailed('通道连接状态'));
             }}
           />
         )}
@@ -636,13 +665,32 @@ export default function App() {
         )}
         {activeTab === 'reports' && (
           <ReportsPage
+            hasDraft={!!loadTestDraftRef.current}
+            onDeleted={(id, next) => {
+              if (latestHistoryRun?.id !== id) return;
+              setLatestHistoryRun(next);
+              if (!activeRun && !activeRuns.length) {
+                setHistorySeries([]);
+                setLatestSnapshot(next?.summary ?? null);
+              }
+            }}
             onRerunConfig={(cfg) => {
+              rememberDraft();
               setPrefillConfig(cfg);
               setActiveTab('loadtest');
             }}
           />
         )}
       </Layout>
+  );
+
+  return (
+    <>
+      <ConfirmProvider scope={authLocked ? 'locked' : activeTab}>
+        <div hidden={authLocked} className={authLocked ? undefined : 'contents'}>
+          {workspace}
+        </div>
+      </ConfirmProvider>
 
       {authLocked && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-xs">
@@ -676,6 +724,6 @@ export default function App() {
           </form>
         </div>
       )}
-    </ToastProvider>
+    </>
   );
 }

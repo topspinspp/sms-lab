@@ -69,6 +69,7 @@ test.describe.serial('P2: Advanced UI Interactions, Safety Guards & Regression S
     await rowAgain.getByRole('button', { name: '启用', exact: true }).click();
     await expect(rowAgain.getByRole('button', { name: '停用', exact: true })).toBeVisible();
     await rowAgain.locator('button[title="删除通道"]').click();
+    await page.getByRole('alertdialog').getByRole('button', { name: '确认删除' }).click();
     await expect(rowAgain).toHaveCount(0);
 
     expect(pageErrors).toEqual([]);

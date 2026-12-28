@@ -32,6 +32,7 @@ export async function sendRunWebhookNotification(
   const summaryText =
     `[SMS-Lab 压测完成通知]\n` +
     `任务: ${run.name} (${run.status})\n` +
+    (s?.failureReason ? `失败原因: ${s.failureReason}\n` : '') +
     `总 PDU / 逻辑短信: ${s?.totalPduSent ?? 0} / ${s?.totalLogicalSent ?? 0}\n` +
     `提交成功率: ${s?.submitSuccessRate ?? 100}% | P95: ${s?.submitLatency.p95 ?? 0}ms | P99: ${s?.submitLatency.p99 ?? 0}ms\n` +
     `回执送达率: ${s?.reportDeliveryRate ?? 100}% (${s?.totalReportsDelivered ?? 0} 条)\n` +

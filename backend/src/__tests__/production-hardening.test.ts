@@ -74,7 +74,7 @@ describe('Production Hardening: Per-Channel Connections, Weighted Dispatch, Auth
         loadWorkers: 1,
         enableReportTracking: false,
         drainTimeoutSec: 0,
-        scenarios: [{ templateId: 'tpl-verify-code', weight: 1 }],
+        scenarios: [{ templateId: 'tpl-normal-otp', weight: 1 }],
       }),
     });
     assert.equal(startRes.status, 201);
@@ -115,7 +115,7 @@ describe('Production Hardening: Per-Channel Connections, Weighted Dispatch, Auth
         loadWorkers: 1,
         enableReportTracking: false,
         drainTimeoutSec: 0,
-        scenarios: [{ templateId: 'tpl-verify-code', weight: 1 }],
+        scenarios: [{ templateId: 'tpl-normal-otp', weight: 1 }],
       }),
     });
     assert.equal(startRes.status, 201);
@@ -303,7 +303,7 @@ describe('Production Hardening: Per-Channel Connections, Weighted Dispatch, Auth
             phoneMode: 'sequence',
             phonePrefix: '1380013',
             phonePool: [],
-            scenarios: [{ templateId: 'tpl-verify-code', weight: 1 }],
+            scenarios: [{ templateId: 'tpl-normal-otp', weight: 1 }],
             enableReportTracking: false,
             drainTimeoutSec: 0,
             normalizeCrlf: false,

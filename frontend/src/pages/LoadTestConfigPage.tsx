@@ -1,4 +1,8 @@
-import { useEffect, useRef, useState } from 'react';
+import { dispatchTarget, isLocalMock, type MockGatewayConfig } from '@sms-lab/shared';
+import { SecretInput } from '../components/SecretField.tsx';
+import { useConfirmAction } from '../components/ConfirmAction.tsx';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { inRange, integerInRange, isPhoneNumber, isHttpUrl, parseCsvDataPool, serializeCsvDataPool } from '@sms-lab/shared';
 import type {
   ChannelConfig,
   ChannelDispatchMode,
@@ -34,32 +38,6 @@ const DEFAULT_STAGES: LoadStage[] = [
   { label: '峰值冲刺', durationSec: 5, startQps: 100, endQps: 250 },
   { label: '平滑降载', durationSec: 5, startQps: 250, endQps: 20 },
 ];
-
-function parseCsvDataPool(raw: string): {
-  columns: string[];
-  rows: Array<Record<string, string>>;
-} {
-  const lines = raw
-    .replace(/^\uFEFF/, '')
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean);
-  if (lines.length < 2) return { columns: [], rows: [] };
-  const splitLine = (line: string) =>
-    line.split(',').map((c) => c.trim().replace(/^"(.*)"$/, '$1'));
-  const columns = splitLine(lines[0]).filter(Boolean);
-  if (columns.length === 0) return { columns: [], rows: [] };
-  const rows: Array<Record<string, string>> = [];
-  for (let i = 1; i < lines.length; i++) {
-    const cells = splitLine(lines[i]);
-    const row: Record<string, string> = {};
-    for (let c = 0; c < columns.length; c++) {
-      row[columns[c]] = cells[c] ?? '';
-    }
-    rows.push(row);
-  }
-  return { columns, rows };
-}
 
 function LoadProfilePreviewSvg({
   loadMode,
@@ -210,27 +188,38 @@ export interface LoadTestDraftState {
   autoStopOnBreach: boolean;
   webhookUrl: string;
   selectedPlanId: string;
+  planNameInput: string;
+  customMixedScenarios: ScenarioWeight[] | null;
+  autoThrottleOnBreach: boolean;
+  maxPendingReports: number;
+  schemeUse5Stage: boolean;
   weights: Record<string, number>;
   weightsInitialized: boolean;
 }
 
 export function LoadTestConfigPage({
   channels,
+  mocks,
   templates,
   isRunning,
   occupiedChannelIds = [],
   draft,
   onDraftChange,
+  onBeforeReplace,
+  onRestore,
   prefillConfig,
   onConsumePrefill,
   onSelectedChannelsChange,
   onStarted,
 }: {
   channels: ChannelConfig[];
+  mocks: MockGatewayConfig[];
   templates: SmsTemplate[];
   isRunning: boolean;
   occupiedChannelIds?: string[];
   draft?: LoadTestDraftState | null;
+  onBeforeReplace: () => void;
+  onRestore?: () => void;
   onDraftChange?: (draft: LoadTestDraftState) => void;
   prefillConfig?: LoadTestConfig | null;
   onConsumePrefill?: () => void;
@@ -238,6 +227,7 @@ export function LoadTestConfigPage({
   onStarted: () => void;
 }) {
   const { pushToast } = useToast();
+  const confirm = useConfirmAction();
   const [name, setName] = useState(draft?.name ?? '三大运营商全场景混压测试');
   const [selectedChannels, setSelectedChannels] = useState<string[]>(
     draft?.selectedChannels ?? []
@@ -310,21 +300,34 @@ export function LoadTestConfigPage({
   const [autoStopOnBreach, setAutoStopOnBreach] = useState(
     draft?.autoStopOnBreach ?? true
   );
-  const [autoThrottleOnBreach, setAutoThrottleOnBreach] = useState(false);
-  const [maxPendingReports, setMaxPendingReports] = useState(50000);
-  const [customMixedScenarios, setCustomMixedScenarios] = useState<ScenarioWeight[] | null>(null);
-  const [schemeUse5Stage, setSchemeUse5Stage] = useState(false);
+  const [autoThrottleOnBreach, setAutoThrottleOnBreach] = useState(draft?.autoThrottleOnBreach ?? false);
+  const [maxPendingReports, setMaxPendingReports] = useState(draft?.maxPendingReports ?? 50000);
+  const [customMixedScenarios, setCustomMixedScenarios] = useState<ScenarioWeight[] | null>(draft?.customMixedScenarios ?? null);
+  const [schemeUse5Stage, setSchemeUse5Stage] = useState(draft?.schemeUse5Stage ?? false);
   const [webhookUrl, setWebhookUrl] = useState(draft?.webhookUrl ?? '');
 
   const [plans, setPlans] = useState<LoadTestPlan[]>([]);
   const [selectedPlanId, setSelectedPlanId] = useState(draft?.selectedPlanId ?? '');
-  const [planNameInput, setPlanNameInput] = useState('');
+  const [planNameInput, setPlanNameInput] = useState(draft?.planNameInput ?? '');
+  const [savingPlan, setSavingPlan] = useState(false);
 
   const [weights, setWeights] = useState<Record<string, number>>(draft?.weights ?? {});
   const weightsInitializedRef = useRef(Boolean(draft?.weightsInitialized));
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [errorField, setErrorField] = useState<string>();
+  const validationProps = (name: string) => error && errorField === name
+    ? { 'aria-invalid': true, 'aria-describedby': 'config-error' }
+    : {};
+  const [attempt, setAttempt] = useState(0);
+  const errorRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!error) return;
+    const field = document.querySelector<HTMLElement>('[aria-describedby="config-error"]') ?? errorRef.current;
+    field?.focus({ preventScroll: true });
+    field?.scrollIntoView({ block: 'center' });
+  }, [error, attempt, errorField]);
 
   useEffect(() => {
     onSelectedChannelsChange?.(selectedChannels);
@@ -376,7 +379,7 @@ export function LoadTestConfigPage({
       maxConsecutiveFailures,
       autoStopOnBreach,
       webhookUrl,
-      selectedPlanId,
+      selectedPlanId, planNameInput, customMixedScenarios, autoThrottleOnBreach, maxPendingReports, schemeUse5Stage,
       weights,
       weightsInitialized: weightsInitializedRef.current,
     });
@@ -426,11 +429,13 @@ export function LoadTestConfigPage({
     maxConsecutiveFailures,
     autoStopOnBreach,
     webhookUrl,
-    selectedPlanId,
+    selectedPlanId, planNameInput, customMixedScenarios, autoThrottleOnBreach, maxPendingReports, schemeUse5Stage,
     weights,
   ]);
 
   const applyConfig = (cfg: LoadTestConfig) => {
+    setErrorField(undefined);
+    setError(null);
     setName(cfg.name);
     const validIds =
       channels.length > 0
@@ -439,6 +444,9 @@ export function LoadTestConfigPage({
           )
         : cfg.channelIds;
     setSelectedChannels(Array.from(new Set(validIds)));
+    if (validIds.length !== cfg.channelIds.length) {
+      setError('部分通道已停用或被删除，已从选择中移除。请核对目标通道后再启动。');
+    }
     setLoadMode(cfg.loadMode);
     setRateLimitUnit(cfg.rateLimitUnit ?? 'logical');
     setBatchPhonesPerSubmit(cfg.batchPhonesPerSubmit ?? 1);
@@ -464,14 +472,7 @@ export function LoadTestConfigPage({
     setPhonePrefix(cfg.phonePrefix);
     setPhonePoolText((cfg.phonePool ?? []).join('\n'));
     if (cfg.stages && cfg.stages.length > 0) setStages(cfg.stages);
-    if (cfg.csvDataPool && cfg.csvDataPool.length > 0) {
-      const cols = Object.keys(cfg.csvDataPool[0]);
-      setCsvText(
-        [cols.join(','), ...cfg.csvDataPool.map((r) => cols.map((c) => r[c] ?? '').join(','))].join(
-          '\n'
-        )
-      );
-    }
+    setCsvText(serializeCsvDataPool(cfg.csvDataPool ?? []));
     if (cfg.probeConfig) {
       setProbeEnabled(cfg.probeConfig.enabled);
       setProbeIntervalSec(cfg.probeConfig.intervalSec);
@@ -500,16 +501,18 @@ export function LoadTestConfigPage({
     }
     setWebhookUrl(cfg.webhookUrl ?? '');
     if (cfg.webhookUrl) setAdvancedOpen(true);
+    const mixed = cfg.scenarios.some((s) => s.customContent || s.batchSize || s.category);
+    setCustomMixedScenarios(mixed ? cfg.scenarios : null);
     const nextW: Record<string, number> = {};
     for (const s of cfg.scenarios) {
-      nextW[s.templateId] = s.weight;
+      if (!mixed) nextW[s.templateId] = s.weight;
     }
     weightsInitializedRef.current = true;
     setWeights(nextW);
   };
 
   useEffect(() => {
-    api.listPlans().then(setPlans).catch(() => {});
+    api.listPlans().then(setPlans).catch(() => pushToast('error', '压测方案加载失败，请稍后重试'));
   }, []);
 
   // Reconcile selectedChannels whenever channels change (prune disabled or deleted channels)
@@ -525,6 +528,8 @@ export function LoadTestConfigPage({
 
   useEffect(() => {
     if (prefillConfig) {
+      setSelectedPlanId('');
+      setPlanNameInput('');
       applyConfig(prefillConfig);
       onConsumePrefill?.();
       pushToast('info', `已回填配置：「${prefillConfig.name}」`);
@@ -546,7 +551,7 @@ export function LoadTestConfigPage({
     phonePoolText
       .split(/[\s,;]+/)
       .map((s) => s.trim())
-      .filter((s) => s.length >= 3);
+      .filter(Boolean);
 
   const toggleChannel = (id: string) => {
     setSelectedChannels((prev) =>
@@ -554,17 +559,22 @@ export function LoadTestConfigPage({
     );
   };
 
+  const localIds = channels.filter((ch) => isLocalMock(ch, mocks)).map((ch) => ch.id);
   const selectAllScenariosMix = () => {
     const next: Record<string, number> = {};
     for (const t of templates) {
       next[t.id] = 1;
     }
+    setError(null);
     setWeights(next);
-    setSelectedChannels(channels.filter((c) => c.enabled !== false).map((c) => c.id));
-    pushToast('info', '已勾选全部已启用协议通道与全场景混合模板');
+    setCustomMixedScenarios(null);
+    // The quick preset must never silently add external gateways.
+    if (!selectedChannels.length) setSelectedChannels(localIds);
+    pushToast('info', selectedChannels.length ? '已选全部模板，保留原目标通道' :
+      localIds.length ? '已选全部模板与本机模拟通道' : '已选全部模板，请手动选择目标通道');
   };
 
-  const activeScenariosCount = Object.values(weights).filter((w) => w > 0).length;
+  const activeScenariosCount = customMixedScenarios?.length ?? Object.values(weights).filter((w) => w > 0).length;
   const isPureHttpV3Selected =
     selectedChannels.length > 0 &&
     selectedChannels.every((id) => channels.find((c) => c.id === id)?.protocol === 'http_v3');
@@ -585,14 +595,18 @@ export function LoadTestConfigPage({
     : selectedChannels.length * Math.max(1, connectionsPerChannel);
   const totalWindowSlots = totalConnections * Math.max(1, windowSize);
   const parsedPool = parsePhonePool();
-  const parsedCsv = parseCsvDataPool(csvText);
+  const parsedCsv = useMemo(() => parseCsvDataPool(csvText), [csvText]);
   const overlappingSelected = selectedChannels.filter((id) => occupiedChannelIds.includes(id));
 
   const applyHttpV3MixedPreset = (scene: 1 | 2 | 3 | 4) => {
-    const v3Ids = channels
-      .filter((c) => c.protocol === 'http_v3' && c.enabled !== false)
-      .map((c) => c.id);
-    if (v3Ids.length > 0) setSelectedChannels(v3Ids);
+    if (!isPureHttpV3Selected) {
+      pushToast('error', '请先在步骤 1 只勾选要测试的 HTTP V3 通道，未更改当前配置');
+      return;
+    }
+    onBeforeReplace();
+    setError(null);
+    setSelectedPlanId('');
+    setPlanNameInput('');
 
     const batchItem: ScenarioWeight = {
       templateId: 'v3-batch',
@@ -662,6 +676,7 @@ export function LoadTestConfigPage({
   };
 
   const buildConfig = (): LoadTestConfig | null => {
+    setErrorField(undefined);
     const scenarios: ScenarioWeight[] =
       customMixedScenarios && customMixedScenarios.length > 0
         ? customMixedScenarios.filter((s) => s.weight > 0)
@@ -677,13 +692,86 @@ export function LoadTestConfigPage({
       setError('请至少勾选一个短信场景模板（权重需大于 0）');
       return null;
     }
-    if (phoneMode === 'pool' && parsedPool.length === 0) {
-      setError('自定义号码池模式下请导入或粘贴至少一个有效手机号');
+    if (
+      channels.some((ch) => selectedChannels.includes(ch.id) && ch.protocol === 'smpp34') &&
+      scenarios.some((s) => (s.batchSize ?? batchPhonesPerSubmit) > 1)
+    ) {
+      setError('SMPP 通道每次只能提交一个号码，请将单包群发人数和各场景批量设为 1');
       return null;
     }
-    if (phoneMode === 'csv' && parsedCsv.rows.length === 0) {
-      setError('多列 CSV 参数化模式下请提供表头与至少 1 行数据');
+    const invalid = (reason: string, field?: string, advanced = false) => {
+      if (advanced) setAdvancedOpen(true);
+      setErrorField(field);
+      setError(reason);
       return null;
+    };
+    if (selectedChannels.some((id) => !channels.some((c) => c.id === id && c.enabled !== false))) {
+      return invalid('选择的通道已停用或不存在，请重新选择');
+    }
+    if (scenarios.some((s) => s.customContent ? !s.customContent.trim() : !templates.some((t) => t.id === s.templateId))) {
+      return invalid('方案中的短信模板已失效，请在步骤 3 清空并重新选择场景模板');
+    }
+    if (!integerInRange(batchPhonesPerSubmit, 1, 1000) ||
+        scenarios.some((s) => !integerInRange(s.batchSize ?? batchPhonesPerSubmit, 1, 1000))) {
+      return invalid('单包群发人数需为 1 到 1000 之间的整数', 'batchPhonesPerSubmit');
+    }
+    if (!isPureHttpV3Selected && scenarios.some((s) => (s.batchSize ?? batchPhonesPerSubmit) > 100)) {
+      return invalid('非 HTTP V3 通道单包最多支持 100 个号码，请调整批量或重新选择通道', 'batchPhonesPerSubmit');
+    }
+    if (channelDispatchMode === 'weighted' && selectedChannels.some((id) => !integerInRange(channelWeights[id] ?? 1, 1, 100))) {
+      return invalid('通道权重需为 1 到 100 之间的整数');
+    }
+    if (packetCaptureMode === 'sample' && !integerInRange(packetSampleRate, 1, 10000)) {
+      return invalid('抓包采样间隔须为 1 到 10000 之间的整数', 'packetSampleRate');
+    }
+    if (!integerInRange(loadWorkers, 0, 16)) return invalid('工作线程数须为 0 到 16 之间的整数', 'loadWorkers');
+    const useTargetQps = loadMode === 'constant' || loadMode === 'fixed_count';
+    if (useTargetQps && !inRange(targetQps, 1, 100000)) return invalid('目标速率需在 1 到 100000 之间', 'targetQps');
+    if (loadMode === 'fixed_count' && !integerInRange(totalMessages, 1, Number.MAX_SAFE_INTEGER)) {
+      return invalid('固定总量必须是正整数', 'totalMessages');
+    }
+    if (loadMode === 'step' && (!inRange(stepStartQps, 1, stepMaxQps) ||
+        !inRange(stepMaxQps, 1, 100000) || stepIncrementQps < 1 || stepIntervalSec < 1)) {
+      return invalid('阶梯起始速率不能超过上限，步长和间隔必须大于 0', 'stepStartQps');
+    }
+    if (loadMode === 'burst' && (!inRange(burstBaseQps, 1, burstPeakQps) ||
+        !inRange(burstPeakQps, 1, 100000) || !inRange(burstPeakSec, 1, burstCycleSec) || burstCycleSec < 2)) {
+      return invalid('脉冲峰值不能低于基准速率，峰值时长不能超过周期，周期至少 2 秒', 'burstPeakQps');
+    }
+    if (loadMode === 'stages' && (stages.length > 50 || stages.some((s) =>
+        !integerInRange(s.durationSec, 1, 86400) || !inRange(s.startQps, 1, 100000) || !inRange(s.endQps, 1, 100000)))) {
+      return invalid('最多设置 50 个阶段，每阶段时长需为正整数，速率需在 1 到 100000 之间');
+    }
+    const duration = loadMode === 'stages' ? stages.reduce((sum, s) => sum + s.durationSec, 0) : durationSec;
+    if (loadMode !== 'fixed_count' && !integerInRange(duration, 1, 86400)) {
+      return invalid('压测总时长需为 1 到 86400 之间的整数秒', 'durationSec');
+    }
+    if ((!useChannelConnections && !integerInRange(connectionsPerChannel, 1, maxConnectionsLimit)) ||
+        !integerInRange(windowSize, 1, 2048)) return invalid('请检查连接数及滑动窗口范围',
+      !useChannelConnections && !integerInRange(connectionsPerChannel, 1, maxConnectionsLimit) ? 'connectionsPerChannel' : 'windowSize');
+    if (!inRange(drainTimeoutSec, 0, 30)) return invalid('回执排空时间需在 0 到 30 秒之间', 'drainTimeoutSec');
+    if (webhookUrl.trim() && !isHttpUrl(webhookUrl.trim())) return invalid('Webhook 需为有效的 http:// 或 https:// 地址', 'webhookUrl', true);
+    if (probeEnabled && (!inRange(probeIntervalSec, 2, 600) || probeContent.length > 1000)) {
+      return invalid('探针间隔需在 2 到 600 秒之间，正文最多 1000 个字符',
+        !inRange(probeIntervalSec, 2, 600) ? 'probeIntervalSec' : 'probeContent', true);
+    }
+    if (slaEnabled && (!inRange(minSuccessRatePct, 0, 100) || maxP99LatencyMs < 0 ||
+        !integerInRange(maxConsecutiveFailures, 0, Number.MAX_SAFE_INTEGER) ||
+        !integerInRange(maxPendingReports, 0, Number.MAX_SAFE_INTEGER))) return invalid('请检查 SLA 成功率和阈值范围',
+        !inRange(minSuccessRatePct, 0, 100) ? 'minSuccessRatePct' :
+          maxP99LatencyMs < 0 ? 'maxP99LatencyMs' :
+            !integerInRange(maxConsecutiveFailures, 0, Number.MAX_SAFE_INTEGER) ? 'maxConsecutiveFailures' : 'maxPendingReports', true);
+    if ((phoneMode === 'sequence' || phoneMode === 'random') && !/^\d{7}$/.test(phonePrefix.trim())) {
+      return invalid('号段前缀须为 7 位数字', 'phonePrefix');
+    }
+    if (phoneMode === 'pool' && parsedPool.some((s) => !isPhoneNumber(s))) {
+      return invalid('号码池中含无效号码，请检查数字、长度和分隔符', 'phonePoolText');
+    }
+    if (phoneMode === 'pool' && parsedPool.length === 0) {
+      return invalid('自定义号码池模式下请导入或粘贴至少一个有效手机号', 'phonePoolText');
+    }
+    if (phoneMode === 'csv' && parsedCsv.rows.length === 0) {
+      return invalid(parsedCsv.error ?? '请提供 CSV 表头与至少 1 行数据', 'csvText');
     }
     if (loadMode === 'stages' && stages.length === 0) {
       setError('多阶段曲线模式下请至少添加 1 个压测阶段');
@@ -691,27 +779,24 @@ export function LoadTestConfigPage({
     }
 
     return {
-      name,
+      name: name.trim() || '短信协议压测任务',
       channelIds: selectedChannels,
       loadMode,
       rateLimitUnit,
       batchPhonesPerSubmit,
-      targetQps,
-      stepStartQps,
-      stepIncrementQps,
-      stepIntervalSec,
-      stepMaxQps,
-      burstBaseQps,
-      burstPeakQps,
-      burstCycleSec,
-      burstPeakSec,
+      targetQps: inRange(targetQps, 1, 100000) ? targetQps : 100,
+      stepStartQps: stepStartQps >= 1 ? stepStartQps : 20,
+      stepIncrementQps: stepIncrementQps >= 1 ? stepIncrementQps : 30,
+      stepIntervalSec: stepIntervalSec >= 1 ? stepIntervalSec : 5,
+      stepMaxQps: stepMaxQps >= 1 ? stepMaxQps : 200,
+      burstBaseQps: burstBaseQps >= 1 ? burstBaseQps : 30,
+      burstPeakQps: burstPeakQps >= 1 ? burstPeakQps : 300,
+      burstCycleSec: burstCycleSec >= 2 ? burstCycleSec : 12,
+      burstPeakSec: burstPeakSec >= 1 ? burstPeakSec : 4,
       stages: loadMode === 'stages' ? stages : undefined,
-      totalMessages,
-      durationSec:
-        loadMode === 'stages'
-          ? stages.reduce((acc, s) => acc + Math.max(1, s.durationSec || 1), 0)
-          : durationSec,
-      connectionsPerChannel,
+      totalMessages: integerInRange(totalMessages, 1, Number.MAX_SAFE_INTEGER) ? totalMessages : 1000,
+      durationSec: integerInRange(duration, 1, 86400) ? duration : 20,
+      connectionsPerChannel: integerInRange(connectionsPerChannel, 1, maxConnectionsLimit) ? connectionsPerChannel : 2,
       useChannelConnections,
       channelDispatchMode,
       channelWeights:
@@ -727,8 +812,8 @@ export function LoadTestConfigPage({
       encodingMode,
       udhMode,
       phoneMode,
-      phonePrefix,
-      phonePool: parsedPool,
+      phonePrefix: phonePrefix.trim(),
+      phonePool: phoneMode === 'pool' ? parsedPool : [],
       csvDataPool: phoneMode === 'csv' ? parsedCsv.rows : undefined,
       probeConfig: probeEnabled
         ? {
@@ -760,9 +845,12 @@ export function LoadTestConfigPage({
   };
 
   const handleSavePlan = async () => {
+    setAttempt(i => i + 1);
     setError(null);
     const cfg = buildConfig();
     if (!cfg) return;
+    if (savingPlan) return;
+    setSavingPlan(true);
     const planTitle = planNameInput.trim() || name.trim() || '未命名方案';
     try {
       const saved = await api.createPlan({
@@ -770,13 +858,14 @@ export function LoadTestConfigPage({
         name: planTitle,
         config: cfg,
       });
-      const updated = await api.listPlans();
-      setPlans(updated);
+      setPlans((prev) => [saved, ...prev.filter((p) => p.id !== saved.id)]);
       setSelectedPlanId(saved.id);
       setPlanNameInput(saved.name);
       pushToast('success', `压测方案「${saved.name}」已保存`);
     } catch (err) {
       pushToast('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingPlan(false);
     }
   };
 
@@ -786,6 +875,7 @@ export function LoadTestConfigPage({
       await api.deletePlan(selectedPlanId);
       setPlans((prev) => prev.filter((p) => p.id !== selectedPlanId));
       setSelectedPlanId('');
+      setPlanNameInput('');
       pushToast('info', '已删除所选压测方案');
     } catch (err) {
       pushToast('error', err instanceof Error ? err.message : String(err));
@@ -798,7 +888,7 @@ export function LoadTestConfigPage({
       if (phoneMode === 'csv') {
         const res = parseCsvDataPool(text);
         if (res.rows.length === 0) {
-          pushToast('error', '未在 CSV 文件中识别到有效表头和数据行');
+          pushToast('error', res.error ?? '未在 CSV 文件中识别到有效表头和数据行');
           return;
         }
         setCsvText(text.trim());
@@ -806,9 +896,13 @@ export function LoadTestConfigPage({
         return;
       }
       const cleaned = text
-        .split(/[\r\n,;]+/)
+        .split(/[\s,;]+/)
         .map((s) => s.trim())
-        .filter((s) => /^\+?\d{5,20}$/.test(s));
+        .filter(Boolean);
+      if (cleaned.some((s) => !isPhoneNumber(s))) {
+        pushToast('error', '号码文件包含无效号码，未覆盖当前号码池');
+        return;
+      }
       if (cleaned.length === 0) {
         pushToast('error', '未在文件中识别到合法手机号格式');
         return;
@@ -821,13 +915,39 @@ export function LoadTestConfigPage({
   };
 
   const handleStart = async () => {
+    setAttempt(i => i + 1);
+    if (submitting) return;
     setError(null);
     const cfg = buildConfig();
     if (!cfg) return;
 
+    const targets = cfg.channelIds.map((id) => channels.find((ch) => ch.id === id)!);
+    const expected = targets.map((ch) => dispatchTarget(ch, mocks));
+    const start = () => submitRun(cfg, expected);
+    if (expected.some((target) => !target.local)) {
+      const unit = cfg.rateLimitUnit === 'sms' ? '条' : cfg.rateLimitUnit === 'pdu' ? 'PDU' : '条逻辑短信';
+      const peak = cfg.loadMode === 'stages' ? Math.max(...(cfg.stages ?? []).flatMap((s) => [s.startQps, s.endQps])) :
+        cfg.loadMode === 'step' ? cfg.stepMaxQps : cfg.loadMode === 'burst' ? cfg.burstPeakQps : cfg.targetQps;
+      const volume = cfg.loadMode === 'fixed_count' ? cfg.totalMessages.toLocaleString() + ' 条逻辑短信' :
+        cfg.durationSec + ' 秒，按峰值估算 ' + Math.ceil(peak * cfg.durationSec).toLocaleString() + ' ' + unit;
+      const list = targets.map((ch, i) => (expected[i].local ? '本机' : '外部') +
+        ' · ' + ch.name + '（' + ch.host + ':' + ch.port + '）').join('\n');
+      confirm({
+        title: '确认外部通道压测',
+        detail: list + '\n总峰值 ' + peak.toLocaleString() + ' ' + unit + '/秒，' + volume +
+          '。批量和分片可能影响实际发送量，请核对目标与号码范围。',
+        accept: '确认启动压测',
+        run: start,
+      });
+      return;
+    }
+    await start();
+  };
+
+  const submitRun = async (cfg: LoadTestConfig, expected: ReturnType<typeof dispatchTarget>[]) => {
     setSubmitting(true);
     try {
-      await api.startLoadTest(cfg);
+      await api.startLoadTest(cfg, expected);
       pushToast('success', `压测任务「${name}」已启动`);
       onStarted();
     } catch (err) {
@@ -840,11 +960,17 @@ export function LoadTestConfigPage({
   };
 
   return (
-    <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-[minmax(0,1fr)_328px]">
+    <div onChangeCapture={() => setError(null)} className="grid grid-cols-1 items-start gap-6 lg:grid-cols-[minmax(0,1fr)_328px]">
       {/* Left Main 3-Step Configuration */}
       <div className="min-w-0 space-y-5">
+        {onRestore && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-line bg-panel px-4 py-2 text-xs">
+            载入前的压测编排已暂存
+            <button type="button" className="font-medium text-brand" onClick={onRestore}>恢复之前的草稿</button>
+          </div>
+        )}
         {error && (
-          <div className="rounded-[10px] border border-danger/40 bg-danger/10 px-4 py-3 text-sm text-danger">
+          <div id="config-error" ref={errorRef} role="alert" tabIndex={-1} className="rounded-[10px] border border-danger/40 bg-danger/10 px-4 py-3 text-sm text-danger">
             {error}
           </div>
         )}
@@ -856,9 +982,12 @@ export function LoadTestConfigPage({
             <div className="flex flex-wrap items-center gap-2.5 text-xs">
               <span className="font-semibold text-ink">压测方案模板</span>
               <select
+                aria-label="选择已存方案"
                 value={selectedPlanId}
+                disabled={savingPlan}
                 onChange={(e) => {
                   const pid = e.target.value;
+                  if (pid) onBeforeReplace();
                   setSelectedPlanId(pid);
                   const found = plans.find((p) => p.id === pid);
                   if (found) {
@@ -879,7 +1008,13 @@ export function LoadTestConfigPage({
               {selectedPlanId && (
                 <button
                   type="button"
-                  onClick={handleDeletePlan}
+                  disabled={savingPlan}
+                  onClick={() => confirm({
+                    title: '删除压测方案',
+                    detail: `确定删除「${plans.find((p) => p.id === selectedPlanId)?.name ?? selectedPlanId}」吗？已保存的方案将无法恢复。`,
+                    accept: '确认删除',
+                    run: handleDeletePlan,
+                  })}
                   title="删除所选方案"
                   className="inline-flex h-8 items-center gap-1 rounded-[6px] border border-line-strong bg-bench px-2.5 text-xs text-ink-2 transition-colors hover:border-danger hover:text-danger"
                 >
@@ -891,18 +1026,20 @@ export function LoadTestConfigPage({
 
             <div className="flex items-center gap-2">
               <input
-                value={planNameInput}
+                disabled={savingPlan}
+                aria-label="方案名称" value={planNameInput}
                 onChange={(e) => setPlanNameInput(e.target.value)}
                 placeholder="方案名称（默认同任务名）"
                 className="h-8 w-44 rounded-[6px] border border-line-strong bg-bench px-2.5 text-xs text-ink focus:border-brand focus:bg-panel focus:outline-none"
               />
               <button
                 type="button"
+                disabled={savingPlan}
                 onClick={handleSavePlan}
                 className="inline-flex h-8 items-center gap-1.5 rounded-[6px] border border-brand/40 bg-brand/10 px-3 text-xs font-medium text-brand transition-colors hover:bg-brand/15"
               >
                 <BookmarkPlus className="h-3.5 w-3.5" />
-                <span>{selectedPlanId ? '更新方案' : '保存当前方案'}</span>
+                <span>{savingPlan ? '正在保存…' : selectedPlanId ? '更新方案' : '保存当前方案'}</span>
               </button>
             </div>
           </div>
@@ -966,22 +1103,22 @@ export function LoadTestConfigPage({
               <div className="grid grid-cols-1 gap-2 pt-1 sm:grid-cols-3">
                 {customMixedScenarios.map((sc, idx) => (
                   <div
-                    key={sc.templateId}
+                    key={sc.templateId + idx}
                     className="flex items-center justify-between gap-2 rounded-[8px] border border-line bg-panel px-3 py-2"
                   >
                     <div className="min-w-0">
                       <div className="truncate font-medium text-ink">{sc.label || sc.category}</div>
                       <div className="text-[11px] text-ink-3 tabular-nums">
-                        占比 {sc.weight}% · {sc.batchSize ?? 1} 号/req
+                        权重 {sc.weight} · {sc.batchSize ?? batchPhonesPerSubmit} 号/req
                       </div>
                     </div>
                     <input
                       type="number"
                       min={1}
                       max={1000}
-                      value={sc.batchSize ?? 1}
+                      aria-label={'场景 ' + (idx + 1) + ' 单请求号码数'} value={sc.batchSize ?? batchPhonesPerSubmit}
                       onChange={(e) => {
-                        const v = Math.max(1, Math.min(1000, Number(e.target.value) || 1));
+                        const v = Number(e.target.value);
                         setCustomMixedScenarios((prev) =>
                           prev ? prev.map((it, i) => (i === idx ? { ...it, batchSize: v } : it)) : prev
                         );
@@ -1011,23 +1148,22 @@ export function LoadTestConfigPage({
             <div className="inline-flex items-center divide-x divide-line overflow-hidden rounded-[6px] border border-line bg-bench text-xs">
               <button
                 type="button"
+                disabled={!channels.length}
                 onClick={() =>
                   setSelectedChannels(channels.filter((c) => c.enabled !== false).map((c) => c.id))
                 }
-                className="h-7 px-3 text-ink-2 transition-colors hover:bg-panel hover:text-brand"
+                className="h-7 px-3 text-ink-2 transition-colors hover:bg-panel hover:text-brand disabled:opacity-50"
               >
                 全选
               </button>
               <button
                 type="button"
-                onClick={() =>
-                  setSelectedChannels(
-                    channels
-                      .filter((c) => c.isBuiltinMock && c.enabled !== false)
-                      .map((c) => c.id)
-                  )
-                }
-                className="h-7 px-3 text-ink-2 transition-colors hover:bg-panel hover:text-brand"
+                disabled={!channels.length}
+                onClick={() => {
+                  setSelectedChannels(localIds);
+                  if (!localIds.length) pushToast('info', '没有匹配运行中本机挡板的内置通道');
+                }}
+                className="h-7 px-3 text-ink-2 transition-colors hover:bg-panel hover:text-brand disabled:opacity-50"
               >
                 仅内置 Mock
               </button>
@@ -1075,6 +1211,9 @@ export function LoadTestConfigPage({
                         <span className="truncate text-[13px] font-medium text-ink">
                           {ch.name}
                         </span>
+                        {isEnabled && !isLocalMock(ch, mocks) && (
+                          <span className="shrink-0 text-xs font-medium text-warn">外部目标</span>
+                        )}
                         {!isEnabled && (
                           <span className="shrink-0 rounded bg-well px-1.5 py-0.5 text-[11px] font-medium text-ink-3">
                             已停用
@@ -1137,10 +1276,11 @@ export function LoadTestConfigPage({
           <div className="space-y-4 p-5">
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div>
-                <label className="mb-1.5 block text-xs font-medium text-ink-2">
+                <label htmlFor="load-name" className="mb-1.5 block text-xs font-medium text-ink-2">
                   任务名称
                 </label>
                 <input
+                  id="load-name"
                   value={name}
                   onChange={(e) => setName(e.target.value)}
                   className="h-9 w-full rounded-[6px] border border-line-strong bg-panel px-3 text-[13px] text-ink focus:border-brand focus:outline-none"
@@ -1219,7 +1359,7 @@ export function LoadTestConfigPage({
                       className="grid grid-cols-1 items-center gap-2 rounded-[5px] border border-line bg-panel p-2 sm:grid-cols-[1fr_95px_95px_95px_auto]"
                     >
                       <input
-                        value={st.label ?? ''}
+                        aria-label={'阶段 ' + (idx + 1) + ' 名称'} value={st.label ?? ''}
                         onChange={(e) =>
                           setStages((prev) =>
                             prev.map((item, i) =>
@@ -1235,7 +1375,7 @@ export function LoadTestConfigPage({
                         <input
                           type="number"
                           min={1}
-                          value={st.durationSec}
+                          aria-label={'阶段 ' + (idx + 1) + ' 持续秒数'} value={st.durationSec}
                           onChange={(e) =>
                             setStages((prev) =>
                               prev.map((item, i) =>
@@ -1251,7 +1391,7 @@ export function LoadTestConfigPage({
                         <input
                           type="number"
                           min={1}
-                          value={st.startQps}
+                          aria-label={'阶段 ' + (idx + 1) + ' 起始速率'} value={st.startQps}
                           onChange={(e) =>
                             setStages((prev) =>
                               prev.map((item, i) =>
@@ -1267,7 +1407,7 @@ export function LoadTestConfigPage({
                         <input
                           type="number"
                           min={1}
-                          value={st.endQps}
+                          aria-label={'阶段 ' + (idx + 1) + ' 结束速率'} value={st.endQps}
                           onChange={(e) =>
                             setStages((prev) =>
                               prev.map((item, i) =>
@@ -1295,10 +1435,12 @@ export function LoadTestConfigPage({
             <div className="grid grid-cols-2 gap-3 rounded-[8px] bg-bench/80 p-3.5 sm:grid-cols-4">
               {loadMode === 'fixed_count' ? (
                 <div>
-                  <label className="mb-1 block text-xs text-ink-2">总条数 (逻辑短信)</label>
+                  <label htmlFor="load-totalMessages" className="mb-1 block text-xs text-ink-2">总条数 (逻辑短信)</label>
                   <input
+                    id="load-totalMessages"
                     type="number"
                     min={1}
+                    {...validationProps('totalMessages')}
                     value={totalMessages}
                     onChange={(e) => setTotalMessages(Number(e.target.value))}
                     className="w-full rounded-[5px] border border-line-strong bg-panel px-2.5 py-1.5 font-mono text-sm tabular-nums focus:border-brand focus:outline-none"
@@ -1306,10 +1448,12 @@ export function LoadTestConfigPage({
                 </div>
               ) : (
                 <div>
-                  <label className="mb-1 block text-xs text-ink-2">持续时长 (秒)</label>
+                  <label htmlFor="load-durationSec" className="mb-1 block text-xs text-ink-2">持续时长 (秒)</label>
                   <input
+                    id="load-durationSec"
                     type="number"
                     min={1}
+                    {...validationProps('durationSec')}
                     value={durationSec}
                     onChange={(e) => setDurationSec(Number(e.target.value))}
                     className="w-full rounded-[5px] border border-line-strong bg-panel px-2.5 py-1.5 font-mono text-sm tabular-nums focus:border-brand focus:outline-none"
@@ -1319,33 +1463,39 @@ export function LoadTestConfigPage({
 
               {(loadMode === 'constant' || loadMode === 'fixed_count') && (
                 <div>
-                  <label className="mb-1 block text-xs text-ink-2">
+                  <label htmlFor="load-targetQps" className="mb-1 block text-xs text-ink-2">
                     目标速率 ({rateLimitUnit === 'pdu' ? 'PDU/s' : '条/s'})
                   </label>
                   <input
+                    id="load-targetQps"
                     type="number"
                     min={1}
+                    {...validationProps('targetQps')}
                     value={targetQps}
                     onChange={(e) => setTargetQps(Number(e.target.value))}
                     className="w-full rounded-[5px] border border-line-strong bg-panel px-2.5 py-1.5 font-mono text-sm text-brand tabular-nums focus:border-brand focus:outline-none"
                   />
+                  {error && errorField === 'targetQps' && <span className="text-xs text-danger">请填写 1 到 100000 之间的速率</span>}
                 </div>
               )}
 
               {loadMode === 'step' && (
                 <>
                   <div>
-                    <label className="mb-1 block text-xs text-ink-2">起始 QPS</label>
+                    <label htmlFor="load-stepStartQps" className="mb-1 block text-xs text-ink-2">起始 QPS</label>
                     <input
+                      id="load-stepStartQps"
                       type="number"
+                      {...validationProps('stepStartQps')}
                       value={stepStartQps}
                       onChange={(e) => setStepStartQps(Number(e.target.value))}
                       className="w-full rounded-[5px] border border-line-strong bg-panel px-2.5 py-1.5 font-mono text-sm tabular-nums"
                     />
                   </div>
                   <div>
-                    <label className="mb-1 block text-xs text-ink-2">阶梯步长</label>
+                    <label htmlFor="load-stepIncrementQps" className="mb-1 block text-xs text-ink-2">阶梯步长</label>
                     <input
+                      id="load-stepIncrementQps"
                       type="number"
                       value={stepIncrementQps}
                       onChange={(e) => setStepIncrementQps(Number(e.target.value))}
@@ -1353,8 +1503,9 @@ export function LoadTestConfigPage({
                     />
                   </div>
                   <div>
-                    <label className="mb-1 block text-xs text-ink-2">每阶时长 (秒)</label>
+                    <label htmlFor="load-stepIntervalSec" className="mb-1 block text-xs text-ink-2">每阶时长 (秒)</label>
                     <input
+                      id="load-stepIntervalSec"
                       type="number"
                       value={stepIntervalSec}
                       onChange={(e) => setStepIntervalSec(Number(e.target.value))}
@@ -1362,8 +1513,9 @@ export function LoadTestConfigPage({
                     />
                   </div>
                   <div>
-                    <label className="mb-1 block text-xs text-ink-2">峰值上限 QPS</label>
+                    <label htmlFor="load-stepMaxQps" className="mb-1 block text-xs text-ink-2">峰值上限 QPS</label>
                     <input
+                      id="load-stepMaxQps"
                       type="number"
                       value={stepMaxQps}
                       onChange={(e) => setStepMaxQps(Number(e.target.value))}
@@ -1376,8 +1528,9 @@ export function LoadTestConfigPage({
               {loadMode === 'burst' && (
                 <>
                   <div>
-                    <label className="mb-1 block text-xs text-ink-2">基线 QPS</label>
+                    <label htmlFor="load-burstBaseQps" className="mb-1 block text-xs text-ink-2">基线 QPS</label>
                     <input
+                      id="load-burstBaseQps"
                       type="number"
                       value={burstBaseQps}
                       onChange={(e) => setBurstBaseQps(Number(e.target.value))}
@@ -1385,17 +1538,20 @@ export function LoadTestConfigPage({
                     />
                   </div>
                   <div>
-                    <label className="mb-1 block text-xs text-ink-2">峰值 QPS</label>
+                    <label htmlFor="load-burstPeakQps" className="mb-1 block text-xs text-ink-2">峰值 QPS</label>
                     <input
+                      id="load-burstPeakQps"
                       type="number"
+                      {...validationProps('burstPeakQps')}
                       value={burstPeakQps}
                       onChange={(e) => setBurstPeakQps(Number(e.target.value))}
                       className="w-full rounded-[5px] border border-line-strong bg-panel px-2.5 py-1.5 font-mono text-sm tabular-nums"
                     />
                   </div>
                   <div>
-                    <label className="mb-1 block text-xs text-ink-2">周期总长 (秒)</label>
+                    <label htmlFor="load-burstCycleSec" className="mb-1 block text-xs text-ink-2">周期总长 (秒)</label>
                     <input
+                      id="load-burstCycleSec"
                       type="number"
                       value={burstCycleSec}
                       onChange={(e) => setBurstCycleSec(Number(e.target.value))}
@@ -1403,8 +1559,9 @@ export function LoadTestConfigPage({
                     />
                   </div>
                   <div>
-                    <label className="mb-1 block text-xs text-ink-2">峰值持续 (秒)</label>
+                    <label htmlFor="load-burstPeakSec" className="mb-1 block text-xs text-ink-2">峰值持续 (秒)</label>
                     <input
+                      id="load-burstPeakSec"
                       type="number"
                       value={burstPeakSec}
                       onChange={(e) => setBurstPeakSec(Number(e.target.value))}
@@ -1416,7 +1573,7 @@ export function LoadTestConfigPage({
 
               <div>
                 <div className="mb-1 flex items-center justify-between">
-                  <label className="text-xs text-ink-2">
+                  <label htmlFor="load-connectionsPerChannel" className="text-xs text-ink-2">
                     {isPureHttpV3Selected ? '每通道并发 Socket (1-2000)' : '每通道连接数 (1-200)'}
                   </label>
                   <label className="inline-flex cursor-pointer items-center gap-1 text-[11px] text-brand">
@@ -1434,7 +1591,8 @@ export function LoadTestConfigPage({
                   min={1}
                   max={maxConnectionsLimit}
                   disabled={useChannelConnections}
-                  value={connectionsPerChannel}
+                  {...validationProps('connectionsPerChannel')}
+                  id="load-connectionsPerChannel" value={connectionsPerChannel}
                   onChange={(e) =>
                     setConnectionsPerChannel(
                       Math.max(1, Math.min(maxConnectionsLimit, Number(e.target.value) || 1))
@@ -1499,11 +1657,13 @@ export function LoadTestConfigPage({
                 )}
               </div>
               <div>
-                <label className="mb-1 block text-xs text-ink-2">滑动窗口大小</label>
+                <label htmlFor="load-windowSize" className="mb-1 block text-xs text-ink-2">滑动窗口大小</label>
                 <input
+                  id="load-windowSize"
                   type="number"
                   min={1}
                   max={2048}
+                  {...validationProps('windowSize')}
                   value={windowSize}
                   onChange={(e) => setWindowSize(Number(e.target.value))}
                   className="w-full rounded-[5px] border border-line-strong bg-panel px-2.5 py-1.5 font-mono text-sm tabular-nums"
@@ -1513,8 +1673,9 @@ export function LoadTestConfigPage({
 
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div>
-                <label className="mb-1.5 block text-xs font-medium text-ink-2">字符编码策略</label>
+                <label htmlFor="load-encodingMode" className="mb-1.5 block text-xs font-medium text-ink-2">字符编码策略</label>
                 <select
+                  id="load-encodingMode"
                   value={encodingMode}
                   onChange={(e) => setEncodingMode(e.target.value as EncodingMode)}
                   className="h-9 w-full rounded-[6px] border border-line-strong bg-panel px-2.5 text-[13px] text-ink focus:border-brand focus:outline-none"
@@ -1527,8 +1688,9 @@ export function LoadTestConfigPage({
                 </select>
               </div>
               <div>
-                <label className="mb-1.5 block text-xs font-medium text-ink-2">长短信 UDH 模式</label>
+                <label htmlFor="load-udhMode" className="mb-1.5 block text-xs font-medium text-ink-2">长短信 UDH 模式</label>
                 <select
+                  id="load-udhMode"
                   value={udhMode}
                   onChange={(e) => setUdhMode(e.target.value as UdhMode)}
                   className="h-9 w-full rounded-[6px] border border-line-strong bg-panel px-2.5 text-[13px] text-ink focus:border-brand focus:outline-none"
@@ -1571,7 +1733,7 @@ export function LoadTestConfigPage({
               </div>
               <div>
                 <div className="mb-1.5 flex items-center justify-between gap-2">
-                  <label className="text-xs font-medium text-ink-2">单包群发人数 (1-1000)</label>
+                  <label htmlFor="load-batchPhonesPerSubmit" className="text-xs font-medium text-ink-2">单包群发人数 (1-1000)</label>
                   <span className="truncate text-[11px] text-ink-3" title="HTTP V3 支持批量动态变量 {{phone}}/{{rand6}}">
                     HTTP V3 支持 &#123;&#123;phone&#125;&#125;/&#123;&#123;rand6&#125;&#125;
                   </span>
@@ -1580,7 +1742,8 @@ export function LoadTestConfigPage({
                   type="number"
                   min={1}
                   max={1000}
-                  value={batchPhonesPerSubmit}
+                  {...validationProps('batchPhonesPerSubmit')}
+                  id="load-batchPhonesPerSubmit" value={batchPhonesPerSubmit}
                   onChange={(e) =>
                     setBatchPhonesPerSubmit(Math.max(1, Math.min(1000, Number(e.target.value))))
                   }
@@ -1591,8 +1754,9 @@ export function LoadTestConfigPage({
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div>
-                <label className="mb-1 block text-xs text-ink-2">被叫号码生成</label>
+                <label htmlFor="load-phoneMode" className="mb-1 block text-xs text-ink-2">被叫号码生成</label>
                 <select
+                  id="load-phoneMode"
                   value={phoneMode}
                   onChange={(e) => setPhoneMode(e.target.value as PhoneMode)}
                   className="h-9 w-full rounded-[6px] border border-line-strong bg-panel px-2.5 text-[13px] text-ink"
@@ -1605,8 +1769,10 @@ export function LoadTestConfigPage({
               </div>
               {phoneMode !== 'pool' && phoneMode !== 'csv' ? (
                 <div>
-                  <label className="mb-1 block text-xs text-ink-2">号段前缀 (7位)</label>
+                  <label htmlFor="load-phonePrefix" className="mb-1 block text-xs text-ink-2">号段前缀 (7位)</label>
                   <input
+                    id="load-phonePrefix"
+                    {...validationProps('phonePrefix')}
                     value={phonePrefix}
                     onChange={(e) => setPhonePrefix(e.target.value)}
                     className="h-9 w-full rounded-[6px] border border-line-strong bg-panel px-2.5 font-mono text-[13px] tabular-nums"
@@ -1652,7 +1818,8 @@ export function LoadTestConfigPage({
             {phoneMode === 'pool' && (
               <textarea
                 rows={3}
-                value={phonePoolText}
+                {...validationProps('phonePoolText')}
+                aria-label="号码池" value={phonePoolText}
                 onChange={(e) => setPhonePoolText(e.target.value)}
                 placeholder="每行或逗号分隔输入真实测试手机号，例如：&#10;13800138001&#10;13800138002"
                 className="w-full rounded-[6px] border border-line-strong bg-bench p-2.5 font-mono text-xs text-ink focus:border-brand focus:bg-panel focus:outline-none"
@@ -1663,13 +1830,15 @@ export function LoadTestConfigPage({
               <div className="space-y-1.5">
                 <textarea
                   rows={4}
-                  value={csvText}
+                  {...validationProps('csvText')}
+                  aria-label="CSV 数据" value={csvText}
                   onChange={(e) => setCsvText(e.target.value)}
-                  placeholder="首行为列名（推荐包含 phone 列），模板中可直接引用 {user}、{code} 等任意列变量"
+                  placeholder="首行必须包含一个号码列（如 phone 或 mobile），模板中可直接引用 {user}、{code} 等任意列变量"
                   className="w-full rounded-[6px] border border-line-strong bg-bench p-2.5 font-mono text-xs text-ink focus:border-brand focus:bg-panel focus:outline-none"
                 />
                 <p className="text-[11px] text-ink-3">
-                  发压时每条短信按行轮询取值，短信模板中可直接写{' '}
+                  {csvText && parsedCsv.error && <span className="block text-danger">{parsedCsv.error}</span>}
+                  每个号码使用同一行的变量，短信模板中可直接写{' '}
                   <code className="text-ink">{'{user}'}</code>、
                   <code className="text-ink">{'{code}'}</code> 等列名占位符（与{' '}
                   <code className="text-ink">{'{seq}/{rand6}/{time}/{phone}'}</code> 兼容）
@@ -1761,13 +1930,14 @@ export function LoadTestConfigPage({
 
                 <div>
                   <div className="mb-1.5 flex items-center justify-between">
-                    <label className="font-medium text-ink">发压多核并行引擎</label>
+                    <label htmlFor="load-loadWorkers" className="font-medium text-ink">发压多核并行引擎</label>
                     <span className="text-[11px] text-ink-3">
                       Worker Threads 并行编码发包
                     </span>
                   </div>
                   <select
-                    value={loadWorkers}
+                    {...validationProps('loadWorkers')}
+                    id="load-loadWorkers" value={loadWorkers}
                     onChange={(e) => setLoadWorkers(Number(e.target.value))}
                     aria-label="发压多核并行引擎"
                     className="h-9 w-full rounded-[6px] border border-line-strong bg-panel px-2.5 text-xs text-ink"
@@ -1814,6 +1984,7 @@ export function LoadTestConfigPage({
                       type="number"
                       min={1}
                       max={10000}
+                      {...validationProps('packetSampleRate')}
                       value={packetSampleRate}
                       onChange={(e) =>
                         setPacketSampleRate(
@@ -1855,7 +2026,8 @@ export function LoadTestConfigPage({
                     type="number"
                     min={0}
                     max={30}
-                    value={drainTimeoutSec}
+                    {...validationProps('drainTimeoutSec')}
+                    aria-label="结束排空等待（秒）" value={drainTimeoutSec}
                     onChange={(e) => setDrainTimeoutSec(Number(e.target.value))}
                     className="w-14 rounded-[4px] border border-line-strong bg-panel px-2 py-1 font-mono text-xs tabular-nums"
                   />
@@ -1922,41 +2094,49 @@ export function LoadTestConfigPage({
                 {slaEnabled && (
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
                     <div>
-                      <label className="mb-1 block text-ink-2">最低提交成功率 (%)</label>
+                      <label htmlFor="load-minSuccessRatePct" className="mb-1 block text-ink-2">最低提交成功率 (%)</label>
                       <input
+                        id="load-minSuccessRatePct"
                         type="number"
                         min={0}
                         max={100}
+                        {...validationProps('minSuccessRatePct')}
                         value={minSuccessRatePct}
                         onChange={(e) => setMinSuccessRatePct(Number(e.target.value))}
                         className="w-full rounded-[5px] border border-line-strong bg-panel px-2.5 py-1.5 font-mono text-sm tabular-nums"
                       />
                     </div>
                     <div>
-                      <label className="mb-1 block text-ink-2">最大 P99 延迟 (ms)</label>
+                      <label htmlFor="load-maxP99LatencyMs" className="mb-1 block text-ink-2">最大 P99 延迟 (ms)</label>
                       <input
+                        id="load-maxP99LatencyMs"
                         type="number"
                         min={0}
+                        {...validationProps('maxP99LatencyMs')}
                         value={maxP99LatencyMs}
                         onChange={(e) => setMaxP99LatencyMs(Number(e.target.value))}
                         className="w-full rounded-[5px] border border-line-strong bg-panel px-2.5 py-1.5 font-mono text-sm tabular-nums"
                       />
                     </div>
                     <div>
-                      <label className="mb-1 block text-ink-2">最大连续失败次数</label>
+                      <label htmlFor="load-maxConsecutiveFailures" className="mb-1 block text-ink-2">最大连续失败次数</label>
                       <input
+                        id="load-maxConsecutiveFailures"
                         type="number"
                         min={0}
+                        {...validationProps('maxConsecutiveFailures')}
                         value={maxConsecutiveFailures}
                         onChange={(e) => setMaxConsecutiveFailures(Number(e.target.value))}
                         className="w-full rounded-[5px] border border-line-strong bg-panel px-2.5 py-1.5 font-mono text-sm tabular-nums"
                       />
                     </div>
                     <div>
-                      <label className="mb-1 block text-ink-2">最大回执积压数 (0=不限)</label>
+                      <label htmlFor="load-maxPendingReports" className="mb-1 block text-ink-2">最大回执积压数 (0=不限)</label>
                       <input
+                        id="load-maxPendingReports"
                         type="number"
                         min={0}
+                        {...validationProps('maxPendingReports')}
                         value={maxPendingReports}
                         onChange={(e) => setMaxPendingReports(Math.max(0, Number(e.target.value) || 0))}
                         className="w-full rounded-[5px] border border-line-strong bg-panel px-2.5 py-1.5 font-mono text-sm tabular-nums"
@@ -1983,7 +2163,8 @@ export function LoadTestConfigPage({
                           type="number"
                           min={2}
                           max={300}
-                          value={probeIntervalSec}
+                          {...validationProps('probeIntervalSec')}
+                          aria-label="探针间隔（秒）" value={probeIntervalSec}
                           onChange={(e) =>
                             setProbeIntervalSec(Math.max(2, Number(e.target.value) || 5))
                           }
@@ -1995,7 +2176,8 @@ export function LoadTestConfigPage({
                   </div>
                   {probeEnabled && (
                     <input
-                      value={probeContent}
+                      {...validationProps('probeContent')}
+                      aria-label="探针内容" value={probeContent}
                       onChange={(e) => setProbeContent(e.target.value)}
                       placeholder="可选自定义探针短信内容（留空自动携带时间戳与 Emoji 校验）"
                       className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2.5 text-xs text-ink"
@@ -2004,10 +2186,13 @@ export function LoadTestConfigPage({
                 </div>
 
                 <div>
-                  <label className="mb-1 block text-ink-2">
+                  <label htmlFor="load-webhookUrl" className="mb-1 block text-ink-2">
                     压测完成 Webhook 通知地址（支持钉钉 / 企微 / 飞书 / 通用 JSON）
                   </label>
-                  <input
+                  <SecretInput
+                    id="load-webhookUrl"
+                    label="压测完成 Webhook 地址"
+                    {...validationProps('webhookUrl')}
                     value={webhookUrl}
                     onChange={(e) => setWebhookUrl(e.target.value)}
                     placeholder="https://oapi.dingtalk.com/robot/send?access_token=..."
@@ -2021,6 +2206,15 @@ export function LoadTestConfigPage({
 
         {/* Step 3: Scenario Weight Matrix */}
         <section className="min-w-0 overflow-hidden rounded-[10px] border border-line bg-panel shadow-panel">
+          {customMixedScenarios && (
+            <div className="flex flex-wrap items-center justify-between gap-2 bg-brand/5 px-5 py-3 text-xs">
+              <span>已使用上方的混合场景配置，普通模板权重暂不生效。</span>
+              <button type="button" className="text-brand underline" onClick={() => setCustomMixedScenarios(null)}>
+                切换为普通模板
+              </button>
+            </div>
+          )}
+          <fieldset disabled={!!customMixedScenarios} className="min-w-0 disabled:opacity-50">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-5 py-3.5">
             <div className="flex items-center gap-2.5">
               <span className="flex h-5 w-5 items-center justify-center rounded-[4px] bg-ink font-mono text-[11px] font-semibold text-panel">
@@ -2104,7 +2298,7 @@ export function LoadTestConfigPage({
                       type="number"
                       min={0}
                       max={100}
-                      value={w}
+                      aria-label={tpl.name + ' 权重'} value={w}
                       onChange={(e) =>
                         setWeights((prev) => ({
                           ...prev,
@@ -2118,6 +2312,7 @@ export function LoadTestConfigPage({
               );
             })}
           </div>
+          </fieldset>
         </section>
       </div>
 
@@ -2231,8 +2426,10 @@ export function LoadTestConfigPage({
         <div className="space-y-2.5 pt-1">
           <button
             type="button"
+            disabled={!channels.length || !templates.length}
+            title={!channels.length || !templates.length ? '需要加载通道和短信模板后才能选择' : undefined}
             onClick={selectAllScenariosMix}
-            className="flex h-9 w-full items-center justify-center gap-1.5 rounded-[6px] border border-line-strong bg-bench px-3 text-xs font-medium text-ink hover:bg-well"
+            className="flex h-9 w-full items-center justify-center gap-1.5 rounded-[6px] border border-line-strong bg-bench px-3 text-xs font-medium text-ink hover:bg-well disabled:opacity-50"
           >
             <Sparkles className="h-3.5 w-3.5 text-brand" />
             <span>一键选中全协议全场景混压</span>
@@ -2261,6 +2458,7 @@ export function LoadTestConfigPage({
             </span>
           </button>
 
+          {error && <button className="w-full text-xs text-danger" onClick={() => setAttempt(i => i + 1)}>有 1 项错误，点击定位</button>}
           {overlappingSelected.length === 0 &&
             (selectedChannels.length === 0 || activeScenariosCount === 0) && (
               <p className="text-center text-xs text-warn">

@@ -1,4 +1,8 @@
-import { useEffect, useState } from 'react';
+import { dispatchTarget, isLocalMock, splitSmsContent, type MockGatewayConfig } from '@sms-lab/shared';
+import { isPhoneNumber } from '@sms-lab/shared';
+import { useConfirmAction } from '../components/ConfirmAction.tsx';
+import { useDraftState } from '../components/WorkspaceDrafts.tsx';
+import { useEffect, useRef, useState } from 'react';
 import type {
   ChannelConfig,
   ConformanceSuiteResult,
@@ -24,8 +28,13 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../api/client.ts';
+import { CloseEditDialog, EditDialog } from '../components/EditDialog.tsx';
 import { ProtocolBadge } from '../components/StatusBadge.tsx';
 import { useToast } from '../components/Toast.tsx';
+
+const EMPTY_TEMPLATE: Partial<SmsTemplate> = {
+  name: '', category: 'normal', content: '', encodingMode: 'auto', udhMode: '6byte', description: '',
+};
 
 const QUICK_PRESET_IDS = [
   'tpl-long-marketing',
@@ -55,67 +64,96 @@ const CATEGORY_TABS: Array<{ id: 'all' | TemplateCategory; label: string }> = [
   { id: 'mixed', label: '混合场景' },
 ];
 
+function expandTemplate(tpl: SmsTemplate, phone: string) {
+  return tpl.content.replaceAll('{seq}', '10001').replaceAll('{rand6}', '682914')
+    .replaceAll('{phone}', phone || '13800138000').replaceAll('{time}', '14:30:00');
+}
+
+function deliveryState(result: SingleSendResult) {
+  const rows = result.segmentResults;
+  const delivered = rows.filter(r => r.resultCode === 0 && r.reportStatus === 'DELIVRD').length;
+  if (!result.success || rows.some(r => r.resultCode !== 0 || (r.reportStatus && r.reportStatus !== 'DELIVRD'))) {
+    return { tone: 'error', label: delivered ? '部分送达' : result.success ? '回执未送达' : '发送失败' } as const;
+  }
+  if (!rows.length || delivered < rows.length) return { tone: 'info', label: '已提交，待回执' } as const;
+  if (result.exactMatch === false) return { tone: 'error', label: '已送达，重组内容存在差异' } as const;
+  return { tone: 'success', label: '实发与回执核验完成' } as const;
+}
+
 export function ScenarioLabPage({
   channels,
+  mocks,
   templates,
   onTemplatesChange,
 }: {
   channels: ChannelConfig[];
+  mocks: MockGatewayConfig[];
   templates: SmsTemplate[];
   onTemplatesChange?: () => void;
 }) {
   const { pushToast } = useToast();
+  const confirm = useConfirmAction();
   const [category, setCategory] = useState<'all' | TemplateCategory>('all');
   const [presetsExpanded, setPresetsExpanded] = useState(false);
-  const [activePresetId, setActivePresetId] = useState<string | null>(
-    templates[0]?.id ?? null
-  );
-  const [content, setContent] = useState(
-    templates[0]?.content ??
-      '【SMS-Lab】测试长短信与Emoji 🎉👨‍👩‍👧‍👦🇨🇳 生僻字𠮷𠀀 特殊符€™±≠ 边界校验！'
-  );
-  const [encodingMode, setEncodingMode] = useState<EncodingMode>('auto');
-  const [udhMode, setUdhMode] = useState<UdhMode>('6byte');
-  const [normalizeCrlf, setNormalizeCrlf] = useState(false);
-  const [channelId, setChannelId] = useState('');
-  const [phone, setPhone] = useState('13800138000');
+  const [activePresetId, setActivePresetId] = useDraftState<string | null>('lab.preset', null);
+  const [draftContent, setContent] = useDraftState<string | null>('lab.content', null);
+  const content = draftContent ?? '';
+  const [encodingMode, setEncodingMode] = useDraftState<EncodingMode>('lab.encoding', 'auto');
+  const [udhMode, setUdhMode] = useDraftState<UdhMode>('lab.udh', '6byte');
+  const [normalizeCrlf, setNormalizeCrlf] = useDraftState('lab.normalize', false);
+  const [channelId, setChannelId] = useDraftState('lab.destination', '');
+  const channel = channels.find((c) => c.id === channelId && c.enabled !== false);
+  const [phone, setPhone] = useDraftState('lab.phone', '13800138000');
+  const editor = useRef<HTMLTextAreaElement>(null);
+  const [undo, setUndo] = useState<{
+    content: string; encodingMode: EncodingMode; udhMode: UdhMode;
+    activePresetId: string | null; start: number; end: number;
+  } | null>(null);
+  const currentTemplate = templates.find(t => t.id === activePresetId);
+  const signature = JSON.stringify([channelId, channel?.updatedAt, phone.trim(), content, encodingMode, udhMode, normalizeCrlf]);
+  const [lastSend, setLastSend] = useState<{ signature: string; description: string }>();
 
   const [preview, setPreview] = useState<EncodingPreviewResult | null>(null);
   const [sending, setSending] = useState(false);
   const [sendResult, setSendResult] = useState<SingleSendResult | null>(null);
+  const delivery = sendResult && deliveryState(sendResult);
+  const outdated = lastSend?.signature !== signature;
   const [showHex, setShowHex] = useState(true);
 
+  const [savingTemplate, setSavingTemplate] = useState(false);
   const [tplDrawerOpen, setTplDrawerOpen] = useState(false);
-  const [editingTplId, setEditingTplId] = useState<string | null>(null);
-  const [tplForm, setTplForm] = useState<Partial<SmsTemplate>>({
-    name: '',
-    category: 'normal',
-    content: '',
-    encodingMode: 'auto',
-    udhMode: '6byte',
-    description: '',
-  });
+  const [initialTemplate, setInitialTemplate] = useState(EMPTY_TEMPLATE);
+  const [tplForm, setTplForm] = useState(EMPTY_TEMPLATE);
+  const editingTplId = initialTemplate.id;
+  const templateDirty = (Object.keys(tplForm) as Array<keyof SmsTemplate>)
+    .some((key) => tplForm[key] !== initialTemplate[key]);
+
+  const selectTemplate = (next = EMPTY_TEMPLATE) => {
+    if (next.id && next.id === editingTplId) return;
+    if (templateDirty && !window.confirm('当前模板有未保存的修改，确定放弃这些修改吗？')) return;
+    setInitialTemplate(next);
+    setTplForm(next);
+  };
+
   const [conformanceRunning, setConformanceRunning] = useState(false);
   const [conformanceResult, setConformanceResult] = useState<ConformanceSuiteResult | null>(null);
 
   useEffect(() => {
-    if (!tplDrawerOpen && !conformanceResult) return;
+    if (!conformanceResult) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return;
-      if (conformanceResult) setConformanceResult(null);
-      else if (tplDrawerOpen) setTplDrawerOpen(false);
+      if (e.key === 'Escape' && !e.isComposing && !e.defaultPrevented) setConformanceResult(null);
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [tplDrawerOpen, conformanceResult]);
+  }, [conformanceResult]);
 
   useEffect(() => {
     const validCurrent = channels.some((c) => c.id === channelId && c.enabled !== false);
     if (!validCurrent) {
-      const firstEnabled = channels.find((c) => c.enabled !== false);
+      const firstEnabled = channels.find((c) => isLocalMock(c, mocks));
       setChannelId(firstEnabled?.id ?? '');
     }
-  }, [channels, channelId]);
+  }, [channels, channelId, mocks]);
 
   useEffect(() => {
     let cancelled = false;
@@ -125,7 +163,12 @@ export function ScenarioLabPage({
         .then((res) => {
           if (!cancelled) setPreview(res);
         })
-        .catch(() => {});
+        .catch(() => {
+          if (!cancelled) {
+            setPreview(null);
+            pushToast('error', '编码预览失败，请检查正文或稍后重试');
+          }
+        });
     }, 100);
     return () => {
       cancelled = true;
@@ -133,31 +176,86 @@ export function ScenarioLabPage({
     };
   }, [content, encodingMode, udhMode, normalizeCrlf]);
 
-  const applyPreset = (tpl: SmsTemplate) => {
-    const expanded = tpl.content
-      .replace(/\{seq\}/g, '10001')
-      .replace(/\{rand6\}/g, '682914')
-      .replace(/\{phone\}/g, phone || '13800138000')
-      .replace(/\{time\}/g, '14:30:00');
+  // Template loading may finish after the first keystroke. An intentionally blank draft is valid.
+  useEffect(() => {
+    const first = templates[0];
+    if (draftContent !== null || !first) return;
+    setContent(expandTemplate(first, phone));
+    setActivePresetId(first.id);
+    setEncodingMode(first.encodingMode);
+    setUdhMode(first.udhMode);
+  }, [draftContent, templates, phone]);
+
+  const applyPreset = (tpl: SmsTemplate, literal = false) => {
+    setUndo({ content, encodingMode, udhMode, activePresetId,
+      start: editor.current?.selectionStart ?? 0, end: editor.current?.selectionEnd ?? 0 });
     setActivePresetId(tpl.id);
-    setContent(expanded);
+    setContent(literal ? tpl.content : expandTemplate(tpl, phone));
     setEncodingMode(tpl.encodingMode);
     setUdhMode(tpl.udhMode);
-    setSendResult(null);
+  };
+
+  function restoreEditor() {
+    if (!undo) return;
+    setContent(undo.content);
+    setActivePresetId(undo.activePresetId);
+    setEncodingMode(undo.encodingMode);
+    setUdhMode(undo.udhMode);
+    setUndo(null);
+    requestAnimationFrame(() => {
+      editor.current?.focus();
+      editor.current?.setSelectionRange(undo.start, undo.end);
+    });
+  }
+
+  const validateDestination = () => {
+    if (!channels.some((c) => c.id === channelId && c.enabled !== false)) {
+      pushToast('error', '请先选择已启用的通道');
+      return false;
+    }
+    if (!isPhoneNumber(phone.trim())) {
+      pushToast('error', '目标手机号只能包含数字和开头可选的 +，长度为 3 到 20 位');
+      return false;
+    }
+    return true;
+  };
+
+  const reviewSend = (suite: boolean) => {
+    if (!validateDestination() || !channel || sending || conformanceRunning) return;
+    if (!suite && (!content.trim() || content.length > 16000)) {
+      pushToast('error', '请填写短信正文，最多 16000 个字符');
+      return;
+    }
+    const target = dispatchTarget(channel, mocks);
+    const run = suite ? handleRunConformance : handleSend;
+    if (target.local) {
+      void run();
+      return;
+    }
+    const count = suite ? templates.reduce((total, t) => total + splitSmsContent(t.content, t).preview.totalSegments, 0)
+      : splitSmsContent(content, { encodingMode, udhMode, normalizeCrlf }).preview.totalSegments;
+    confirm({
+      title: suite ? '确认外部通道全场景验收' : '确认外部通道发送',
+      detail: channel.name + '（' + channel.host + ':' + channel.port + '）\n接收号码 ' + phone.trim() +
+        (phone.trim() === '13800138000' ? '（示例号码，请核实）' : '') + '\n' +
+        (suite ? '将逐条发送全部 ' + templates.length + ' 套模板原文' : '正文预览：' + content.slice(0, 100)) +
+        '，预计 ' + count + ' 个分片。可能产生实际费用。',
+      accept: suite ? '确认验收' : '确认发送',
+      run,
+    });
   };
 
   const handleSend = async () => {
-    if (!channelId) return;
-    if (!content.trim()) {
-      pushToast('error', '请输入短信正文内容后再发送');
-      return;
-    }
+    if (!channel) return;
+    setLastSend({ signature, description: [new Date().toLocaleTimeString(), channel.name,
+      '尾号 ' + phone.trim().slice(-4), content.length + ' 字符', encodingMode, udhMode].join(' · ') });
     setSending(true);
     setSendResult(null);
     try {
       const res = await api.sendSingle({
+        expectedTargets: [dispatchTarget(channel, mocks)],
         channelId,
-        phone,
+        phone: phone.trim(),
         content,
         encodingMode,
         udhMode,
@@ -165,16 +263,8 @@ export function ScenarioLabPage({
         waitReportMs: 1800,
       });
       setSendResult(res);
-      if (res.success) {
-        pushToast(
-          'success',
-          res.exactMatch
-            ? `已发送 ${res.segmentResults.length} 片，网关重组 100% 无损一致`
-            : `已发送 ${res.segmentResults.length} 片`
-        );
-      } else {
-        pushToast('error', res.error || '部分或全部分片发送失败');
-      }
+      const state = deliveryState(res);
+      pushToast(state.tone, res.error || state.label + ' · ' + res.segmentResults.length + ' 片');
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (preview) {
@@ -196,10 +286,10 @@ export function ScenarioLabPage({
   };
 
   const handleRunConformance = async () => {
-    if (!channelId) return;
+    if (!channel) return;
     setConformanceRunning(true);
     try {
-      const res = await api.runConformance({ channelId, phone });
+      const res = await api.runConformance({ channelId, phone: phone.trim(), expectedTargets: [dispatchTarget(channel, mocks)] });
       setConformanceResult(res);
       pushToast(
         res.passedCases === res.totalCases ? 'success' : 'info',
@@ -217,6 +307,12 @@ export function ScenarioLabPage({
       pushToast('error', '请填写模板名称与短信正文');
       return;
     }
+    if (tplForm.content.length > 16000) {
+      pushToast('error', '模板正文不能超过 16000 个字符');
+      return;
+    }
+    if (savingTemplate) return;
+    setSavingTemplate(true);
     try {
       if (editingTplId) {
         await api.updateTemplate(editingTplId, tplForm);
@@ -225,18 +321,13 @@ export function ScenarioLabPage({
         await api.createTemplate(tplForm);
         pushToast('success', `已新建模板「${tplForm.name}」`);
       }
-      setEditingTplId(null);
-      setTplForm({
-        name: '',
-        category: 'normal',
-        content: '',
-        encodingMode: 'auto',
-        udhMode: '6byte',
-        description: '',
-      });
+      setInitialTemplate(EMPTY_TEMPLATE);
+      setTplForm(EMPTY_TEMPLATE);
       onTemplatesChange?.();
     } catch (err) {
       pushToast('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingTemplate(false);
     }
   };
 
@@ -244,7 +335,9 @@ export function ScenarioLabPage({
     try {
       await api.deleteTemplate(id);
       if (editingTplId === id) {
-        setEditingTplId(null);
+        // Preserve unsaved edits as a new template, without reusing a deleted ID.
+        setInitialTemplate(EMPTY_TEMPLATE);
+        setTplForm(templateDirty ? { ...tplForm, id: undefined } : EMPTY_TEMPLATE);
       }
       pushToast('info', `已删除模板「${tplName}」`);
       onTemplatesChange?.();
@@ -290,16 +383,7 @@ export function ScenarioLabPage({
             </div>
           </div>
 
-          <div className="flex shrink-0 flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={handleRunConformance}
-              disabled={conformanceRunning || !channelId}
-              className="inline-flex h-8 items-center gap-1.5 rounded-[6px] border border-brand/40 bg-brand/10 px-3 text-xs font-medium text-brand transition-colors hover:bg-brand/15 disabled:opacity-50"
-            >
-              <ClipboardCheck className="h-3.5 w-3.5" />
-              <span>{conformanceRunning ? '验收巡检中...' : '一键全场景合规验收'}</span>
-            </button>
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
             <button
               type="button"
               onClick={() => setTplDrawerOpen(true)}
@@ -384,11 +468,22 @@ export function ScenarioLabPage({
               )}
             </div>
 
+            {(undo || currentTemplate) && (
+              <div className="flex flex-wrap gap-x-4 text-xs text-brand">
+                {undo && <button className="py-1" onClick={restoreEditor}>撤销替换</button>}
+                {currentTemplate && currentTemplate.content !== content && (
+                  <button className="py-1" onClick={() => applyPreset(currentTemplate, true)}>使用模板原文（保留变量）</button>
+                )}
+              </div>
+            )}
             <textarea
+              aria-label="短信正文"
+              ref={editor}
               rows={4}
               value={content}
               onChange={(e) => {
                 setActivePresetId(null);
+                setUndo(null);
                 setContent(e.target.value);
               }}
               placeholder="输入长短信、复合 Emoji、生僻字或特殊符号进行拆分与协议实发校验..."
@@ -414,7 +509,7 @@ export function ScenarioLabPage({
                     <button
                       key={enc.id}
                       type="button"
-                      onClick={() => setEncodingMode(enc.id)}
+                      aria-pressed={encodingMode === enc.id} onClick={() => setEncodingMode(enc.id)}
                       className={`rounded-[4px] py-1.5 font-medium transition-colors ${
                         encodingMode === enc.id
                           ? 'bg-panel text-ink shadow-xs'
@@ -442,7 +537,7 @@ export function ScenarioLabPage({
                       <button
                         key={u.id}
                         type="button"
-                        onClick={() => setUdhMode(u.id)}
+                        aria-pressed={udhMode === u.id} onClick={() => setUdhMode(u.id)}
                         className={`rounded-[4px] py-1.5 font-medium transition-colors ${
                           udhMode === u.id
                             ? 'bg-panel text-ink shadow-xs'
@@ -490,12 +585,14 @@ export function ScenarioLabPage({
               <h3 className="text-xs font-semibold text-ink">链路实发与重组核验</h3>
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-[1.4fr_1fr]">
                 <div>
-                  <label className="mb-1 block text-xs text-ink-2">发送通道</label>
+                  <label htmlFor="lab-channelId" className="mb-1 block text-xs text-ink-2">发送通道</label>
                   <select
+                    id="lab-channelId"
                     value={channelId}
                     onChange={(e) => setChannelId(e.target.value)}
                     className="h-9 w-full rounded-[6px] border border-line-strong bg-panel px-2.5 text-[13px] text-ink"
                   >
+                    <option value="" disabled>请选择发送通道</option>
                     {channels.map((ch) => (
                       <option
                         key={ch.id}
@@ -503,28 +600,43 @@ export function ScenarioLabPage({
                         disabled={ch.enabled === false}
                       >
                         [{ch.protocol.toUpperCase()}] {ch.name}
-                        {ch.enabled === false ? ' (已停用)' : ''}
+                        {ch.enabled === false ? ' (已停用)' : !isLocalMock(ch, mocks) ? ' (外部)' : ''}
                       </option>
                     ))}
                   </select>
                 </div>
                 <div>
-                  <label className="mb-1 block text-xs text-ink-2">目标手机号</label>
+                  <label htmlFor="lab-phone" className="mb-1 block text-xs text-ink-2">目标手机号</label>
                   <input
+                    id="lab-phone"
                     value={phone}
                     onChange={(e) => setPhone(e.target.value)}
                     className="h-9 w-full rounded-[6px] border border-line-strong bg-panel px-2.5 font-mono text-[13px] text-ink tabular-nums"
                   />
                 </div>
               </div>
+              {channel && !isLocalMock(channel, mocks) && (
+                <p className="break-all text-xs text-warn">外部目标 · {channel.host}:{channel.port}，发送前请核对收件号码。</p>
+              )}
+              <div className="flex flex-wrap gap-2">
               <button
-                onClick={handleSend}
-                disabled={sending || !channelId}
-                className="flex h-10 w-full items-center justify-center gap-2 rounded-[6px] bg-brand px-4 text-sm font-semibold text-white transition-colors hover:bg-brand-hover disabled:opacity-50"
+                type="button"
+                onClick={() => reviewSend(true)}
+                disabled={conformanceRunning || sending || !channel || !templates.length}
+                className="inline-flex h-10 grow items-center justify-center gap-1.5 rounded-md border border-brand/40 px-3 text-xs font-medium text-brand disabled:opacity-50"
+              >
+                <ClipboardCheck className="h-3.5 w-3.5" />
+                <span>{conformanceRunning ? '验收巡检中...' : '一键全场景合规验收'}</span>
+              </button>
+              <button
+                onClick={() => reviewSend(false)}
+                disabled={sending || conformanceRunning || !channel}
+                className="flex h-10 grow items-center justify-center gap-2 rounded-[6px] bg-brand px-4 text-sm font-semibold text-white transition-colors hover:bg-brand-hover disabled:opacity-50"
               >
                 <Send className="h-4 w-4" />
                 <span>{sending ? '正在发送并等待回执...' : '发送并核验'}</span>
               </button>
+              </div>
             </div>
           </section>
         </div>
@@ -692,20 +804,24 @@ export function ScenarioLabPage({
           </section>
 
           {/* Send & Reassembly Result (right column output stream to keep columns balanced) */}
-          {sendResult && (
+          {sendResult && delivery && (
             <section className="rounded-[10px] border border-line bg-panel p-4 shadow-panel space-y-3">
+              <div className="text-xs text-ink-2 break-all">
+                {outdated && <strong className="block text-warn">上次发送结果 · 当前内容或目标已变更</strong>}
+                {lastSend?.description}
+              </div>
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <ProtocolBadge protocol={sendResult.protocol} />
                   <span
                     className={`text-sm font-semibold ${
-                      sendResult.success ? 'text-ok' : 'text-danger'
+                      outdated ? 'text-ink-3' : delivery.tone === 'success' ? 'text-ok' : delivery.tone === 'info' ? 'text-warn' : 'text-danger'
                     }`}
                   >
-                    {sendResult.success ? '实发与回执核验完成' : '发送失败'}
+                    {outdated ? '历史状态 · ' + delivery.label : delivery.label}
                   </span>
                 </div>
-                {sendResult.exactMatch !== undefined && (
+                {!outdated && sendResult.exactMatch !== undefined && (
                   <span
                     className={`inline-flex items-center gap-1.5 rounded-[5px] px-2.5 py-1 text-xs font-medium ${
                       sendResult.exactMatch
@@ -858,32 +974,29 @@ export function ScenarioLabPage({
 
       {/* Template CRUD Drawer */}
       {tplDrawerOpen && (
-        <div
-          className="fixed inset-0 z-50 flex justify-end bg-black/45 backdrop-blur-[1px]"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) setTplDrawerOpen(false);
-          }}
-        >
+        <EditDialog drawer label="短信场景模板管理" onClose={() => setTplDrawerOpen(false)} busy={savingTemplate}>
           <div className="flex h-full w-full max-w-xl flex-col border-l border-line bg-panel shadow-2xl">
             <div className="flex items-center justify-between border-b border-line px-5 py-4">
               <h2 className="text-base font-semibold text-ink">短信场景模板管理</h2>
-              <button
-                onClick={() => setTplDrawerOpen(false)}
+              <CloseEditDialog
+                aria-label="关闭模板管理"
+                disabled={savingTemplate}
                 className="rounded-[5px] p-1 text-ink-3 hover:bg-well hover:text-ink"
               >
                 <X className="h-5 w-5" />
-              </button>
+              </CloseEditDialog>
             </div>
 
-            <div className="flex-1 space-y-4 overflow-y-auto p-5 text-xs">
+            <fieldset disabled={savingTemplate} className="min-w-0 flex-1 space-y-4 overflow-y-auto p-5 text-xs">
               <div className="space-y-3 rounded-[8px] border border-line bg-bench p-4">
                 <div className="font-semibold text-ink">
                   {editingTplId ? '编辑场景模板' : '新建自定义模板'}
                 </div>
                 <div className="grid grid-cols-2 gap-3">
                   <div>
-                    <label className="mb-1 block text-ink-2">模板名称</label>
+                    <label htmlFor="lab-name" className="mb-1 block text-ink-2">模板名称</label>
                     <input
+                      id="lab-name"
                       value={tplForm.name ?? ''}
                       onChange={(e) => setTplForm((p) => ({ ...p, name: e.target.value }))}
                       placeholder="例如：生产验证码双签名"
@@ -891,8 +1004,9 @@ export function ScenarioLabPage({
                     />
                   </div>
                   <div>
-                    <label className="mb-1 block text-ink-2">分类</label>
+                    <label htmlFor="lab-category" className="mb-1 block text-ink-2">分类</label>
                     <select
+                      id="lab-category"
                       value={tplForm.category ?? 'normal'}
                       onChange={(e) =>
                         setTplForm((p) => ({
@@ -912,8 +1026,9 @@ export function ScenarioLabPage({
                     </select>
                   </div>
                   <div>
-                    <label className="mb-1 block text-ink-2">编码策略</label>
+                    <label htmlFor="lab-encodingMode" className="mb-1 block text-ink-2">编码策略</label>
                     <select
+                      id="lab-encodingMode"
                       value={tplForm.encodingMode ?? 'auto'}
                       onChange={(e) =>
                         setTplForm((p) => ({
@@ -931,8 +1046,9 @@ export function ScenarioLabPage({
                     </select>
                   </div>
                   <div>
-                    <label className="mb-1 block text-ink-2">UDH 头模式</label>
+                    <label htmlFor="lab-udhMode" className="mb-1 block text-ink-2">UDH 头模式</label>
                     <select
+                      id="lab-udhMode"
                       value={tplForm.udhMode ?? '6byte'}
                       onChange={(e) =>
                         setTplForm((p) => ({
@@ -948,10 +1064,11 @@ export function ScenarioLabPage({
                   </div>
                 </div>
                 <div>
-                  <label className="mb-1 block text-ink-2">
+                  <label htmlFor="lab-content" className="mb-1 block text-ink-2">
                     短信正文（支持变量 {'{seq}'} / {'{rand6}'} / {'{phone}'} / {'{time}'}）
                   </label>
                   <textarea
+                    id="lab-content"
                     rows={3}
                     value={tplForm.content ?? ''}
                     onChange={(e) => setTplForm((p) => ({ ...p, content: e.target.value }))}
@@ -962,17 +1079,7 @@ export function ScenarioLabPage({
                   {editingTplId && (
                     <button
                       type="button"
-                      onClick={() => {
-                        setEditingTplId(null);
-                        setTplForm({
-                          name: '',
-                          category: 'normal',
-                          content: '',
-                          encodingMode: 'auto',
-                          udhMode: '6byte',
-                          description: '',
-                        });
-                      }}
+                      onClick={() => selectTemplate()}
                       className="rounded-[5px] border border-line-strong bg-panel px-3 py-1.5 text-ink-2"
                     >
                       取消编辑
@@ -1012,10 +1119,7 @@ export function ScenarioLabPage({
                     <div className="flex shrink-0 items-center gap-1">
                       <button
                         type="button"
-                        onClick={() => {
-                          setEditingTplId(t.id);
-                          setTplForm({ ...t });
-                        }}
+                        onClick={() => selectTemplate(t)}
                         title="编辑模板"
                         className="rounded-[4px] p-1.5 text-ink-2 hover:bg-well hover:text-ink"
                       >
@@ -1024,7 +1128,12 @@ export function ScenarioLabPage({
                       {!t.isBuiltin && (
                         <button
                           type="button"
-                          onClick={() => handleDeleteTemplate(t.id, t.name)}
+                          onClick={() => confirm({
+                            title: '删除模板',
+                            detail: `将永久删除模板「${t.name}」。引用它的压测方案需要重新选择模板。`,
+                            accept: '确认删除',
+                            run: () => handleDeleteTemplate(t.id, t.name),
+                          })}
                           title="删除模板"
                           className="rounded-[4px] p-1.5 text-ink-2 hover:bg-danger/10 hover:text-danger"
                         >
@@ -1035,9 +1144,9 @@ export function ScenarioLabPage({
                   </div>
                 ))}
               </div>
-            </div>
+            </fieldset>
           </div>
-        </div>
+        </EditDialog>
       )}
     </div>
   );

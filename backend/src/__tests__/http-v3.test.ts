@@ -399,7 +399,7 @@ describe('HTTP V3 (New SMS Platform) Protocol Codec, Server & Client Full-Stack 
         phoneMode: 'sequence',
         phonePrefix: '1391000',
         phonePool: [],
-        scenarios: [{ templateId: 'tpl-short-cn', weight: 1 }],
+        scenarios: [{ templateId: 'tpl-normal-otp', weight: 1 }],
         enableReportTracking: true,
         drainTimeoutSec: 2,
         normalizeCrlf: false,
@@ -789,7 +789,7 @@ describe('HTTP V3 (New SMS Platform) Protocol Codec, Server & Client Full-Stack 
         useChannelConnections: false,
         durationSec: 2,
         targetQps: 10,
-        scenarios: [{ templateId: 'tpl-verify-code', weight: 1 }],
+        scenarios: [{ templateId: 'tpl-normal-otp', weight: 1 }],
       });
       assert.equal(mixedBadStart.status, 400);
 
@@ -810,7 +810,7 @@ describe('HTTP V3 (New SMS Platform) Protocol Codec, Server & Client Full-Stack 
         phoneMode: 'sequence',
         phonePrefix: '1393000',
         phonePool: [],
-        scenarios: [{ templateId: 'tpl-short-cn', weight: 1 }],
+        scenarios: [{ templateId: 'tpl-normal-otp', weight: 1 }],
         enableReportTracking: true,
         drainTimeoutSec: 2,
         normalizeCrlf: false,

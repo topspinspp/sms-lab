@@ -1,4 +1,8 @@
-import { useEffect, useState } from 'react';
+import { isLocalMock, type MockGatewayConfig } from '@sms-lab/shared';
+import { integerInRange, isHost, isHttpUrl } from '@sms-lab/shared';
+import { SecretInput } from '../components/SecretField.tsx';
+import { useConfirmAction } from '../components/ConfirmAction.tsx';
+import { useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import type { ChannelConfig, ChannelPoolStatus, ProtocolType } from '@sms-lab/shared';
 import {
   CheckCircle2,
@@ -15,19 +19,21 @@ import {
   Zap,
 } from 'lucide-react';
 import { api } from '../api/client.ts';
+import { CloseEditDialog, EditDialog } from '../components/EditDialog.tsx';
 import { HttpV3WorkbenchModal } from '../components/HttpV3WorkbenchModal.tsx';
 import { ProtocolBadge } from '../components/StatusBadge.tsx';
 import { useToast } from '../components/Toast.tsx';
 
+const SAMPLE_CREDENTIALS = { account: '100001', password: 'mock-secret' };
 const EMPTY_FORM: Partial<ChannelConfig> = {
   name: '',
   protocol: 'cmpp2',
   host: '127.0.0.1',
   port: 7890,
-  account: '100001',
-  password: 'mock-secret',
-  spId: '10690001',
-  serviceId: 'SMSLAB',
+  account: '',
+  password: '',
+  spId: '',
+  serviceId: '',
   nodeId: 3000000001,
   sgipCallbackHost: '127.0.0.1',
   sgipCallbackPort: 8802,
@@ -41,21 +47,58 @@ const EMPTY_FORM: Partial<ChannelConfig> = {
   extCode: '',
 };
 
+export interface ChannelDraft {
+  initial: Partial<ChannelConfig>;
+  form: Partial<ChannelConfig>;
+  portEdited: boolean;
+  saving: boolean;
+}
+
+export function hasChannelChanges(draft: ChannelDraft | null) {
+  return !!draft && (Object.keys(draft.form) as Array<keyof ChannelConfig>)
+    .some((key) => draft.form[key] !== draft.initial[key]);
+}
+
 export function ChannelsPage({
+  draft,
+  setDraft,
   channels,
+  mocks,
   poolStatuses = {},
   onRefresh,
 }: {
+  draft: ChannelDraft | null;
+  setDraft: Dispatch<SetStateAction<ChannelDraft | null>>;
   channels: ChannelConfig[];
+  mocks: MockGatewayConfig[];
   poolStatuses?: Record<string, ChannelPoolStatus>;
   onRefresh: () => void;
 }) {
   const { pushToast } = useToast();
-  const [drawerOpen, setDrawerOpen] = useState(false);
-  const [editingId, setEditingId] = useState<string | null>(null);
-  const [form, setForm] = useState<Partial<ChannelConfig>>(EMPTY_FORM);
+  const confirm = useConfirmAction();
+  const form = draft?.form ?? EMPTY_FORM;
+  const editingId = draft?.initial.id;
+  const dirty = hasChannelChanges(draft);
+  const example = !editingId && form.password === SAMPLE_CREDENTIALS.password &&
+    form.account === SAMPLE_CREDENTIALS.account;
+  const withoutSample = example ? { account: '', password: '' } : {};
+  const setForm = (update: (prev: Partial<ChannelConfig>) => Partial<ChannelConfig>) => {
+    setDraft((prev) => prev && !prev.saving ? { ...prev, form: update(prev.form) } : prev);
+  };
+  const [validation, setValidation] = useState<{ field: string; message: string }>();
+  const invalid = (field: keyof ChannelConfig, message: string) => {
+    setValidation({ field, message });
+    const control = document.getElementById('channel-' + field);
+    control?.focus({ preventScroll: true });
+    control?.scrollIntoView({ block: 'center' });
+  };
+  const testVersions = useRef(new Map<string, number>());
+  const invalidateTest = (id: string) => {
+    testVersions.current.set(id, (testVersions.current.get(id) ?? 0) + 1);
+    setTestResults(prev => ({ ...prev, [id]: null }));
+  };
   const [testResults, setTestResults] = useState<
-    Record<string, { ok: boolean; message: string }>
+    Record<string, { ok: boolean; message: string; time: number; revision?: string } | null>
   >({});
   const [testingId, setTestingId] = useState<string | null>(null);
   const [togglingId, setTogglingId] = useState<string | null>(null);
@@ -63,15 +106,6 @@ export function ChannelsPage({
   const [testingAll, setTestingAll] = useState(false);
   const [deployingHttpV3, setDeployingHttpV3] = useState(false);
   const [workbenchChannel, setWorkbenchChannel] = useState<ChannelConfig | null>(null);
-
-  useEffect(() => {
-    if (!drawerOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setDrawerOpen(false);
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [drawerOpen]);
 
   const handleDeployHttpV3Pair = async () => {
     setDeployingHttpV3(true);
@@ -89,34 +123,69 @@ export function ChannelsPage({
     }
   };
 
-  const openCreate = () => {
-    setEditingId(null);
-    setForm({ ...EMPTY_FORM });
-    setDrawerOpen(true);
-  };
-
-  const openEdit = (ch: ChannelConfig) => {
-    setEditingId(ch.id);
-    setForm({ ...ch });
-    setDrawerOpen(true);
+  const openForm = (initial: Partial<ChannelConfig>) => {
+    setValidation(undefined);
+    setDraft({ initial, form: initial, portEdited: Boolean(initial.id), saving: false });
   };
 
   const handleSave = async () => {
-    if (!form.name || !form.host || !form.port) {
-      pushToast('error', '请填写通道名称、主机地址与端口');
-      return;
+    if (!draft || draft.saving) return;
+    if (!form.name?.trim() || !form.host?.trim()) {
+      return invalid(!form.name?.trim() ? 'name' : 'host', '请填写通道名称与主机地址');
     }
+    if (!form.port || !Number.isInteger(form.port) || form.port < 1 || form.port > 65535) {
+      return invalid('port', '端口请输入 1 到 65535 之间的整数');
+    }
+    const host = form.host.trim();
+    const isV3 = form.protocol === 'http_v3';
+    const useHttpHost = isV3 && isHttpUrl(host) && /^https?:\/\/[^/?#]+\/?$/.test(host);
+    if (!isHost(host) && !useHttpHost) {
+      return invalid('host', '网关主机请填写有效的 IP 或域名，端口和接口路径需单独填写');
+    }
+    if (form.protocol === 'sgip12' && (!integerInRange(form.nodeId ?? -1, 0, 4294967295) ||
+      !integerInRange(form.sgipCallbackPort ?? -1, 0, 65535) || !isHost(form.sgipCallbackHost?.trim() ?? ''))) {
+      return invalid(!integerInRange(form.nodeId ?? -1, 0, 4294967295) ? 'nodeId' : !isHost(form.sgipCallbackHost?.trim() ?? '') ? 'sgipCallbackHost' : 'sgipCallbackPort', '请检查 SGIP 节点编号、回调主机和端口（0 到 65535）');
+    }
+    if (form.protocol === 'http_gw' && form.httpCallbackUrl?.trim() && !isHttpUrl(form.httpCallbackUrl.trim(), 500)) {
+      return invalid('httpCallbackUrl', 'HTTP 回调地址需为有效的 http:// 或 https:// 地址');
+    }
+    if (isV3 && (!integerInRange(form.httpCallbackPort ?? 0, 0, 65535) ||
+        (form.httpCallbackHost && !isHost(form.httpCallbackHost.trim())))) {
+      return invalid(form.httpCallbackHost && !isHost(form.httpCallbackHost.trim()) ? 'httpCallbackHost' : 'httpCallbackPort', '请检查 HTTP V3 回调主机和监听端口（0 到 65535）');
+    }
+    if (isV3 && form.httpV3SendMode === 'template' && !(form.httpV3TemplateCode ?? 'SMS_test').trim()) {
+      return invalid('httpV3TemplateCode', '模板发送模式下请填写模板编码');
+    }
+    const maxConnections = form.protocol === 'http_v3' ? 2000 : 200;
+    if (!form.connections || !Number.isInteger(form.connections) || form.connections < 1 || form.connections > maxConnections) {
+      return invalid('connections', `当前协议的连接数需为 1 到 ${maxConnections} 之间的整数`);
+    }
+    if (!form.windowSize || !Number.isInteger(form.windowSize) || form.windowSize < 1 || form.windowSize > 2048) {
+      return invalid('windowSize', '滑动窗口请输入 1 到 2048 之间的整数');
+    }
+    if (form.protocol !== 'http_v3' && form.protocol !== 'http_gw' &&
+      (!form.heartbeatIntervalMs || !Number.isInteger(form.heartbeatIntervalMs) ||
+        form.heartbeatIntervalMs < 3000 || form.heartbeatIntervalMs > 120000)) {
+      return invalid('heartbeatIntervalMs', '心跳间隔请输入 3000 到 120000 之间的整数，单位为毫秒');
+    }
+    const payload = {
+      ...form, name: form.name.trim(), host, httpCallbackUrl: form.httpCallbackUrl?.trim(),
+      sgipCallbackHost: form.sgipCallbackHost?.trim(), httpCallbackHost: form.httpCallbackHost?.trim(),
+    };
+    setDraft({ ...draft, saving: true });
     try {
       if (editingId) {
-        await api.updateChannel(editingId, form);
+        await api.updateChannel(editingId, payload);
         pushToast('success', `已更新通道「${form.name}」`);
       } else {
-        await api.createChannel(form);
+        await api.createChannel(payload);
         pushToast('success', `已新增通道「${form.name}」`);
       }
-      setDrawerOpen(false);
+      if (editingId) invalidateTest(editingId);
+      setDraft(null);
       onRefresh();
     } catch (err) {
+      setDraft(draft);
       pushToast('error', err instanceof Error ? err.message : String(err));
     }
   };
@@ -135,12 +204,8 @@ export function ChannelsPage({
     setTogglingId(ch.id);
     try {
       const res = await api.setChannelEnabled(ch.id, nextEnabled);
+      invalidateTest(ch.id);
       if (!nextEnabled) {
-        setTestResults((prev) => {
-          const next = { ...prev };
-          delete next[ch.id];
-          return next;
-        });
         const extra = res.stoppedRun
           ? '，已释放全部连接并停止当前压测'
           : res.disconnectedCount > 0
@@ -195,22 +260,24 @@ export function ChannelsPage({
     }
   };
 
-  const handleTest = async (id: string) => {
-    setTestingId(id);
+  const inspectChannel = async (channel: ChannelConfig) => {
+    const { id, updatedAt } = channel;
+    const version = (testVersions.current.get(id) ?? 0) + 1;
+    testVersions.current.set(id, version);
+    const response = await api.testChannel(id).catch((err: unknown) => ({
+      ok: false, message: err instanceof Error ? err.message : String(err),
+    }));
+    if (testVersions.current.get(id) !== version) return null;
+    const result = { ...response, time: Date.now(), revision: updatedAt };
+    setTestResults(prev => ({ ...prev, [id]: result }));
+    return result;
+  };
+
+  const handleTest = async (channel: ChannelConfig) => {
+    setTestingId(channel.id);
     try {
-      const res = await api.testChannel(id);
-      setTestResults((prev) => ({
-        ...prev,
-        [id]: { ok: res.ok, message: res.message },
-      }));
-      pushToast(res.ok ? 'success' : 'error', res.message);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setTestResults((prev) => ({
-        ...prev,
-        [id]: { ok: false, message: msg },
-      }));
-      pushToast('error', msg);
+      const result = await inspectChannel(channel);
+      if (result) pushToast(result.ok ? 'success' : 'error', result.message);
     } finally {
       setTestingId(null);
     }
@@ -224,24 +291,12 @@ export function ChannelsPage({
     }
     setTestingAll(true);
     try {
-      const entries = await Promise.all(
-        enabledChannels.map(async (ch) => {
-          try {
-            const res = await api.testChannel(ch.id);
-            return [ch.id, { ok: res.ok, message: res.message }] as const;
-          } catch (err) {
-            return [
-              ch.id,
-              { ok: false, message: err instanceof Error ? err.message : String(err) },
-            ] as const;
-          }
-        })
-      );
-      setTestResults((prev) => ({
-        ...prev,
-        ...Object.fromEntries(entries),
-      }));
-      const okCount = entries.filter(([, r]) => r.ok).length;
+      const entries = await Promise.all(enabledChannels.map(inspectChannel));
+      if (entries.some(r => !r)) {
+        pushToast('info', '检测期间通道配置已变更，已忽略旧结果，请重新检测');
+        return;
+      }
+      const okCount = entries.filter(r => r?.ok).length;
       pushToast(
         okCount === entries.length ? 'success' : 'info',
         `全量巡检完成：${okCount}/${entries.length} 条启用通道握手成功`
@@ -294,7 +349,7 @@ export function ChannelsPage({
             <span>{testingAll ? '巡检中...' : '全部握手巡检'}</span>
           </button>
           <button
-            onClick={openCreate}
+            onClick={() => openForm(EMPTY_FORM)}
             className="inline-flex h-9 items-center gap-1.5 rounded-[6px] bg-brand px-4 text-xs font-semibold text-white transition-colors hover:bg-brand-hover"
           >
             <Plus className="h-4 w-4" />
@@ -346,7 +401,7 @@ export function ChannelsPage({
       {/* Structured Channel Ledger Table */}
       <section className="overflow-hidden rounded-[12px] border border-line bg-panel shadow-panel">
         <div className="overflow-x-auto">
-          <table className="w-full text-left text-[13px]">
+          <table className="channel-table w-full text-left text-[13px]">
             <thead>
               <tr className="border-b border-line bg-bench text-xs text-ink-2">
                 <th className="whitespace-nowrap py-2.5 pl-4 pr-3 font-medium">协议</th>
@@ -360,7 +415,8 @@ export function ChannelsPage({
             </thead>
             <tbody className="divide-y divide-line">
               {channels.map((ch) => {
-                const testRes = testResults[ch.id];
+                const result = testResults[ch.id];
+                const testRes = result?.revision === ch.updatedAt ? result : null;
                 const isEnabled = ch.enabled !== false;
                 const pool = poolStatuses[ch.id];
                 const isPersistent = Boolean(ch.keepConnected || pool?.keepConnected);
@@ -385,9 +441,9 @@ export function ChannelsPage({
                             已停用
                           </span>
                         )}
-                        {!ch.isBuiltinMock && (
+                        {(!ch.isBuiltinMock || (isEnabled && !isLocalMock(ch, mocks))) && (
                           <span className="shrink-0 rounded-[4px] bg-brand/10 px-1.5 py-0.5 text-xs font-medium text-brand">
-                            外部网关
+                            {ch.isBuiltinMock ? '未匹配本机挡板' : '外部网关'}
                           </span>
                         )}
                       </div>
@@ -479,7 +535,7 @@ export function ChannelsPage({
                             </button>
                           )}
                           <button
-                            onClick={() => handleTest(ch.id)}
+                            onClick={() => handleTest(ch)}
                             disabled={!isEnabled || testingId === ch.id}
                             title={!isEnabled ? '通道已停用，请先启用' : '测试 TCP 与协议鉴权握手（测完即断）'}
                             className="inline-flex h-7 w-[88px] shrink-0 items-center justify-center gap-1 rounded-[5px] border border-line-strong bg-panel text-xs font-medium text-ink transition-colors hover:border-brand hover:text-brand disabled:cursor-not-allowed disabled:opacity-45"
@@ -499,6 +555,7 @@ export function ChannelsPage({
                             </button>
                           )}
                         </div>
+                        {isEnabled && result !== undefined && !testRes && <span className="text-xs text-ink-3">配置已变更，待复测</span>}
                         {testRes && (
                           <span
                             className={`inline-flex items-center gap-1 text-xs ${
@@ -513,6 +570,7 @@ export function ChannelsPage({
                             <span className="max-w-[240px] truncate" title={testRes.message}>
                               {testRes.message}
                             </span>
+                            <time className="text-ink-3">{new Date(testRes.time).toLocaleTimeString()}</time>
                           </span>
                         )}
                       </div>
@@ -543,7 +601,7 @@ export function ChannelsPage({
                           </button>
                         )}
                         <button
-                          onClick={() => openEdit(ch)}
+                          onClick={() => openForm(ch)}
                           title="编辑通道"
                           className="inline-flex h-7 w-7 items-center justify-center rounded-[5px] text-ink-2 transition-colors hover:bg-well hover:text-ink"
                         >
@@ -551,7 +609,12 @@ export function ChannelsPage({
                         </button>
                         {!ch.isBuiltinMock ? (
                           <button
-                            onClick={() => handleDelete(ch.id, ch.name)}
+                            onClick={() => confirm({
+                              title: '删除通道',
+                              detail: `将删除「${ch.name}」并断开连接，可能中断正在使用该通道的任务。此操作无法撤销。`,
+                              accept: '确认删除',
+                              run: () => handleDelete(ch.id, ch.name),
+                            })}
                             title="删除通道"
                             className="inline-flex h-7 w-7 items-center justify-center rounded-[5px] text-ink-2 transition-colors hover:bg-danger/10 hover:text-danger"
                           >
@@ -571,14 +634,15 @@ export function ChannelsPage({
       </section>
 
       {/* Slide-over Channel Drawer (Protocol-Aware Sectioned Form) */}
-      {drawerOpen && (() => {
+      {draft && (() => {
         const isHttpProto = form.protocol === 'http_v3' || form.protocol === 'http_gw';
         return (
-        <div
-          className="fixed inset-0 z-50 flex justify-end bg-black/45 backdrop-blur-[1px]"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) setDrawerOpen(false);
-          }}
+        <EditDialog
+          drawer
+          label={editingId ? '编辑协议通道' : '新增运营商协议通道'}
+          onClose={() => setDraft(null)}
+          dirty={dirty}
+          busy={draft.saving}
         >
           <div className="flex h-full w-full max-w-xl flex-col border-l border-line bg-panel shadow-2xl">
             <div className="flex items-center justify-between border-b border-line bg-bench px-5 py-4">
@@ -587,27 +651,30 @@ export function ChannelsPage({
                   {editingId ? '编辑协议通道' : '新增运营商协议通道'}
                 </h2>
                 <p className="mt-0.5 text-xs text-ink-3">
-                  已按所选协议自动展示相关配置项，按 Esc 可快速关闭
+                  {dirty ? '更改尚未保存，关闭前需要确认' : '切换协议时会保留手动填写的端口'}
                 </p>
               </div>
-              <button
-                onClick={() => setDrawerOpen(false)}
+              <CloseEditDialog
+                disabled={draft.saving}
                 aria-label="关闭通道编辑抽屉"
                 className="rounded-[6px] p-1.5 text-ink-3 transition-colors hover:bg-well hover:text-ink"
               >
                 <X className="h-5 w-5" />
-              </button>
+              </CloseEditDialog>
             </div>
 
-            <div className="flex-1 space-y-5 overflow-y-auto p-5 text-xs">
+            <fieldset onChangeCapture={() => setValidation(undefined)} disabled={draft.saving} className="min-w-0 flex-1 space-y-5 overflow-y-auto p-5 text-xs">
               {/* Section 1: Endpoint & Concurrency */}
               <div className="space-y-3">
                 <div className="border-b border-line pb-1.5 text-xs font-semibold text-ink">
                   基础端点与并发
                 </div>
                 <div>
-                  <label className="mb-1 block font-medium text-ink-2">通道名称</label>
+                  <label htmlFor="channel-name" className="mb-1 block font-medium text-ink-2">通道名称</label>
                   <input
+                    id="channel-name"
+                    aria-invalid={validation?.field === 'name'}
+                    aria-describedby={validation?.field === 'name' ? 'channel-error' : undefined}
                     value={form.name ?? ''}
                     onChange={(e) => setForm((p) => ({ ...p, name: e.target.value }))}
                     placeholder="例如：生产移动 CMPP 3.0 通道"
@@ -617,8 +684,9 @@ export function ChannelsPage({
 
                 <div className="grid grid-cols-2 gap-3">
                   <div className="col-span-2">
-                    <label className="mb-1 block font-medium text-ink-2">运营商协议</label>
+                    <label htmlFor="channel-protocol" className="mb-1 block font-medium text-ink-2">运营商协议</label>
                     <select
+                      id="channel-protocol"
                       value={form.protocol ?? 'cmpp2'}
                       onChange={(e) => {
                         const nextProto = e.target.value as ProtocolType;
@@ -632,12 +700,11 @@ export function ChannelsPage({
                           http_v3: 8089,
                         };
                         setForm((p) => {
-                          const prevMax = p.connections ?? 2;
                           return {
                             ...p,
+                            ...withoutSample,
                             protocol: nextProto,
-                            port: editingId ? p.port : defaultPorts[nextProto],
-                            connections: nextProto !== 'http_v3' && prevMax > 200 ? 200 : prevMax,
+                            port: draft.portEdited ? p.port : defaultPorts[nextProto],
                             ...(nextProto === 'http_v3' && !editingId
                               ? {
                                   httpV3SendMode: p.httpV3SendMode ?? 'personality',
@@ -662,39 +729,50 @@ export function ChannelsPage({
                   </div>
 
                   <div>
-                    <label className="mb-1 block font-medium text-ink-2">网关主机 Host</label>
+                    <label htmlFor="channel-host" className="mb-1 block font-medium text-ink-2">网关主机 Host</label>
                     <input
+                      id="channel-host"
+                      aria-invalid={validation?.field === 'host'}
+                      aria-describedby={validation?.field === 'host' ? 'channel-error' : undefined}
                       value={form.host ?? ''}
-                      onChange={(e) => setForm((p) => ({ ...p, host: e.target.value }))}
+                      onChange={(e) => setForm((p) => ({ ...p, ...withoutSample, host: e.target.value }))}
                       className="h-9 w-full rounded-[6px] border border-line-strong bg-panel px-3 font-mono text-sm focus:border-brand focus:outline-none"
                     />
                   </div>
 
                   <div>
-                    <label className="mb-1 block font-medium text-ink-2">端口 Port</label>
+                    <label htmlFor="channel-port" className="mb-1 block font-medium text-ink-2">端口 Port</label>
                     <input
+                      id="channel-port"
                       type="number"
-                      value={form.port ?? 7890}
-                      onChange={(e) => setForm((p) => ({ ...p, port: Number(e.target.value) }))}
+                      min={1}
+                      max={65535}
+                      aria-invalid={validation?.field === 'port'}
+                      aria-describedby={validation?.field === 'port' ? 'channel-error' : undefined}
+                      value={form.port ?? ''}
+                      onChange={(e) => {
+                        const port = e.target.value === '' ? undefined : Number(e.target.value);
+                        setDraft({ ...draft, portEdited: true, form: { ...form, ...withoutSample, port } });
+                      }}
                       className="h-9 w-full rounded-[6px] border border-line-strong bg-panel px-3 font-mono text-sm tabular-nums focus:border-brand focus:outline-none"
                     />
                   </div>
 
                   <div>
-                    <label className="mb-1 block font-medium text-ink-2">
+                    <label htmlFor="channel-connections" className="mb-1 block font-medium text-ink-2">
                       {form.protocol === 'http_v3' ? '最大并发连接数 (1-2000)' : '默认连接数 (1-200)'}
                     </label>
                     <input
+                      id="channel-connections"
                       type="number"
                       min={1}
                       max={form.protocol === 'http_v3' ? 2000 : 200}
-                      value={form.connections ?? 2}
+                      aria-invalid={validation?.field === 'connections'}
+                      aria-describedby={validation?.field === 'connections' ? 'channel-error' : undefined}
+                      value={form.connections ?? ''}
                       onChange={(e) => {
-                        const maxCap = form.protocol === 'http_v3' ? 2000 : 200;
-                        setForm((p) => ({
-                          ...p,
-                          connections: Math.max(1, Math.min(maxCap, Number(e.target.value) || 1)),
-                        }));
+                        const connections = e.target.value === '' ? undefined : Number(e.target.value);
+                        setForm((p) => ({ ...p, connections }));
                       }}
                       className="h-9 w-full rounded-[6px] border border-line-strong bg-panel px-3 font-mono text-sm tabular-nums focus:border-brand focus:outline-none"
                     />
@@ -706,15 +784,19 @@ export function ChannelsPage({
                   </div>
 
                   <div>
-                    <label className="mb-1 block font-medium text-ink-2">默认滑动窗口</label>
+                    <label htmlFor="channel-windowSize" className="mb-1 block font-medium text-ink-2">默认滑动窗口</label>
                     <input
+                      id="channel-windowSize"
                       type="number"
                       min={1}
                       max={2048}
-                      value={form.windowSize ?? 64}
-                      onChange={(e) =>
-                        setForm((p) => ({ ...p, windowSize: Number(e.target.value) }))
-                      }
+                      aria-invalid={validation?.field === 'windowSize'}
+                      aria-describedby={validation?.field === 'windowSize' ? 'channel-error' : undefined}
+                      value={form.windowSize ?? ''}
+                      onChange={(e) => {
+                        const windowSize = e.target.value === '' ? undefined : Number(e.target.value);
+                        setForm((p) => ({ ...p, windowSize }));
+                      }}
                       className="h-9 w-full rounded-[6px] border border-line-strong bg-panel px-3 font-mono text-sm tabular-nums focus:border-brand focus:outline-none"
                     />
                   </div>
@@ -726,14 +808,26 @@ export function ChannelsPage({
                 <div className="border-b border-line pb-1.5 text-xs font-semibold text-ink">
                   鉴权与扩展码
                 </div>
+                {!editingId && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-ink-2">
+                    <span>{example ? '已使用模拟凭据，变更协议或地址时将自动清除。' :
+                      form.protocol === 'http_v3' ? '联调时请填写平台分配的 appKey 与 appSecret。' :
+                      '请填写网关分配的账号和密钥，仅免鉴权网关可留空。'}</span>
+                    {!form.password && !form.account && ['localhost', '127.0.0.1', '::1'].includes(form.host ?? '') && (
+                      <button type="button" className="text-brand" onClick={() =>
+                        setForm(p => ({ ...p, ...SAMPLE_CREDENTIALS }))}>按模拟示例填充</button>
+                    )}
+                  </div>
+                )}
                 <div className="grid grid-cols-2 gap-3">
                   <div>
-                    <label className="mb-1 block font-medium text-ink-2">
+                    <label htmlFor="channel-account" className="mb-1 block font-medium text-ink-2">
                       {form.protocol === 'http_v3'
                         ? 'appKey (公钥)'
                         : '账号 (SourceAddr / ClientID)'}
                     </label>
                     <input
+                      id="channel-account"
                       value={form.account ?? ''}
                       onChange={(e) => setForm((p) => ({ ...p, account: e.target.value }))}
                       placeholder={form.protocol === 'http_v3' ? '如 100001 或客户分配 appKey' : undefined}
@@ -742,15 +836,17 @@ export function ChannelsPage({
                   </div>
 
                   <div>
-                    <label className="mb-1 block font-medium text-ink-2">
+                    <label htmlFor="channel-password" className="mb-1 block font-medium text-ink-2">
                       {form.protocol === 'http_v3'
                         ? 'appSecret (HMAC-SHA1 密钥)'
                         : '鉴权密钥 (SharedSecret)'}
                     </label>
-                    <input
+                    <SecretInput
+                      id="channel-password"
+                      label="通道鉴权密钥"
                       value={form.password ?? ''}
                       onChange={(e) => setForm((p) => ({ ...p, password: e.target.value }))}
-                      placeholder={form.protocol === 'http_v3' ? '客户分配 appSecret' : undefined}
+                      placeholder={form.protocol === 'http_v3' ? '客户分配 appSecret' : '按网关要求填写，无需鉴权时留空'}
                       className="h-9 w-full rounded-[6px] border border-line-strong bg-panel px-3 font-mono text-sm focus:border-brand focus:outline-none"
                     />
                   </div>
@@ -758,10 +854,11 @@ export function ChannelsPage({
                   {!isHttpProto && (
                     <>
                       <div>
-                        <label className="mb-1 block font-medium text-ink-2">
+                        <label htmlFor="channel-spId" className="mb-1 block font-medium text-ink-2">
                           接入码 (SrcId / SPNumber)
                         </label>
                         <input
+                          id="channel-spId"
                           value={form.spId ?? ''}
                           onChange={(e) => setForm((p) => ({ ...p, spId: e.target.value }))}
                           className="h-9 w-full rounded-[6px] border border-line-strong bg-panel px-3 font-mono text-sm focus:border-brand focus:outline-none"
@@ -769,10 +866,11 @@ export function ChannelsPage({
                       </div>
 
                       <div>
-                        <label className="mb-1 block font-medium text-ink-2">
+                        <label htmlFor="channel-serviceId" className="mb-1 block font-medium text-ink-2">
                           业务代码 (ServiceId)
                         </label>
                         <input
+                          id="channel-serviceId"
                           value={form.serviceId ?? ''}
                           onChange={(e) => setForm((p) => ({ ...p, serviceId: e.target.value }))}
                           className="h-9 w-full rounded-[6px] border border-line-strong bg-panel px-3 font-mono text-sm focus:border-brand focus:outline-none"
@@ -782,10 +880,11 @@ export function ChannelsPage({
                   )}
 
                   <div className={isHttpProto ? 'col-span-2' : ''}>
-                    <label className="mb-1 block font-medium text-ink-2">
+                    <label htmlFor="channel-extCode" className="mb-1 block font-medium text-ink-2">
                       扩展码后缀 (ExtCode)
                     </label>
                     <input
+                      id="channel-extCode"
                       value={form.extCode ?? ''}
                       onChange={(e) => setForm((p) => ({ ...p, extCode: e.target.value }))}
                       placeholder="例如：888（可选扩展码）"
@@ -824,10 +923,11 @@ export function ChannelsPage({
 
                 {form.protocol === 'smpp34' && (
                   <div className="col-span-2">
-                    <label className="mb-1 block font-medium text-ink-2">
+                    <label htmlFor="channel-smppSystemType" className="mb-1 block font-medium text-ink-2">
                       SMPP System Type (可选)
                     </label>
                     <input
+                      id="channel-smppSystemType"
                       value={form.smppSystemType ?? ''}
                       onChange={(e) =>
                         setForm((p) => ({ ...p, smppSystemType: e.target.value }))
@@ -841,23 +941,28 @@ export function ChannelsPage({
                 {form.protocol === 'http_gw' && (
                   <>
                     <div>
-                      <label className="mb-1 block font-medium text-ink-2">
+                      <label htmlFor="channel-httpSendPath" className="mb-1 block font-medium text-ink-2">
                         HTTP 发送接口路径
                       </label>
                       <input
-                        value={form.httpSendPath ?? '/api/sms/send'}
+                        id="channel-httpSendPath"
+                        value={form.httpSendPath ?? '/sms/send'}
                         onChange={(e) =>
                           setForm((p) => ({ ...p, httpSendPath: e.target.value }))
                         }
-                        placeholder="/api/sms/send"
+                        placeholder="/sms/send"
                         className="w-full rounded-[6px] border border-line-strong bg-panel px-3 py-2 font-mono text-sm"
                       />
                     </div>
                     <div>
-                      <label className="mb-1 block font-medium text-ink-2">
+                      <label htmlFor="channel-httpCallbackUrl" className="mb-1 block font-medium text-ink-2">
                         HTTP 回执回调 URL (留空自动)
                       </label>
-                      <input
+                      <SecretInput
+                        id="channel-httpCallbackUrl"
+                        label="HTTP 回调地址"
+                        aria-invalid={validation?.field === 'httpCallbackUrl'}
+                        aria-describedby={validation?.field === 'httpCallbackUrl' ? 'channel-error' : undefined}
                         value={form.httpCallbackUrl ?? ''}
                         onChange={(e) =>
                           setForm((p) => ({ ...p, httpCallbackUrl: e.target.value }))
@@ -872,10 +977,11 @@ export function ChannelsPage({
                 {form.protocol === 'http_v3' && (
                   <>
                     <div>
-                      <label className="mb-1 block font-medium text-ink-2">
+                      <label htmlFor="channel-httpV3SendMode" className="mb-1 block font-medium text-ink-2">
                         发送接口模式
                       </label>
                       <select
+                        id="channel-httpV3SendMode"
                         value={form.httpV3SendMode ?? 'personality'}
                         onChange={(e) =>
                           setForm((p) => ({
@@ -890,10 +996,11 @@ export function ChannelsPage({
                       </select>
                     </div>
                     <div>
-                      <label className="mb-1 block font-medium text-ink-2">
+                      <label htmlFor="channel-httpV3SignFormat" className="mb-1 block font-medium text-ink-2">
                         HMAC-SHA1 签名编码
                       </label>
                       <select
+                        id="channel-httpV3SignFormat"
                         value={form.httpV3SignFormat ?? 'hex'}
                         onChange={(e) =>
                           setForm((p) => ({
@@ -911,10 +1018,13 @@ export function ChannelsPage({
                     {form.httpV3SendMode === 'template' && (
                       <>
                         <div>
-                          <label className="mb-1 block font-medium text-ink-2">
+                          <label htmlFor="channel-httpV3TemplateCode" className="mb-1 block font-medium text-ink-2">
                             模板编码 (templateCode)
                           </label>
                           <input
+                            id="channel-httpV3TemplateCode"
+                            aria-invalid={validation?.field === 'httpV3TemplateCode'}
+                            aria-describedby={validation?.field === 'httpV3TemplateCode' ? 'channel-error' : undefined}
                             value={form.httpV3TemplateCode ?? 'SMS_test'}
                             onChange={(e) =>
                               setForm((p) => ({ ...p, httpV3TemplateCode: e.target.value }))
@@ -924,10 +1034,11 @@ export function ChannelsPage({
                           />
                         </div>
                         <div>
-                          <label className="mb-1 block font-medium text-ink-2">
+                          <label htmlFor="channel-httpV3SignName" className="mb-1 block font-medium text-ink-2">
                             短信签名 (signName 可选)
                           </label>
                           <input
+                            id="channel-httpV3SignName"
                             value={form.httpV3SignName ?? ''}
                             onChange={(e) =>
                               setForm((p) => ({ ...p, httpV3SignName: e.target.value }))
@@ -937,10 +1048,11 @@ export function ChannelsPage({
                           />
                         </div>
                         <div className="col-span-2">
-                          <label className="mb-1 block font-medium text-ink-2">
+                          <label htmlFor="channel-httpV3TemplateParamKey" className="mb-1 block font-medium text-ink-2">
                             模板变量默认键名 (纯文本内容自动包装为 JSON)
                           </label>
                           <input
+                            id="channel-httpV3TemplateParamKey"
                             value={form.httpV3TemplateParamKey ?? 'custmized'}
                             onChange={(e) =>
                               setForm((p) => ({ ...p, httpV3TemplateParamKey: e.target.value }))
@@ -952,10 +1064,13 @@ export function ChannelsPage({
                       </>
                     )}
                     <div>
-                      <label className="mb-1 block font-medium text-ink-2">
+                      <label htmlFor="channel-httpCallbackHost" className="mb-1 block font-medium text-ink-2">
                         本地回调监听地址 (接客户推送可填 0.0.0.0)
                       </label>
                       <input
+                        id="channel-httpCallbackHost"
+                        aria-invalid={validation?.field === 'httpCallbackHost'}
+                        aria-describedby={validation?.field === 'httpCallbackHost' ? 'channel-error' : undefined}
                         value={form.httpCallbackHost ?? '127.0.0.1'}
                         onChange={(e) =>
                           setForm((p) => ({ ...p, httpCallbackHost: e.target.value }))
@@ -965,13 +1080,16 @@ export function ChannelsPage({
                       />
                     </div>
                     <div>
-                      <label className="mb-1 block font-medium text-ink-2">
+                      <label htmlFor="channel-httpCallbackPort" className="mb-1 block font-medium text-ink-2">
                         本地回调端口 (0=自测随机端口)
                       </label>
                       <input
+                        id="channel-httpCallbackPort"
                         type="number"
                         min={0}
                         max={65535}
+                        aria-invalid={validation?.field === 'httpCallbackPort'}
+                        aria-describedby={validation?.field === 'httpCallbackPort' ? 'channel-error' : undefined}
                         value={form.httpCallbackPort ?? 0}
                         onChange={(e) =>
                           setForm((p) => ({ ...p, httpCallbackPort: Number(e.target.value) || 0 }))
@@ -981,10 +1099,11 @@ export function ChannelsPage({
                       />
                     </div>
                     <div>
-                      <label className="mb-1 block font-medium text-ink-2">
+                      <label htmlFor="channel-httpBasePath" className="mb-1 block font-medium text-ink-2">
                         接口路径前缀 (httpBasePath 可选)
                       </label>
                       <input
+                        id="channel-httpBasePath"
                         value={form.httpBasePath ?? ''}
                         onChange={(e) =>
                           setForm((p) => ({ ...p, httpBasePath: e.target.value }))
@@ -994,10 +1113,11 @@ export function ChannelsPage({
                       />
                     </div>
                     <div>
-                      <label className="mb-1 block font-medium text-ink-2">
+                      <label htmlFor="channel-httpV3TimestampFormat" className="mb-1 block font-medium text-ink-2">
                         时间戳格式 (Header timestamp)
                       </label>
                       <select
+                        id="channel-httpV3TimestampFormat"
                         value={form.httpV3TimestampFormat ?? 'ms13'}
                         onChange={(e) =>
                           setForm((p) => ({
@@ -1012,10 +1132,11 @@ export function ChannelsPage({
                       </select>
                     </div>
                     <div className="col-span-2">
-                      <label className="mb-1 block font-medium text-ink-2">
+                      <label htmlFor="channel-httpV3BizProperties" className="mb-1 block font-medium text-ink-2">
                         默认透传 bizProperties（个性化发送可选）
                       </label>
                       <input
+                        id="channel-httpV3BizProperties"
                         value={form.httpV3BizProperties ?? ''}
                         onChange={(e) =>
                           setForm((p) => ({ ...p, httpV3BizProperties: e.target.value }))
@@ -1088,11 +1209,14 @@ export function ChannelsPage({
                 {form.protocol === 'sgip12' && (
                   <>
                     <div>
-                      <label className="mb-1 block font-medium text-ink-2">
+                      <label htmlFor="channel-nodeId" className="mb-1 block font-medium text-ink-2">
                         SGIP NodeId
                       </label>
                       <input
+                        id="channel-nodeId"
                         type="number"
+                        aria-invalid={validation?.field === 'nodeId'}
+                        aria-describedby={validation?.field === 'nodeId' ? 'channel-error' : undefined}
                         value={form.nodeId ?? 3000000001}
                         onChange={(e) =>
                           setForm((p) => ({ ...p, nodeId: Number(e.target.value) }))
@@ -1101,11 +1225,14 @@ export function ChannelsPage({
                       />
                     </div>
                     <div>
-                      <label className="mb-1 block font-medium text-ink-2">
+                      <label htmlFor="channel-sgipCallbackPort" className="mb-1 block font-medium text-ink-2">
                         SGIP 回调监听端口
                       </label>
                       <input
+                        id="channel-sgipCallbackPort"
                         type="number"
+                        aria-invalid={validation?.field === 'sgipCallbackPort'}
+                        aria-describedby={validation?.field === 'sgipCallbackPort' ? 'channel-error' : undefined}
                         value={form.sgipCallbackPort ?? 8802}
                         onChange={(e) =>
                           setForm((p) => ({
@@ -1117,10 +1244,13 @@ export function ChannelsPage({
                       />
                     </div>
                     <div className="col-span-2">
-                      <label className="mb-1 block font-medium text-ink-2">
+                      <label htmlFor="channel-sgipCallbackHost" className="mb-1 block font-medium text-ink-2">
                         SGIP 回调监听 Host
                       </label>
                       <input
+                        id="channel-sgipCallbackHost"
+                        aria-invalid={validation?.field === 'sgipCallbackHost'}
+                        aria-describedby={validation?.field === 'sgipCallbackHost' ? 'channel-error' : undefined}
                         value={form.sgipCallbackHost ?? '127.0.0.1'}
                         onChange={(e) =>
                           setForm((p) => ({ ...p, sgipCallbackHost: e.target.value }))
@@ -1142,24 +1272,22 @@ export function ChannelsPage({
                   </div>
                   <div className="grid grid-cols-2 gap-3">
                     <div>
-                      <label className="mb-1 block font-medium text-ink-2">
+                      <label htmlFor="channel-heartbeatIntervalMs" className="mb-1 block font-medium text-ink-2">
                         心跳间隔 (ms)
                       </label>
                       <input
+                        id="channel-heartbeatIntervalMs"
                         type="number"
                         min={3000}
                         max={120000}
                         step={1000}
-                        value={form.heartbeatIntervalMs ?? 15000}
-                        onChange={(e) =>
-                          setForm((p) => ({
-                            ...p,
-                            heartbeatIntervalMs: Math.max(
-                              3000,
-                              Math.min(120000, Number(e.target.value) || 15000)
-                            ),
-                          }))
-                        }
+                        aria-invalid={validation?.field === 'heartbeatIntervalMs'}
+                        aria-describedby={validation?.field === 'heartbeatIntervalMs' ? 'channel-error' : undefined}
+                        value={form.heartbeatIntervalMs ?? ''}
+                        onChange={(e) => {
+                          const heartbeatIntervalMs = e.target.value === '' ? undefined : Number(e.target.value);
+                          setForm((p) => ({ ...p, heartbeatIntervalMs }));
+                        }}
                         className="h-9 w-full rounded-[6px] border border-line-strong bg-panel px-3 font-mono text-sm tabular-nums focus:border-brand focus:outline-none"
                       />
                     </div>
@@ -1193,31 +1321,34 @@ export function ChannelsPage({
                   </div>
                 </div>
               )}
-            </div>
+            </fieldset>
 
+            {validation && <p role="alert" id="channel-error" className="px-5 py-2 text-xs text-danger">{validation.message}</p>}
             <div className="flex justify-end gap-2 border-t border-line bg-bench px-5 py-3.5">
-              <button
-                onClick={() => setDrawerOpen(false)}
+              <CloseEditDialog
+                disabled={draft.saving}
                 className="rounded-[6px] border border-line-strong bg-panel px-4 py-2 text-xs font-medium text-ink-2 transition-colors hover:bg-well hover:text-ink"
               >
                 取消
-              </button>
+              </CloseEditDialog>
               <button
+                disabled={draft.saving}
                 onClick={handleSave}
                 className="rounded-[6px] bg-brand px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-brand-hover"
               >
-                保存通道
+                {draft.saving ? '正在保存…' : '保存通道'}
               </button>
             </div>
           </div>
-        </div>
+        </EditDialog>
         );
       })()}
       {workbenchChannel && (
         <HttpV3WorkbenchModal
           channel={workbenchChannel}
           onClose={() => setWorkbenchChannel(null)}
-          onChannelUpdated={() => {
+          onChannelUpdated={(updated) => {
+            setWorkbenchChannel((current) => current?.id === updated.id ? updated : current);
             onRefresh();
           }}
         />

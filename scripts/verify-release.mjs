@@ -1,0 +1,89 @@
+// Verify the actual archives outside the checkout. In particular, missing
+// production dependencies must not resolve from the development node_modules.
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const root = fileURLToPath(new URL('../', import.meta.url));
+const releaseDir = path.join(root, 'release');
+const json = p => JSON.parse(fs.readFileSync(p, 'utf8'));
+const { version } = json(path.join(root, 'package.json'));
+const name = 'sms-lab-ant-edition-v' + version;
+const sums = fs.readFileSync(path.join(releaseDir, 'SHA256SUMS.txt'), 'utf8').trim().split(/\r?\n/);
+assert.equal(sums.length, 2);
+
+async function smoke(dir) {
+  const info = json(path.join(dir, 'BUILD_INFO.json'));
+  assert.equal(info.version, version);
+  for (const workspace of ['', 'shared', 'backend', 'node_modules/@sms-lab/shared']) {
+    assert.equal(json(path.join(dir, workspace, 'package.json')).version, version);
+  }
+  for (const item of [
+    'start.bat', 'start.ps1', 'start.sh', 'status.sh', 'stop.sh', 'restart.sh', 'install-service.sh',
+    'README.md', 'CHANGELOG.md', 'RELEASE_NOTES.md', 'docs/BUGS.md', 'docs/DEPLOYMENT.md',
+    'docs/OPERATIONS.md', 'docs/UPGRADE.md', 'docs/USER_MANUAL.md',
+    ...['docx', 'pdf'].map(ext => 'docs/SMS-Lab-v' + version + '-用户使用操作手册.' + ext),
+  ]) assert.ok(fs.statSync(path.join(dir, item)).size > 0, item);
+  const names = fs.readdirSync(dir, { recursive: true });
+  const unexpected = names.filter(file => /(^|[\\/])(\.env($|\.)|\.git$|__tests__$|playwright-report$)|\.(db(-wal|-shm)?|log|sqlite|pem|key)$/i.test(file));
+  assert.deepEqual(unexpected, []);
+  const { createSmsLabApp } = await import(pathToFileURL(path.join(dir, info.entrypoint)).href);
+  const authToken = randomUUID();
+  const app = await createSmsLabApp({
+    port: 0, mockHost: '127.0.0.1', dbPath: ':memory:', authToken, stubWorkers: true,
+    basePortOffset: Number(process.env.RELEASE_TEST_OFFSET ?? 29000),
+  });
+  try {
+    const origin = 'http://127.0.0.1:' + app.port;
+    const get = (route, auth = false) => fetch(origin + route, {
+      headers: auth ? { Authorization: 'Bearer ' + authToken } : {},
+      signal: AbortSignal.timeout(10000),
+    });
+    const health = await (await get('/api/health')).json();
+    assert.equal(health.ok, true);
+    assert.equal(health.version, version);
+    assert.equal(health.mode, 'full');
+    assert.equal(health.runningLoadTest, false);
+    assert.equal(health.mockGateways.length, 4);
+    assert.ok(health.mockGateways.every(m => m.running && m.host === '127.0.0.1'));
+    assert.equal((await get('/api/channels')).status, 401);
+    assert.equal((await (await get('/api/channels', true)).json()).length, 4);
+    assert.equal((await get('/metrics')).status, 401);
+    assert.match(await (await get('/metrics', true)).text(), /sms_lab_/);
+    const index = await (await get('/')).text();
+    const assets = [...index.matchAll(/(?:href|src)="(\/assets\/[^"]+\.(?:js|css))"/g)];
+    assert.ok(assets.length >= 2);
+    for (const [, asset] of assets) {
+      const res = await get(asset);
+      assert.equal(res.status, 200, asset);
+      assert.match(res.headers.get('content-type') ?? '', /javascript|css/);
+      await res.arrayBuffer();
+    }
+  } finally {
+    await app.shutdown();
+  }
+}
+
+for (const ext of ['tar.gz', 'zip']) {
+  const filename = name + '.' + ext;
+  const file = path.join(releaseDir, filename);
+  const digest = createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+  assert.ok(sums.includes(digest + '  ' + filename), 'Checksum mismatch for ' + filename);
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'sms-lab-release-'));
+  try {
+    if (ext === 'zip' && process.platform !== 'win32') {
+      execFileSync('unzip', ['-q', file, '-d', temp]);
+    } else {
+      execFileSync('tar', ['-xf', file, '-C', temp]);
+    }
+    assert.deepEqual(fs.readdirSync(temp), [name]);
+    await smoke(path.join(temp, name));
+    console.log('[Verified]', filename, digest);
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true, maxRetries: 3 });
+  }
+}

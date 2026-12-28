@@ -1,4 +1,8 @@
-import { useEffect, useState } from 'react';
+import { integerInRange, inRange, isHost, isHttpUrl, isPhoneNumber } from '@sms-lab/shared';
+import { ImportText, SecretInput, SecretText } from '../components/SecretField.tsx';
+import { useConfirmAction } from '../components/ConfirmAction.tsx';
+import { useDraftState } from '../components/WorkspaceDrafts.tsx';
+import { useEffect, useRef, useState } from 'react';
 import type {
   MoBatchJobStatus,
   MoMessageItem,
@@ -37,7 +41,9 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import { api, downloadAuthenticated } from '../api/client.ts';
+import { useDownload } from '../components/useDownload.ts';
+import { api } from '../api/client.ts';
+import { CloseEditDialog, EditDialog } from '../components/EditDialog.tsx';
 import { PROTOCOL_META, ProtocolBadge } from '../components/StatusBadge.tsx';
 import { StubMonitorPanel } from '../components/StubMonitorPanel.tsx';
 import { StubTraceabilityPanel } from '../components/StubTraceabilityPanel.tsx';
@@ -146,19 +152,28 @@ export function MockGatewayPage({
   onRefresh: () => void;
 }) {
   const { pushToast } = useToast();
+  const uplink = useRef<HTMLElement>(null);
+  const inboxSection = useRef<HTMLElement>(null);
+  const top = useRef<HTMLElement>(null);
+  function jump(section: HTMLElement | null) {
+    section?.focus({ preventScroll: true });
+    section?.scrollIntoView({ block: 'start' });
+  }
+  const confirm = useConfirmAction();
+  const downloadAuthenticated = useDownload();
   const [drafts, setDrafts] = useState<Record<string, MockDraft>>({});
-  const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [expandedId, setExpandedId] = useDraftState<string | null>('mock.expanded', null);
   const [expandedSessionsId, setExpandedSessionsId] = useState<string | null>(null);
-  const [filterProto, setFilterProto] = useState<string>('all');
-  const [inboxTab, setInboxTab] = useState<'mt' | 'mo'>('mt');
+  const [filterProto, setFilterProto] = useDraftState<string>('mock.filter', 'all');
+  const [inboxTab, setInboxTab] = useDraftState<'mt' | 'mo'>('mock.inboxTab', 'mt');
   const [workspaceTab, setWorkspaceTab] = useState<'instances' | 'rules' | 'accounts' | 'alerts' | 'history'>('instances');
-  const [expandedAdvId, setExpandedAdvId] = useState<string | null>(null);
+  const [expandedAdvId, setExpandedAdvId] = useDraftState<string | null>('mock.advanced', null);
   const [savingId, setSavingId] = useState<string | null>(null);
 
-  const [moProto, setMoProto] = useState<ProtocolType>('cmpp2');
-  const [moSrcPhone, setMoSrcPhone] = useState('13800138888');
-  const [moDestId, setMoDestId] = useState('10690001');
-  const [moContent, setMoContent] = useState('TD 退订确认回复');
+  const [moProto, setMoProto] = useDraftState<ProtocolType>('mock.proto', 'cmpp2');
+  const [moSrcPhone, setMoSrcPhone] = useDraftState('mock.source', '13800138888');
+  const [moDestId, setMoDestId] = useDraftState('mock.dest', '10690001');
+  const [moContent, setMoContent] = useDraftState('mock.content', 'TD 退订确认回复');
   const [moTargetAccount, setMoTargetAccount] = useState('');
   const [moTargetSessionId, setMoTargetSessionId] = useState('');
   const [moPushing, setMoPushing] = useState(false);
@@ -171,7 +186,7 @@ export function MockGatewayPage({
   const [moBatchStatus, setMoBatchStatus] = useState<MoBatchJobStatus | null>(null);
 
   // Stub anomaly webhook alert config
-  const [alertCfg, setAlertCfg] = useState<StubAlertConfig>({
+  const [savedAlert, setSavedAlert] = useState<StubAlertConfig>({
     enabled: false,
     webhookUrl: '',
     cooldownSec: 60,
@@ -180,6 +195,9 @@ export function MockGatewayPage({
     maxThrottlePerMin: 500,
     alertOnSessionDrop: true,
   });
+  // Other workspace actions refresh the saved configuration. Keep local edits on top.
+  const [alertDraft, setAlertDraft] = useDraftState<Partial<StubAlertConfig>>('mock.alert', {});
+  const alertCfg = { ...savedAlert, ...alertDraft };
   const [alertSaving, setAlertSaving] = useState(false);
   const [alertTesting, setAlertTesting] = useState(false);
 
@@ -188,39 +206,29 @@ export function MockGatewayPage({
     kind: 'accounts' | 'rules';
     format: 'json' | 'csv';
     content: string;
+    partialImport?: string;
   } | null>(null);
+
+  const [importBusy, setImportBusy] = useState(false);
+  const [creatingRule, setCreatingRule] = useState(false);
+  const [creatingAccount, setCreatingAccount] = useState(false);
+  const [moBatchBusy, setMoBatchBusy] = useState(false);
+  const [creatingInstance, setCreatingInstance] = useState(false);
 
   // Stub rules & SP accounts
   const [rules, setRules] = useState<StubRule[]>([]);
   const [accounts, setAccounts] = useState<StubAccount[]>([]);
   const [guideOpen, setGuideOpen] = useState(false);
   const [newInstanceOpen, setNewInstanceOpen] = useState(false);
-  const [armResetStats, setArmResetStats] = useState(false);
-  const [armClearInbox, setArmClearInbox] = useState(false);
-
   useEffect(() => {
-    if (!armResetStats) return;
-    const t = window.setTimeout(() => setArmResetStats(false), 3500);
-    return () => window.clearTimeout(t);
-  }, [armResetStats]);
-
-  useEffect(() => {
-    if (!armClearInbox) return;
-    const t = window.setTimeout(() => setArmClearInbox(false), 3500);
-    return () => window.clearTimeout(t);
-  }, [armClearInbox]);
-
-  useEffect(() => {
-    if (!guideOpen && !newInstanceOpen && !importModal) return;
+    if (!guideOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return;
-      if (importModal) setImportModal(null);
-      else if (newInstanceOpen) setNewInstanceOpen(false);
-      else if (guideOpen) setGuideOpen(false);
+      if (e.key === 'Escape' && !e.isComposing && !e.defaultPrevented) setGuideOpen(false);
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [guideOpen, newInstanceOpen, importModal]);
+  }, [guideOpen]);
+
   const [newInstForm, setNewInstForm] = useState<{
     protocol: ProtocolType;
     name: string;
@@ -241,7 +249,7 @@ export function MockGatewayPage({
     sgipCallbackPort: 8802,
   });
 
-  const [ruleForm, setRuleForm] = useState<{
+  const [ruleForm, setRuleForm, resetRule] = useDraftState<{
     name: string;
     instanceId: string;
     priority: number;
@@ -255,7 +263,7 @@ export function MockGatewayPage({
     reportStat: string;
     reportErrorCode: number;
     reportDelayMs: string;
-  }>({
+  }>('mock.rule', {
     name: '',
     instanceId: '*',
     priority: 10,
@@ -271,7 +279,7 @@ export function MockGatewayPage({
     reportDelayMs: '',
   });
 
-  const [accountForm, setAccountForm] = useState<{
+  const [accountForm, setAccountForm, resetAccount] = useDraftState<{
     instanceId: string;
     account: string;
     password: string;
@@ -282,7 +290,7 @@ export function MockGatewayPage({
     sgipCallbackHost: string;
     sgipCallbackPort: string;
     description: string;
-  }>({
+  }>('mock.account', {
     instanceId: '*',
     account: '',
     password: '',
@@ -300,15 +308,15 @@ export function MockGatewayPage({
       const [r, a, alert, batch] = await Promise.all([
         api.listStubRules(),
         api.listStubAccounts(),
-        api.getStubAlertConfig().catch(() => null),
-        api.getMoBatchStatus().catch(() => null),
+        api.getStubAlertConfig().catch(() => { pushToast('error', '告警策略加载失败，请刷新后重试'); return null; }),
+        api.getMoBatchStatus().catch(() => { pushToast('error', '批量上行状态加载失败，请刷新后重试'); return null; }),
       ]);
       setRules(r);
       setAccounts(a);
-      if (alert) setAlertCfg(alert);
+      if (alert) setSavedAlert(alert);
       if (batch) setMoBatchStatus(batch);
     } catch {
-      // ignore transient error
+      pushToast('error', '挡板规则或账号加载失败，请刷新重试');
     }
   };
 
@@ -381,34 +389,46 @@ export function MockGatewayPage({
     setSavingId(id);
     try {
       const d = drafts[id] ?? buildDraftFromMock(m);
+      if (!override) {
+        if (![d.slowResponsePct, d.submitFailPct, d.reportFailPct, d.reportTailDelayPct].every((n) => inRange(n, 0, 100))) {
+          return pushToast('error', '挡板概率应在 0% 到 100% 之间');
+        }
+        if (!integerInRange(d.submitDelayMs, 0, 10000) || !integerInRange(d.submitDelayJitterMs, 0, 5000) ||
+            !integerInRange(d.slowResponseDelayMs, 0, 15000) || !integerInRange(d.reportDelayMs, 0, 30000) ||
+            !integerInRange(d.reportTailDelayMs, 0, 60000)) {
+          return pushToast('error', '请检查提交、抖动、慢响应和回执延迟，单位为整数毫秒');
+        }
+        if (!integerInRange(d.maxTps, 0, 1000000) || !integerInRange(d.failSegmentIndex, 0, 100) ||
+            !inRange(d.serverHeartbeatIntervalSec, 3, 300) || !integerInRange(d.serverHeartbeatMaxMissed, 1, 20) ||
+            (m.protocol === 'sgip12' && !integerInRange(d.sgipCallbackPoolSize, 1, 16))) {
+          return pushToast('error', '请检查挡板限速、分片、心跳及回调连接池设置');
+        }
+        if (m.protocol === 'http_v3' && [d.httpReportCallbackUrl, d.httpMoCallbackUrl].some((url) =>
+          url.trim() && !isHttpUrl(url.trim(), 500))) {
+          return pushToast('error', '回调地址必须是有效的 HTTP 或 HTTPS 地址，最多 500 个字符');
+        }
+      }
       const payload: Partial<MockGatewayConfig> =
         override ??
         {
-          submitDelayMs: Number.isFinite(d.submitDelayMs) ? d.submitDelayMs : 0,
-          submitDelayJitterMs: Number.isFinite(d.submitDelayJitterMs) ? d.submitDelayJitterMs : 0,
-          slowResponseRate: Math.min(1, Math.max(0, (d.slowResponsePct || 0) / 100)),
-          slowResponseDelayMs: Number.isFinite(d.slowResponseDelayMs) ? d.slowResponseDelayMs : 300,
-          submitFailRate: Math.min(1, Math.max(0, (d.submitFailPct || 0) / 100)),
-          reportDelayMs: Number.isFinite(d.reportDelayMs) ? d.reportDelayMs : 60,
-          reportFailRate: Math.min(1, Math.max(0, (d.reportFailPct || 0) / 100)),
-          maxTps: Number.isFinite(d.maxTps) ? d.maxTps : 0,
+          submitDelayMs: d.submitDelayMs,
+          submitDelayJitterMs: d.submitDelayJitterMs,
+          slowResponseRate: d.slowResponsePct / 100,
+          slowResponseDelayMs: d.slowResponseDelayMs,
+          submitFailRate: d.submitFailPct / 100,
+          reportDelayMs: d.reportDelayMs,
+          reportFailRate: d.reportFailPct / 100,
+          maxTps: d.maxTps,
           serverHeartbeatEnabled: d.serverHeartbeatEnabled,
-          serverHeartbeatIntervalMs: Math.max(3000, Math.round((d.serverHeartbeatIntervalSec || 30) * 1000)),
-          serverHeartbeatMaxMissed: Math.max(1, Math.min(20, Math.round(d.serverHeartbeatMaxMissed || 3))),
+          serverHeartbeatIntervalMs: Math.round(d.serverHeartbeatIntervalSec * 1000),
+          serverHeartbeatMaxMissed: d.serverHeartbeatMaxMissed,
           blackholeMode: d.blackholeMode,
-          reportTailDelayPct: Math.min(1, Math.max(0, (d.reportTailDelayPct || 0) / 100)),
-          reportTailDelayMs: Math.max(0, Math.round(d.reportTailDelayMs || 0)),
-          failSegmentIndex: Math.max(0, Math.round(d.failSegmentIndex || 0)),
-          failSegmentAction: d.failSegmentAction || 'none',
+          reportTailDelayPct: d.reportTailDelayPct / 100,
+          reportTailDelayMs: d.reportTailDelayMs,
+          failSegmentIndex: d.failSegmentIndex,
+          failSegmentAction: d.failSegmentAction,
           reportStatDistribution: d.useRealisticDist ? REALISTIC_REPORT_DIST : [],
-          ...(m.protocol === 'sgip12'
-            ? {
-                sgipCallbackPoolSize: Math.max(
-                  1,
-                  Math.min(16, Math.round(d.sgipCallbackPoolSize || 1))
-                ),
-              }
-            : {}),
+          ...(m.protocol === 'sgip12' ? { sgipCallbackPoolSize: d.sgipCallbackPoolSize } : {}),
           ...(m.protocol === 'http_v3'
             ? {
                 httpReportCallbackUrl: d.httpReportCallbackUrl.trim(),
@@ -452,22 +472,33 @@ export function MockGatewayPage({
       pushToast('error', '请填写挡板名称与监听端口');
       return;
     }
+    if (!isHost(newInstForm.host.trim()) || !integerInRange(newInstForm.port, 1, 65535)) {
+      return pushToast('error', '请填写有效的监听主机和 1 到 65535 之间的端口');
+    }
+    if (newInstForm.protocol === 'sgip12' && ((newInstForm.sgipCallbackHost.trim() &&
+        !isHost(newInstForm.sgipCallbackHost.trim())) || !integerInRange(newInstForm.sgipCallbackPort, 1, 65535))) {
+      return pushToast('error', '请检查 SGIP 回调主机与端口');
+    }
+    if (creatingInstance) return;
+    setCreatingInstance(true);
     try {
       await api.createStubInstance({
         protocol: newInstForm.protocol,
         name: newInstForm.name.trim(),
-        host: newInstForm.host.trim() || '0.0.0.0',
+        host: newInstForm.host.trim(),
         port: Number(newInstForm.port),
         authMode: newInstForm.authMode,
         performanceMode: newInstForm.performanceMode,
         sgipCallbackHost: newInstForm.protocol === 'sgip12' ? newInstForm.sgipCallbackHost.trim() || 'auto' : undefined,
-        sgipCallbackPort: newInstForm.protocol === 'sgip12' ? Number(newInstForm.sgipCallbackPort || 8802) : undefined,
+        sgipCallbackPort: newInstForm.protocol === 'sgip12' ? newInstForm.sgipCallbackPort : undefined,
       });
       pushToast('success', `已创建并启动挡板端口 :${newInstForm.port}`);
       setNewInstanceOpen(false);
       onRefresh();
     } catch (err) {
       pushToast('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setCreatingInstance(false);
     }
   };
 
@@ -483,14 +514,10 @@ export function MockGatewayPage({
   };
 
   const handleBindHostAll = async (host: string) => {
-    if (
-      host === '127.0.0.1' &&
-      !window.confirm(
-        '确认将全部挡板切回 127.0.0.1 仅本机监听？\n\n此操作会重启监听端口并立即断开所有外部压测客户端连接。'
-      )
-    ) {
-      return;
-    }
+    const warning = host === '127.0.0.1'
+      ? '确认将全部挡板切回 127.0.0.1 仅本机监听？此操作会重启监听端口并立即断开外部客户端。'
+      : '确认将全部挡板切换至 0.0.0.0？此操作会重启监听端口并允许外部客户端连接，请先确认网络和鉴权设置。';
+    if (!window.confirm(warning)) return;
     try {
       await api.setStubBindHost(host);
       pushToast(
@@ -510,28 +537,46 @@ export function MockGatewayPage({
       pushToast('error', '请填写规则名称');
       return;
     }
+    if (creatingRule) return;
+    if (ruleForm.phonePattern.trim().length > 120 || ruleForm.accountPattern.trim().length > 120 ||
+        ruleForm.contentKeyword.trim().length > 200) {
+      return pushToast('error', '手机号和账号匹配条件最多 120 个字符，关键词最多 200 个字符');
+    }
+    if (!integerInRange(ruleForm.priority, 1, 10000)) return pushToast('error', '规则优先级须为 1 到 10000 之间的整数');
+    if ((ruleForm.submitDelayMs.trim() && !integerInRange(Number(ruleForm.submitDelayMs), 0, 10000)) ||
+        (ruleForm.reportDelayMs.trim() && !integerInRange(Number(ruleForm.reportDelayMs), 0, 30000))) {
+      return pushToast('error', '提交延迟须为 0 到 10000 毫秒，回执延迟须为 0 到 30000 毫秒');
+    }
+    if ((ruleForm.submitAction === 'reject' && !integerInRange(ruleForm.submitErrorCode, 0, 255)) ||
+        (ruleForm.reportAction === 'fail' && (!integerInRange(ruleForm.reportErrorCode, 0, 255) ||
+          ruleForm.reportStat.trim().length > 7))) {
+      return pushToast('error', '错误码须为 0 到 255 之间的整数，回执状态最多 7 个字符');
+    }
+    setCreatingRule(true);
     try {
       await api.createStubRule({
         name: ruleForm.name.trim(),
         instanceId: ruleForm.instanceId || '*',
-        priority: Number(ruleForm.priority) || 100,
+        priority: ruleForm.priority,
         enabled: true,
         phonePattern: ruleForm.phonePattern.trim() || undefined,
         contentKeyword: ruleForm.contentKeyword.trim() || undefined,
         accountPattern: ruleForm.accountPattern.trim() || undefined,
         submitAction: ruleForm.submitAction,
-        submitErrorCode: ruleForm.submitAction === 'reject' ? Number(ruleForm.submitErrorCode || 8) : undefined,
+        submitErrorCode: ruleForm.submitAction === 'reject' ? ruleForm.submitErrorCode : undefined,
         submitDelayMs: ruleForm.submitDelayMs.trim() ? Number(ruleForm.submitDelayMs) : undefined,
         reportAction: ruleForm.reportAction,
         reportStat: ruleForm.reportAction === 'fail' ? ruleForm.reportStat.trim() || 'UNDELIV' : undefined,
-        reportErrorCode: ruleForm.reportAction === 'fail' ? Number(ruleForm.reportErrorCode || 10) : undefined,
+        reportErrorCode: ruleForm.reportAction === 'fail' ? ruleForm.reportErrorCode : undefined,
         reportDelayMs: ruleForm.reportDelayMs.trim() ? Number(ruleForm.reportDelayMs) : undefined,
       });
       pushToast('success', `已添加挡板规则「${ruleForm.name}」`);
-      setRuleForm((p) => ({ ...p, name: '', phonePattern: '', contentKeyword: '', accountPattern: '' }));
+      resetRule();
       await loadStubGovernance();
     } catch (err) {
       pushToast('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setCreatingRule(false);
     }
   };
 
@@ -582,6 +627,7 @@ export function MockGatewayPage({
   const handleToggleRule = async (r: StubRule) => {
     try {
       await api.updateStubRule(r.id, { ...r, enabled: !r.enabled });
+      pushToast('success', r.enabled ? '已停用规则' : '已启用规则');
       await loadStubGovernance();
     } catch (err) {
       pushToast('error', err instanceof Error ? err.message : String(err));
@@ -603,14 +649,30 @@ export function MockGatewayPage({
       pushToast('error', '请填写 SP 登录账号');
       return;
     }
+    if (creatingAccount) return;
+    if (accountForm.account.trim().length > 32 || accountForm.password.length > 64 || accountForm.description.trim().length > 200) {
+      return pushToast('error', 'SP 账号最多 32 个字符，密钥最多 64 个字符，备注最多 200 个字符');
+    }
+    if (accounts.some((a) => a.account === accountForm.account.trim() && a.instanceId === accountForm.instanceId)) {
+      return pushToast('error', '该挡板已存在同名 SP 账号');
+    }
+    if (!integerInRange(accountForm.maxConnections, 0, 512) || !integerInRange(accountForm.maxTps, 0, 1000000) ||
+        !integerInRange(accountForm.dailyQuota, 0, 1000000000)) {
+      return pushToast('error', 'SP 连接数、限速和日配额须为非负整数，上限分别为 512、1000000 和 1000000000');
+    }
+    if ((accountForm.sgipCallbackHost.trim() && !isHost(accountForm.sgipCallbackHost.trim())) ||
+        (accountForm.sgipCallbackPort.trim() && !integerInRange(Number(accountForm.sgipCallbackPort), 0, 65535))) {
+      return pushToast('error', '请检查 SP 账号的 SGIP 回调主机和端口');
+    }
+    setCreatingAccount(true);
     try {
       await api.createStubAccount({
         instanceId: accountForm.instanceId || '*',
         account: accountForm.account.trim(),
         password: accountForm.password,
-        maxConnections: Math.max(0, Number(accountForm.maxConnections) || 0),
-        maxTps: Math.max(0, Number(accountForm.maxTps) || 0),
-        dailyQuota: Math.max(0, Number(accountForm.dailyQuota) || 0),
+        maxConnections: accountForm.maxConnections,
+        maxTps: accountForm.maxTps,
+        dailyQuota: accountForm.dailyQuota,
         allowedIps: accountForm.allowedIpsText
           .split(/[\s,;]+/)
           .map((s) => s.trim())
@@ -623,16 +685,19 @@ export function MockGatewayPage({
         description: accountForm.description.trim() || undefined,
       });
       pushToast('success', `已新增 SP 鉴权账号「${accountForm.account}」`);
-      setAccountForm((p) => ({ ...p, account: '', password: '', description: '' }));
+      resetAccount();
       await loadStubGovernance();
     } catch (err) {
       pushToast('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setCreatingAccount(false);
     }
   };
 
   const handleToggleAccount = async (a: StubAccount) => {
     try {
       await api.updateStubAccount(a.id, { ...a, enabled: !a.enabled });
+      pushToast('success', a.enabled ? '已停用账号' : '已启用账号');
       await loadStubGovernance();
     } catch (err) {
       pushToast('error', err instanceof Error ? err.message : String(err));
@@ -654,6 +719,9 @@ export function MockGatewayPage({
       pushToast('error', '请填写模拟主叫手机和上行内容');
       return;
     }
+    if (moPushing) return;
+    if (!isPhoneNumber(moSrcPhone.trim())) return pushToast('error', '模拟主叫手机号格式不正确');
+    if (moContent.length > 16000) return pushToast('error', '上行内容最多 16000 个字符');
     setMoPushing(true);
     try {
       const res = await api.pushMockMo(moProto, {
@@ -663,6 +731,7 @@ export function MockGatewayPage({
         targetAccount: moTargetAccount.trim() || undefined,
         targetSessionId: moTargetSessionId.trim() || undefined,
       });
+      if (!res.pushedSegments) return pushToast('error', '未推送任何报文，请检查会话连接和目标账号');
       setInboxTab('mo');
       pushToast(
         'success',
@@ -677,14 +746,21 @@ export function MockGatewayPage({
   };
 
   const handleStartMoBatch = async () => {
+    if (!/^\d{1,7}$/.test(moBatchPrefix.trim())) return pushToast('error', '批量 MO 号段前缀须为 1 到 7 位数字');
+    if (!moContent.trim() || moContent.length > 16000) return pushToast('error', '请填写上行内容，最多 16000 个字符');
+    if (!integerInRange(moBatchCount, 1, 50000) || !integerInRange(moBatchRate, 1, 2000)) {
+      return pushToast('error', '批量 MO 总条数须为 1 到 50000，速率须为每秒 1 到 2000 条');
+    }
+    if (moBatchBusy) return;
+    setMoBatchBusy(true);
     try {
       const status = await api.startMoBatch({
         idOrProtocol: moProto,
-        srcPhonePrefix: moBatchPrefix.trim() || '1380013',
+        srcPhonePrefix: moBatchPrefix.trim(),
         destId: moDestId.trim() || '10690000',
-        content: moContent || '批量上行测试 #{seq}',
-        count: Math.max(1, Number(moBatchCount) || 50),
-        ratePerSec: Math.max(1, Number(moBatchRate) || 10),
+        content: moContent,
+        count: moBatchCount,
+        ratePerSec: moBatchRate,
         targetAccount: moTargetAccount.trim() || undefined,
         targetSessionId: moTargetSessionId.trim() || undefined,
       });
@@ -692,24 +768,39 @@ export function MockGatewayPage({
       pushToast('success', `已启动批量 MO 推送任务（总计 ${status.total} 条，${status.ratePerSec}/s）`);
     } catch (err) {
       pushToast('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setMoBatchBusy(false);
     }
   };
 
   const handleStopMoBatch = async () => {
+    if (moBatchBusy) return;
+    setMoBatchBusy(true);
     try {
       const status = await api.stopMoBatch();
       setMoBatchStatus(status);
       pushToast('info', '已停止批量 MO 推送任务');
     } catch (err) {
       pushToast('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setMoBatchBusy(false);
     }
   };
 
   const handleSaveAlertConfig = async () => {
+    const webhookUrl = alertCfg.webhookUrl.trim();
+    if ((alertCfg.enabled || webhookUrl) && !isHttpUrl(webhookUrl)) {
+      return pushToast('error', '请填写有效的 HTTP 或 HTTPS 告警 Webhook 地址');
+    }
+    if (!inRange(alertCfg.maxErrorRatePct, 0, 100) || !integerInRange(alertCfg.cooldownSec, 10, 3600) ||
+        !integerInRange(alertCfg.maxBackpressureDrops, 0, 1000000) || !integerInRange(alertCfg.maxThrottlePerMin, 0, 10000000)) {
+      return pushToast('error', '请检查告警阈值，错误率应为 0% 到 100%，冷却时间应为 10 到 3600 秒');
+    }
     setAlertSaving(true);
     try {
-      const saved = await api.saveStubAlertConfig(alertCfg);
-      setAlertCfg(saved);
+      const saved = await api.saveStubAlertConfig({ ...alertCfg, webhookUrl });
+      setSavedAlert(saved);
+      setAlertDraft((current) => current === alertDraft ? {} : current);
       pushToast('success', '挡板异常告警配置已保存');
     } catch (err) {
       pushToast('error', err instanceof Error ? err.message : String(err));
@@ -719,9 +810,12 @@ export function MockGatewayPage({
   };
 
   const handleTestAlertWebhook = async () => {
+    if (!isHttpUrl(alertCfg.webhookUrl.trim())) {
+      return pushToast('error', '请填写有效的 HTTP 或 HTTPS 告警 Webhook 地址');
+    }
     setAlertTesting(true);
     try {
-      const res = await api.testStubAlertWebhook(alertCfg.webhookUrl);
+      const res = await api.testStubAlertWebhook(alertCfg.webhookUrl.trim());
       if (res.ok) {
         pushToast('success', '告警测试消息已成功推送到 Webhook');
       } else {
@@ -739,19 +833,30 @@ export function MockGatewayPage({
       pushToast('error', '请粘贴 JSON 或 CSV 内容');
       return;
     }
+    if (importBusy) return;
+    setImportBusy(true);
     try {
       const res =
         importModal.kind === 'accounts'
           ? await api.importStubAccounts({ format: importModal.format, content: importModal.content })
           : await api.importStubRules({ format: importModal.format, content: importModal.content });
       pushToast(
-        res.failed > 0 ? 'info' : 'success',
+        res.imported === 0 ? 'error' : res.failed > 0 ? 'info' : 'success',
         `导入完成：成功 ${res.imported} 条${res.failed > 0 ? `，跳过 ${res.failed} 条` : ''}`
       );
-      setImportModal(null);
+      if (res.failed === 0 && res.imported > 0) {
+        setImportModal(null);
+      } else {
+        setImportModal({
+          ...importModal,
+          partialImport: res.failed === 0 ? '未识别到可导入的记录，请检查内容和格式。' : `已导入 ${res.imported} 条，失败 ${res.failed} 条。请只保留并修正失败的行后再提交，避免重复导入。${res.errors.join('，')}`,
+        });
+      }
       await loadStubGovernance();
     } catch (err) {
       pushToast('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setImportBusy(false);
     }
   };
 
@@ -790,13 +895,19 @@ export function MockGatewayPage({
   return (
     <div className="space-y-6">
       {/* Carrier Stub Service Header + Clean Separated Sub-Navigation & Utility Bar */}
-      <section className="overflow-hidden rounded-[12px] border border-line bg-panel shadow-panel">
+      <section ref={top} tabIndex={-1} className="scroll-mt-24 overflow-hidden rounded-[12px] border border-line bg-panel shadow-panel">
         {/* Top Row: Title + Bind Host + Primary CTA */}
         <div className="flex flex-wrap items-center justify-between gap-4 border-b border-line px-5 py-4">
           <div className="min-w-0">
             <h1 className="text-base font-semibold text-ink">
               运营商挡板服务工作台
             </h1>
+            {workspaceTab === 'instances' && (
+              <div className="flex gap-4 text-xs font-medium text-brand">
+                <button className="py-2" onClick={() => jump(uplink.current)}>上行推送 ↓</button>
+                <button className="py-2" onClick={() => jump(inboxSection.current)}>收件箱 ↓</button>
+              </div>
+            )}
             <p className="mt-0.5 text-xs text-ink-3">
               多协议运营商挡板默认以 0.0.0.0 对外监听运行，可直接对接外部压测客户端或本平台压测引擎
             </p>
@@ -940,29 +1051,21 @@ export function MockGatewayPage({
               </button>
               <button
                 type="button"
-                onClick={async () => {
-                  if (!armResetStats) {
-                    setArmResetStats(true);
-                    return;
-                  }
-                  setArmResetStats(false);
-                  try {
+                onClick={() => confirm({
+                  title: '重置全部挡板统计',
+                  detail: '将重置全部挡板的流量与规则命中计数。是否自动归档取决于当前留存策略。',
+                  accept: '确认重置',
+                  run: async () => {
                     await api.resetStubStats();
                     await loadStubGovernance();
                     onRefresh();
-                    pushToast('info', '已重置全部挡板流量与规则命中计数（清零前已自动留存归档）');
-                  } catch (err) {
-                    pushToast('error', err instanceof Error ? err.message : String(err));
-                  }
-                }}
-                className={`inline-flex h-full items-center gap-1 px-2.5 font-medium transition-colors ${
-                  armResetStats
-                    ? 'bg-danger/15 text-danger'
-                    : 'text-ink-2 hover:bg-hover hover:text-ink'
-                }`}
+                    pushToast('info', '已重置全部挡板流量与规则命中计数');
+                  },
+                })}
+                className="inline-flex h-full items-center gap-1 px-2.5 font-medium text-ink-2 transition-colors hover:bg-hover hover:text-ink"
               >
                 <RotateCcw className="h-3.5 w-3.5" />
-                <span>{armResetStats ? '确认重置?' : '重置统计'}</span>
+                <span>重置统计</span>
               </button>
               <button
                 type="button"
@@ -980,7 +1083,7 @@ export function MockGatewayPage({
       {workspaceTab === 'history' && <StubTraceabilityPanel />}
 
       {workspaceTab === 'alerts' && (
-        <section className="rounded-[10px] border border-line bg-panel p-5 shadow-panel space-y-4">
+        <fieldset disabled={alertSaving} className="min-w-0 rounded-[10px] border border-line bg-panel p-5 shadow-panel space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h2 className="text-sm font-semibold text-ink">
@@ -994,7 +1097,7 @@ export function MockGatewayPage({
               <input
                 type="checkbox"
                 checked={alertCfg.enabled}
-                onChange={(e) => setAlertCfg((p) => ({ ...p, enabled: e.target.checked }))}
+                onChange={(e) => setAlertDraft((p) => ({ ...p, enabled: e.target.checked }))}
                 className="rounded border-line-strong"
               />
               <span>启用自动告警推送</span>
@@ -1003,60 +1106,66 @@ export function MockGatewayPage({
 
           <div className="grid grid-cols-1 gap-3 rounded-[8px] border border-line bg-bench p-4 text-xs sm:grid-cols-2 lg:grid-cols-3">
             <div className="sm:col-span-2 lg:col-span-3">
-              <label className="mb-1 block text-ink-2">Webhook 回调地址</label>
-              <input
+              <label htmlFor="mock-alertCfg-webhookUrl" className="mb-1 block text-ink-2">Webhook 回调地址</label>
+              <SecretInput
+                id="mock-alertCfg-webhookUrl"
+                label="告警 Webhook 地址"
                 value={alertCfg.webhookUrl}
-                onChange={(e) => setAlertCfg((p) => ({ ...p, webhookUrl: e.target.value }))}
+                onChange={(e) => setAlertDraft((p) => ({ ...p, webhookUrl: e.target.value }))}
                 placeholder="https://oapi.dingtalk.com/robot/send?access_token=... 或飞书/企微 Webhook"
                 className="h-9 w-full rounded-[5px] border border-line-strong bg-panel px-3 font-mono text-ink"
               />
             </div>
             <div>
-              <label className="mb-1 block text-ink-2">拒收/失败率告警阈值 (%)</label>
+              <label htmlFor="mock-alertCfg-maxErrorRatePct" className="mb-1 block text-ink-2">拒收/失败率告警阈值 (%)</label>
               <input
+                id="mock-alertCfg-maxErrorRatePct"
                 type="number"
                 min={0}
                 max={100}
                 value={alertCfg.maxErrorRatePct}
                 onChange={(e) =>
-                  setAlertCfg((p) => ({ ...p, maxErrorRatePct: Number(e.target.value) || 0 }))
+                  setAlertDraft((p) => ({ ...p, maxErrorRatePct: Number(e.target.value) || 0 }))
                 }
                 className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2.5 font-mono text-ink tabular-nums"
               />
             </div>
             <div>
-              <label className="mb-1 block text-ink-2">背压丢包突增阈值 (包/秒)</label>
+              <label htmlFor="mock-alertCfg-maxBackpressureDrops" className="mb-1 block text-ink-2">背压丢包突增阈值 (包/秒)</label>
               <input
+                id="mock-alertCfg-maxBackpressureDrops"
                 type="number"
                 min={0}
                 value={alertCfg.maxBackpressureDrops}
                 onChange={(e) =>
-                  setAlertCfg((p) => ({ ...p, maxBackpressureDrops: Number(e.target.value) || 0 }))
+                  setAlertDraft((p) => ({ ...p, maxBackpressureDrops: Number(e.target.value) || 0 }))
                 }
                 className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2.5 font-mono text-ink tabular-nums"
               />
             </div>
             <div>
-              <label className="mb-1 block text-ink-2">限速流控告警阈值 (次/分)</label>
+              <label htmlFor="mock-alertCfg-maxThrottlePerMin" className="mb-1 block text-ink-2">限速流控告警阈值 (次/分)</label>
               <input
+                id="mock-alertCfg-maxThrottlePerMin"
                 type="number"
                 min={0}
                 value={alertCfg.maxThrottlePerMin}
                 onChange={(e) =>
-                  setAlertCfg((p) => ({ ...p, maxThrottlePerMin: Number(e.target.value) || 0 }))
+                  setAlertDraft((p) => ({ ...p, maxThrottlePerMin: Number(e.target.value) || 0 }))
                 }
                 className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2.5 font-mono text-ink tabular-nums"
               />
             </div>
             <div>
-              <label className="mb-1 block text-ink-2">同类告警冷却时间 (秒)</label>
+              <label htmlFor="mock-alertCfg-cooldownSec" className="mb-1 block text-ink-2">同类告警冷却时间 (秒)</label>
               <input
+                id="mock-alertCfg-cooldownSec"
                 type="number"
                 min={10}
                 max={3600}
                 value={alertCfg.cooldownSec}
                 onChange={(e) =>
-                  setAlertCfg((p) => ({ ...p, cooldownSec: Math.max(10, Number(e.target.value) || 60) }))
+                  setAlertDraft((p) => ({ ...p, cooldownSec: Number(e.target.value) }))
                 }
                 className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2.5 font-mono text-ink tabular-nums"
               />
@@ -1067,7 +1176,7 @@ export function MockGatewayPage({
                   type="checkbox"
                   checked={alertCfg.alertOnSessionDrop}
                   onChange={(e) =>
-                    setAlertCfg((p) => ({ ...p, alertOnSessionDrop: e.target.checked }))
+                    setAlertDraft((p) => ({ ...p, alertOnSessionDrop: e.target.checked }))
                   }
                   className="rounded border-line-strong"
                 />
@@ -1096,7 +1205,7 @@ export function MockGatewayPage({
               <span>{alertSaving ? '保存中...' : '保存告警策略'}</span>
             </button>
           </div>
-        </section>
+        </fieldset>
       )}
 
       {workspaceTab === 'rules' && (
@@ -1143,15 +1252,16 @@ export function MockGatewayPage({
               </button>
               <button
                 type="button"
-                onClick={async () => {
-                  try {
+                onClick={() => confirm({
+                  title: '清空命中计数',
+                  detail: '所有挡板规则的命中次数将归零，规则内容保持不变。',
+                  accept: '确认清空',
+                  run: async () => {
                     await api.resetStubRuleHits();
                     await loadStubGovernance();
                     pushToast('info', '已清空规则命中统计');
-                  } catch (err) {
-                    pushToast('error', err instanceof Error ? err.message : String(err));
-                  }
-                }}
+                  },
+                })}
                 className="h-8 rounded-[6px] border border-line-strong bg-panel px-2.5 text-ink-2 transition-colors hover:text-ink"
               >
                 清空命中计数
@@ -1195,11 +1305,12 @@ export function MockGatewayPage({
           </div>
 
           {/* Structured 2-Row Rule Builder Form */}
-          <div className="space-y-3.5 rounded-[10px] border border-line bg-bench/70 p-4 text-xs">
+          <fieldset disabled={creatingRule} className="min-w-0 space-y-3.5 rounded-[10px] border border-line bg-bench/70 p-4 text-xs">
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
               <div>
-                <label className="mb-1 block font-medium text-ink-2">规则名称</label>
+                <label htmlFor="mock-ruleForm-name" className="mb-1 block font-medium text-ink-2">规则名称</label>
                 <input
+                  id="mock-ruleForm-name"
                   value={ruleForm.name}
                   onChange={(e) => setRuleForm((p) => ({ ...p, name: e.target.value }))}
                   placeholder="例如：测试号段必超时"
@@ -1207,8 +1318,9 @@ export function MockGatewayPage({
                 />
               </div>
               <div>
-                <label className="mb-1 block font-medium text-ink-2">作用域 (实例/协议)</label>
+                <label htmlFor="mock-ruleForm-instanceId" className="mb-1 block font-medium text-ink-2">作用域 (实例/协议)</label>
                 <select
+                  id="mock-ruleForm-instanceId"
                   value={ruleForm.instanceId}
                   onChange={(e) => setRuleForm((p) => ({ ...p, instanceId: e.target.value }))}
                   className="h-8 w-full rounded-[6px] border border-line-strong bg-panel px-2 text-ink"
@@ -1227,8 +1339,9 @@ export function MockGatewayPage({
                 </select>
               </div>
               <div>
-                <label className="mb-1 block font-medium text-ink-2">手机号匹配 (* / 正则)</label>
+                <label htmlFor="mock-ruleForm-phonePattern" className="mb-1 block font-medium text-ink-2">手机号匹配 (* / 正则)</label>
                 <input
+                  id="mock-ruleForm-phonePattern"
                   value={ruleForm.phonePattern}
                   onChange={(e) => setRuleForm((p) => ({ ...p, phonePattern: e.target.value }))}
                   placeholder="1380001* 或精确号码"
@@ -1236,8 +1349,9 @@ export function MockGatewayPage({
                 />
               </div>
               <div>
-                <label className="mb-1 block font-medium text-ink-2">短信内容关键词</label>
+                <label htmlFor="mock-ruleForm-contentKeyword" className="mb-1 block font-medium text-ink-2">短信内容关键词</label>
                 <input
+                  id="mock-ruleForm-contentKeyword"
                   value={ruleForm.contentKeyword}
                   onChange={(e) => setRuleForm((p) => ({ ...p, contentKeyword: e.target.value }))}
                   placeholder="例如：超时测试"
@@ -1245,8 +1359,9 @@ export function MockGatewayPage({
                 />
               </div>
               <div>
-                <label className="mb-1 block font-medium text-ink-2">SP 账号过滤</label>
+                <label htmlFor="mock-ruleForm-accountPattern" className="mb-1 block font-medium text-ink-2">SP 账号过滤</label>
                 <input
+                  id="mock-ruleForm-accountPattern"
                   value={ruleForm.accountPattern}
                   onChange={(e) => setRuleForm((p) => ({ ...p, accountPattern: e.target.value }))}
                   placeholder="可选，如 100001*"
@@ -1347,8 +1462,9 @@ export function MockGatewayPage({
                 </div>
               </div>
               <div>
-                <label className="mb-1 block font-medium text-ink-2">优先级</label>
+                <label htmlFor="mock-ruleForm-priority" className="mb-1 block font-medium text-ink-2">优先级</label>
                 <input
+                  id="mock-ruleForm-priority"
                   type="number"
                   min={1}
                   value={ruleForm.priority}
@@ -1357,8 +1473,9 @@ export function MockGatewayPage({
                 />
               </div>
               <div>
-                <label className="mb-1 block font-medium text-ink-2">提交延迟 (ms)</label>
+                <label htmlFor="mock-ruleForm-submitDelayMs" className="mb-1 block font-medium text-ink-2">提交延迟 (ms)</label>
                 <input
+                  id="mock-ruleForm-submitDelayMs"
                   type="number"
                   min={0}
                   value={ruleForm.submitDelayMs}
@@ -1368,8 +1485,9 @@ export function MockGatewayPage({
                 />
               </div>
               <div>
-                <label className="mb-1 block font-medium text-ink-2">回执延迟 (ms)</label>
+                <label htmlFor="mock-ruleForm-reportDelayMs" className="mb-1 block font-medium text-ink-2">回执延迟 (ms)</label>
                 <input
+                  id="mock-ruleForm-reportDelayMs"
                   type="number"
                   min={0}
                   value={ruleForm.reportDelayMs}
@@ -1378,16 +1496,21 @@ export function MockGatewayPage({
                   className="h-8 w-full rounded-[6px] border border-line-strong bg-panel px-2.5 font-mono text-ink"
                 />
               </div>
+              <button type="button" className="h-8 px-3 whitespace-nowrap text-ink-2 hover:text-danger"
+                onClick={() => confirm({
+                  title: '放弃规则草稿', detail: '将清空本次未保存的填写内容。', accept: '确认放弃',
+                  run: async () => resetRule(),
+                })}>放弃填写</button>
               <button
                 type="button"
                 onClick={handleCreateRule}
                 className="inline-flex h-8 items-center justify-center gap-1.5 whitespace-nowrap rounded-[6px] bg-brand px-4 font-semibold text-white transition-colors hover:bg-brand-hover"
               >
                 <Plus className="h-3.5 w-3.5" />
-                <span>添加规则</span>
+                <span>{creatingRule ? '保存中…' : '添加规则'}</span>
               </button>
             </div>
-          </div>
+          </fieldset>
 
           {/* Rules Table */}
           <div className="overflow-x-auto rounded-[8px] border border-line">
@@ -1472,7 +1595,12 @@ export function MockGatewayPage({
                           </button>
                           <button
                             type="button"
-                            onClick={() => handleDeleteRule(r.id)}
+                            onClick={() => confirm({
+                              title: '删除规则',
+                              detail: `将永久删除「${r.name}」，后续请求将不再匹配此规则。`,
+                              accept: '确认删除',
+                              run: () => handleDeleteRule(r.id),
+                            })}
                             title="删除规则"
                             className="rounded-[4px] p-1 text-ink-3 hover:bg-danger/10 hover:text-danger"
                           >
@@ -1503,12 +1631,12 @@ export function MockGatewayPage({
             <div className="flex flex-wrap items-center gap-1.5 text-xs">
               <button
                 type="button"
-                onClick={() =>
-                  downloadAuthenticated(
-                    '/api/stub/accounts/export?format=json',
-                    'sms-lab-stub-accounts.json'
-                  )
-                }
+                onClick={() => confirm({
+                  title: '导出 SP 账号',
+                  detail: 'JSON 文件包含明文鉴权密钥，请仅保存在受信任的位置。',
+                  accept: '确认导出',
+                  run: () => downloadAuthenticated('/api/stub/accounts/export?format=json', 'sms-lab-stub-accounts.json'),
+                })}
                 className="inline-flex items-center gap-1 rounded-[4px] border border-line-strong bg-bench px-2.5 py-1 text-ink-2 hover:border-brand hover:text-brand"
               >
                 <Download className="h-3 w-3" />
@@ -1516,12 +1644,12 @@ export function MockGatewayPage({
               </button>
               <button
                 type="button"
-                onClick={() =>
-                  downloadAuthenticated(
-                    '/api/stub/accounts/export?format=csv',
-                    'sms-lab-stub-accounts.csv'
-                  )
-                }
+                onClick={() => confirm({
+                  title: '导出 SP 账号',
+                  detail: 'CSV 文件包含明文鉴权密钥，请仅保存在受信任的位置。',
+                  accept: '确认导出',
+                  run: () => downloadAuthenticated('/api/stub/accounts/export?format=csv', 'sms-lab-stub-accounts.csv'),
+                })}
                 className="inline-flex items-center gap-1 rounded-[4px] border border-line-strong bg-bench px-2.5 py-1 text-ink-2 hover:border-brand hover:text-brand"
               >
                 <Download className="h-3 w-3" />
@@ -1538,10 +1666,11 @@ export function MockGatewayPage({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 gap-3 rounded-[8px] border border-line bg-bench p-4 text-xs sm:grid-cols-2 lg:grid-cols-5">
+          <fieldset disabled={creatingAccount} className="min-w-0 grid grid-cols-1 gap-3 rounded-[8px] border border-line bg-bench p-4 text-xs sm:grid-cols-2 lg:grid-cols-5">
             <div>
-              <label className="mb-1 block text-ink-2">SP 登录账号</label>
+              <label htmlFor="mock-accountForm-account" className="mb-1 block text-ink-2">SP 登录账号</label>
               <input
+                id="mock-accountForm-account"
                 value={accountForm.account}
                 onChange={(e) => setAccountForm((p) => ({ ...p, account: e.target.value }))}
                 placeholder="例如：ext_client_01"
@@ -1549,8 +1678,10 @@ export function MockGatewayPage({
               />
             </div>
             <div>
-              <label className="mb-1 block text-ink-2">鉴权密钥 (SharedSecret)</label>
-              <input
+              <label htmlFor="mock-accountForm-password" className="mb-1 block text-ink-2">鉴权密钥 (SharedSecret)</label>
+              <SecretInput
+                id="mock-accountForm-password"
+                label="SP 账号鉴权密钥"
                 value={accountForm.password}
                 onChange={(e) => setAccountForm((p) => ({ ...p, password: e.target.value }))}
                 placeholder="例如：prod-secret-123"
@@ -1558,8 +1689,9 @@ export function MockGatewayPage({
               />
             </div>
             <div>
-              <label className="mb-1 block text-ink-2">适用挡板作用域</label>
+              <label htmlFor="mock-accountForm-instanceId" className="mb-1 block text-ink-2">适用挡板作用域</label>
               <select
+                id="mock-accountForm-instanceId"
                 value={accountForm.instanceId}
                 onChange={(e) => setAccountForm((p) => ({ ...p, instanceId: e.target.value }))}
                 className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2 text-ink"
@@ -1573,8 +1705,9 @@ export function MockGatewayPage({
               </select>
             </div>
             <div>
-              <label className="mb-1 block text-ink-2">最大连接数 (0=不限)</label>
+              <label htmlFor="mock-accountForm-maxConnections" className="mb-1 block text-ink-2">最大连接数 (0=不限)</label>
               <input
+                id="mock-accountForm-maxConnections"
                 type="number"
                 min={0}
                 value={accountForm.maxConnections}
@@ -1585,8 +1718,9 @@ export function MockGatewayPage({
               />
             </div>
             <div>
-              <label className="mb-1 block text-ink-2">账号限速 TPS (0=不限)</label>
+              <label htmlFor="mock-accountForm-maxTps" className="mb-1 block text-ink-2">账号限速 TPS (0=不限)</label>
               <input
+                id="mock-accountForm-maxTps"
                 type="number"
                 min={0}
                 value={accountForm.maxTps}
@@ -1597,8 +1731,9 @@ export function MockGatewayPage({
               />
             </div>
             <div>
-              <label className="mb-1 block text-ink-2">账号日配额 (0=不限)</label>
+              <label htmlFor="mock-accountForm-dailyQuota" className="mb-1 block text-ink-2">账号日配额 (0=不限)</label>
               <input
+                id="mock-accountForm-dailyQuota"
                 type="number"
                 min={0}
                 value={accountForm.dailyQuota}
@@ -1609,8 +1744,9 @@ export function MockGatewayPage({
               />
             </div>
             <div>
-              <label className="mb-1 block text-ink-2">来源 IP 白名单 (逗号分隔)</label>
+              <label htmlFor="mock-accountForm-allowedIpsText" className="mb-1 block text-ink-2">来源 IP 白名单 (逗号分隔)</label>
               <input
+                id="mock-accountForm-allowedIpsText"
                 value={accountForm.allowedIpsText}
                 onChange={(e) => setAccountForm((p) => ({ ...p, allowedIpsText: e.target.value }))}
                 placeholder="留空不限，如 127.0.0.1,10.0.0.5"
@@ -1618,8 +1754,9 @@ export function MockGatewayPage({
               />
             </div>
             <div>
-              <label className="mb-1 block text-ink-2">SGIP 专属回调 Host</label>
+              <label htmlFor="mock-accountForm-sgipCallbackHost" className="mb-1 block text-ink-2">SGIP 专属回调 Host</label>
               <input
+                id="mock-accountForm-sgipCallbackHost"
                 value={accountForm.sgipCallbackHost}
                 onChange={(e) =>
                   setAccountForm((p) => ({ ...p, sgipCallbackHost: e.target.value }))
@@ -1629,8 +1766,9 @@ export function MockGatewayPage({
               />
             </div>
             <div>
-              <label className="mb-1 block text-ink-2">SGIP 专属回调端口</label>
+              <label htmlFor="mock-accountForm-sgipCallbackPort" className="mb-1 block text-ink-2">SGIP 专属回调端口</label>
               <input
+                id="mock-accountForm-sgipCallbackPort"
                 type="number"
                 min={0}
                 value={accountForm.sgipCallbackPort}
@@ -1642,16 +1780,21 @@ export function MockGatewayPage({
               />
             </div>
             <div className="flex items-end">
+              <button type="button" className="h-8 px-3 whitespace-nowrap text-ink-2 hover:text-danger"
+                onClick={() => confirm({
+                  title: '放弃SP 账号草稿', detail: '将清空本次未保存的填写内容。', accept: '确认放弃',
+                  run: async () => resetAccount(),
+                })}>放弃填写</button>
               <button
                 type="button"
                 onClick={handleCreateAccount}
                 className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-[5px] bg-brand px-4 font-semibold text-white hover:bg-brand-hover"
               >
                 <Plus className="h-3.5 w-3.5" />
-                <span>保存 SP 账号</span>
+                <span>{creatingAccount ? '保存中…' : '保存 SP 账号'}</span>
               </button>
             </div>
-          </div>
+          </fieldset>
 
           <div className="overflow-x-auto rounded-[8px] border border-line">
             <table className="w-full text-left text-xs">
@@ -1681,7 +1824,7 @@ export function MockGatewayPage({
                         {a.account}
                       </td>
                       <td className="px-2 py-2.5 font-mono text-ink-2">{a.instanceId}</td>
-                      <td className="px-2 py-2.5 font-mono text-ink-2">{a.password}</td>
+                      <td className="px-2 py-2.5 font-mono text-ink-2"><SecretText label={a.account + ' 的密钥'} value={a.password} /></td>
                       <td className="px-2 py-2.5 font-mono text-ink-2 tabular-nums">
                         {a.maxConnections > 0 ? a.maxConnections : '不限'}
                       </td>
@@ -1712,7 +1855,12 @@ export function MockGatewayPage({
                           </button>
                           <button
                             type="button"
-                            onClick={() => handleDeleteAccount(a.id)}
+                            onClick={() => confirm({
+                              title: '删除 SP 账号',
+                              detail: `将永久删除账号「${a.account}」（${a.instanceId === "*" ? "全部挡板" : a.instanceId}）。该账号将无法继续用于严格鉴权。`,
+                              accept: '确认删除',
+                              run: () => handleDeleteAccount(a.id),
+                            })}
                             title="删除 SP 账号"
                             className="rounded-[4px] p-1 text-ink-3 hover:bg-danger/10 hover:text-danger"
                           >
@@ -1812,7 +1960,12 @@ export function MockGatewayPage({
                       {!m.isBuiltin && (
                         <button
                           type="button"
-                          onClick={() => handleDeleteInstance(m)}
+                          onClick={() => confirm({
+                            title: '删除自定义挡板',
+                            detail: `将删除「${m.name}」并关闭端口 ${m.port}。已连接的客户端将断开，此操作无法撤销。`,
+                            accept: '确认删除',
+                            run: () => handleDeleteInstance(m),
+                          })}
                           title="删除自定义挡板"
                           className="inline-flex h-8 items-center rounded-[6px] border border-line bg-bench px-2 text-ink-3 transition-colors hover:border-danger hover:text-danger"
                         >
@@ -2094,12 +2247,12 @@ export function MockGatewayPage({
                                 `模板分页: POST /inter/sms/V3/querySmsTemplate`,
                                 `模板详情: POST /inter/sms/V3/querySmsTemplateByCode`,
                                 `鉴权方式: Header 传 appKey / timestamp(UNIX毫秒,30s内) / sign=HMAC-SHA1(appKey+timestamp, appSecret)`,
-                                `默认秘钥: ${m.defaultSecret || 'mock-secret'} (宽松模式允许任意 appKey；严格模式请在 SP 账号库建号)`,
+                                '请通过安全渠道单独获取鉴权密钥。',
                                 `回调要求: 状态报告与上行推送 JSONArray，收到后请返回纯文本 SUCCESS`,
                               ].join('\n');
                               try {
                                 await navigator.clipboard.writeText(cardText);
-                                pushToast('success', '已复制客户联调接入参数卡片');
+                                pushToast('success', '已复制客户联调接入参数，未包含密钥');
                               } catch {
                                 pushToast('error', '剪贴板复制失败');
                               }
@@ -2145,7 +2298,8 @@ export function MockGatewayPage({
                           <label className="mb-1 block text-ink-2">
                             状态报告推送 URL (供外部客户压测本机挡板)
                           </label>
-                          <input
+                          <SecretInput
+                            label="状态报告推送地址"
                             value={d.httpReportCallbackUrl}
                             onChange={(e) =>
                               patchDraft(m, { httpReportCallbackUrl: e.target.value })
@@ -2158,7 +2312,8 @@ export function MockGatewayPage({
                           <label className="mb-1 block text-ink-2">
                             上行 MO 推送 URL (供外部客户接收上行)
                           </label>
-                          <input
+                          <SecretInput
+                            label="MO 推送地址"
                             value={d.httpMoCallbackUrl}
                             onChange={(e) =>
                               patchDraft(m, { httpMoCallbackUrl: e.target.value })
@@ -2330,7 +2485,8 @@ export function MockGatewayPage({
           </div>
 
       {/* MO Uplink Simulator */}
-      <section className="rounded-[10px] border border-line bg-panel p-4 shadow-panel space-y-3">
+      <section ref={uplink} tabIndex={-1} className="scroll-mt-24 rounded-[10px] border border-line bg-panel p-4 shadow-panel space-y-3">
+        <button className="float-right mx-3 my-1 text-xs text-brand" onClick={() => jump(top.current)}>返回顶部 ↑</button>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h2 className="text-sm font-semibold text-ink">上行短信 (MO) 反向推送模拟</h2>
@@ -2464,6 +2620,7 @@ export function MockGatewayPage({
             {moBatchStatus?.running ? (
               <button
                 type="button"
+                disabled={moBatchBusy}
                 onClick={handleStopMoBatch}
                 className="inline-flex h-7 items-center gap-1 rounded bg-danger px-3 font-medium text-white hover:opacity-90"
               >
@@ -2473,6 +2630,7 @@ export function MockGatewayPage({
             ) : (
               <button
                 type="button"
+                disabled={moBatchBusy}
                 onClick={handleStartMoBatch}
                 className="inline-flex h-7 items-center gap-1 rounded bg-brand px-3 font-medium text-white hover:bg-brand-hover"
               >
@@ -2490,7 +2648,8 @@ export function MockGatewayPage({
       </section>
 
       {/* Mock Inbox (MT + MO Tabs) */}
-      <section className="rounded-[10px] border border-line bg-panel shadow-panel">
+      <section ref={inboxSection} tabIndex={-1} className="scroll-mt-24 rounded-[10px] border border-line bg-panel shadow-panel">
+        <button className="float-right mx-3 my-1 text-xs text-brand" onClick={() => jump(top.current)}>返回顶部 ↑</button>
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-4 py-3">
           <div className="flex flex-wrap items-center gap-3">
             <div className="flex items-center rounded-[6px] border border-line bg-well p-0.5 text-xs">
@@ -2536,39 +2695,22 @@ export function MockGatewayPage({
               <option value="http_v3">HTTP V3 (新短信平台)</option>
             </select>
             <button
-              onClick={async () => {
-                if (!armClearInbox) {
-                  setArmClearInbox(true);
-                  return;
-                }
-                setArmClearInbox(false);
-                try {
-                  if (inboxTab === 'mt') {
-                    await api.clearMockInbox();
-                    pushToast('info', '已清空 Mock 下行收件箱');
-                  } else {
-                    await api.clearMoInbox();
-                    pushToast('info', '已清空上行 MO 记录');
-                  }
+              onClick={() => confirm({
+                title: inboxTab === 'mt' ? '清空下行收件箱' : '清空上行 MO 记录',
+                detail: '将清空所有协议的' + (inboxTab === 'mt' ? '下行收件箱' : '上行 MO 记录') +
+                  '，包括当前筛选隐藏的记录。持久化历史仍会保留。',
+                accept: '确认清空',
+                run: async () => {
+                  if (inboxTab === 'mt') await api.clearMockInbox();
+                  else await api.clearMoInbox();
                   onRefresh();
-                } catch (err) {
-                  pushToast('error', err instanceof Error ? err.message : String(err));
-                }
-              }}
-              className={`inline-flex items-center gap-1 rounded-[6px] border px-3 py-1.5 text-xs font-medium transition-colors ${
-                armClearInbox
-                  ? 'border-danger/50 bg-danger/10 text-danger'
-                  : 'border-line-strong bg-panel text-ink-2 hover:bg-bench'
-              }`}
+                  pushToast('info', inboxTab === 'mt' ? '已清空下行收件箱' : '已清空上行 MO 记录');
+                },
+              })}
+              className="inline-flex items-center gap-1 rounded-[6px] border border-line-strong bg-panel px-3 py-1.5 text-xs font-medium text-ink-2 transition-colors hover:bg-bench"
             >
               <Trash2 className="h-3.5 w-3.5" />
-              <span>
-                {armClearInbox
-                  ? '再次点击确认清空'
-                  : inboxTab === 'mt'
-                    ? '清空收件箱'
-                    : '清空 MO'}
-              </span>
+              <span>{inboxTab === 'mt' ? '清空收件箱' : '清空 MO'}</span>
             </button>
           </div>
         </div>
@@ -2702,22 +2844,16 @@ export function MockGatewayPage({
 
       {/* New Stub Instance Modal */}
       {newInstanceOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[1px]"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) setNewInstanceOpen(false);
-          }}
-        >
-          <div className="w-full max-w-md overflow-hidden rounded-[12px] border border-line bg-panel shadow-2xl">
+        <EditDialog label="新增自定义运营商挡板端口" onClose={() => setNewInstanceOpen(false)} busy={creatingInstance}>
+          <fieldset disabled={creatingInstance} className="max-h-[90dvh] min-w-0 w-full max-w-md overflow-y-auto rounded-[12px] border border-line bg-panel shadow-2xl">
             <div className="flex items-center justify-between border-b border-line px-5 py-3.5">
               <h2 className="text-sm font-semibold text-ink">新增自定义运营商挡板端口</h2>
-              <button
-                type="button"
-                onClick={() => setNewInstanceOpen(false)}
+              <CloseEditDialog
+                aria-label="关闭新增挡板端口"
                 className="rounded-[5px] p-1 text-ink-3 hover:bg-well hover:text-ink"
               >
                 <X className="h-4 w-4" />
-              </button>
+              </CloseEditDialog>
             </div>
             <div className="space-y-3 p-5 text-xs">
               <div className="flex flex-wrap items-center gap-1.5">
@@ -2766,8 +2902,9 @@ export function MockGatewayPage({
                 </button>
               </div>
               <div>
-                <label className="mb-1 block text-ink-2">挡板名称</label>
+                <label htmlFor="mock-newInstForm-name" className="mb-1 block text-ink-2">挡板名称</label>
                 <input
+                  id="mock-newInstForm-name"
                   value={newInstForm.name}
                   onChange={(e) => setNewInstForm((p) => ({ ...p, name: e.target.value }))}
                   className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2.5 text-ink"
@@ -2775,8 +2912,9 @@ export function MockGatewayPage({
               </div>
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="mb-1 block text-ink-2">协议</label>
+                  <label htmlFor="mock-newInstForm-protocol" className="mb-1 block text-ink-2">协议</label>
                   <select
+                    id="mock-newInstForm-protocol"
                     value={newInstForm.protocol}
                     onChange={(e) =>
                       setNewInstForm((p) => ({
@@ -2796,8 +2934,9 @@ export function MockGatewayPage({
                   </select>
                 </div>
                 <div>
-                  <label className="mb-1 block text-ink-2">监听端口</label>
+                  <label htmlFor="mock-newInstForm-port" className="mb-1 block text-ink-2">监听端口</label>
                   <input
+                    id="mock-newInstForm-port"
                     type="number"
                     min={1}
                     max={65535}
@@ -2809,16 +2948,18 @@ export function MockGatewayPage({
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-ink-2">绑定地址 Host</label>
+                  <label htmlFor="mock-newInstForm-host" className="mb-1 block text-ink-2">绑定地址 Host</label>
                   <input
+                    id="mock-newInstForm-host"
                     value={newInstForm.host}
                     onChange={(e) => setNewInstForm((p) => ({ ...p, host: e.target.value }))}
                     className="h-8 w-full rounded-[5px] border border-line-strong bg-panel px-2.5 font-mono text-ink"
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-ink-2">鉴权模式</label>
+                  <label htmlFor="mock-newInstForm-authMode" className="mb-1 block text-ink-2">鉴权模式</label>
                   <select
+                    id="mock-newInstForm-authMode"
                     value={newInstForm.authMode}
                     onChange={(e) =>
                       setNewInstForm((p) => ({
@@ -2836,8 +2977,9 @@ export function MockGatewayPage({
               {newInstForm.protocol === 'sgip12' && (
                 <div className="grid grid-cols-2 gap-3">
                   <div>
-                    <label className="mb-1 block text-ink-2">SGIP 回调 Host</label>
+                    <label htmlFor="mock-newInstForm-sgipCallbackHost" className="mb-1 block text-ink-2">SGIP 回调 Host</label>
                     <input
+                      id="mock-newInstForm-sgipCallbackHost"
                       value={newInstForm.sgipCallbackHost}
                       onChange={(e) =>
                         setNewInstForm((p) => ({ ...p, sgipCallbackHost: e.target.value }))
@@ -2846,8 +2988,9 @@ export function MockGatewayPage({
                     />
                   </div>
                   <div>
-                    <label className="mb-1 block text-ink-2">SGIP 回调端口</label>
+                    <label htmlFor="mock-newInstForm-sgipCallbackPort" className="mb-1 block text-ink-2">SGIP 回调端口</label>
                     <input
+                      id="mock-newInstForm-sgipCallbackPort"
                       type="number"
                       value={newInstForm.sgipCallbackPort}
                       onChange={(e) =>
@@ -2874,13 +3017,11 @@ export function MockGatewayPage({
               </label>
             </div>
             <div className="flex justify-end gap-2 border-t border-line bg-bench px-5 py-3">
-              <button
-                type="button"
-                onClick={() => setNewInstanceOpen(false)}
+              <CloseEditDialog
                 className="h-8 rounded-[5px] border border-line-strong bg-panel px-3 text-xs text-ink-2 hover:text-ink"
               >
                 取消
-              </button>
+              </CloseEditDialog>
               <button
                 type="button"
                 onClick={handleCreateInstance}
@@ -2889,30 +3030,24 @@ export function MockGatewayPage({
                 创建并启动
               </button>
             </div>
-          </div>
-        </div>
+          </fieldset>
+        </EditDialog>
       )}
 
       {/* Bulk JSON/CSV Import Modal */}
       {importModal && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[1px]"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) setImportModal(null);
-          }}
-        >
-          <div className="w-full max-w-lg overflow-hidden rounded-[12px] border border-line bg-panel shadow-2xl">
+        <EditDialog label="批量导入" onClose={() => setImportModal(null)} busy={importBusy} dirty={Boolean(importModal.content)}>
+          <fieldset disabled={importBusy} className="max-h-[90dvh] min-w-0 w-full max-w-lg overflow-y-auto rounded-[12px] border border-line bg-panel shadow-2xl">
             <div className="flex items-center justify-between border-b border-line px-5 py-3.5">
               <h2 className="text-sm font-semibold text-ink">
                 批量导入{importModal.kind === 'accounts' ? ' SP 鉴权账号' : '挡板响应规则'}
               </h2>
-              <button
-                type="button"
-                onClick={() => setImportModal(null)}
+              <CloseEditDialog
+                aria-label="关闭批量导入"
                 className="rounded-[5px] p-1 text-ink-3 hover:bg-well hover:text-ink"
               >
                 <X className="h-4 w-4" />
-              </button>
+              </CloseEditDialog>
             </div>
             <div className="space-y-3 p-5 text-xs">
               <div className="flex items-center gap-2">
@@ -2921,7 +3056,7 @@ export function MockGatewayPage({
                   <button
                     key={fmt}
                     type="button"
-                    onClick={() => setImportModal((p) => (p ? { ...p, format: fmt } : null))}
+                    onClick={() => setImportModal((p) => (p ? { ...p, format: fmt, partialImport: p.format === fmt ? p.partialImport : undefined } : null))}
                     className={`rounded border px-2.5 py-1 font-mono uppercase ${
                       importModal.format === fmt
                         ? 'border-brand bg-brand text-white'
@@ -2932,11 +3067,15 @@ export function MockGatewayPage({
                   </button>
                 ))}
               </div>
-              <textarea
+              {importModal.partialImport && (
+                <p role="alert" className="text-danger">{importModal.partialImport}</p>
+              )}
+              <ImportText
+                sensitive={importModal.kind === 'accounts'}
                 rows={8}
                 value={importModal.content}
                 onChange={(e) =>
-                  setImportModal((p) => (p ? { ...p, content: e.target.value } : null))
+                  setImportModal((p) => (p ? { ...p, content: e.target.value, partialImport: undefined } : null))
                 }
                 placeholder={
                   importModal.format === 'json'
@@ -2949,23 +3088,22 @@ export function MockGatewayPage({
               />
             </div>
             <div className="flex justify-end gap-2 border-t border-line bg-bench px-5 py-3">
-              <button
-                type="button"
-                onClick={() => setImportModal(null)}
+              <CloseEditDialog
                 className="h-8 rounded-[5px] border border-line-strong bg-panel px-3 text-xs text-ink-2"
               >
                 取消
-              </button>
+              </CloseEditDialog>
               <button
                 type="button"
+                disabled={Boolean(importModal.partialImport)}
                 onClick={handleBulkImport}
-                className="h-8 rounded-[5px] bg-brand px-4 text-xs font-semibold text-white hover:bg-brand-hover"
+                className="h-8 rounded-[5px] bg-brand px-4 text-xs font-semibold text-white hover:bg-brand-hover disabled:opacity-50"
               >
                 执行批量导入
               </button>
             </div>
-          </div>
-        </div>
+          </fieldset>
+        </EditDialog>
       )}
 
       {/* External Integration Guide Modal */}
@@ -3010,7 +3148,7 @@ export function MockGatewayPage({
                 <ul className="list-disc space-y-1 pl-4">
                   <li>点击上方「开放外部监听 (0.0.0.0)」或以环境变量 <code className="text-ink">SMS_LAB_MOCK_HOST=0.0.0.0</code> 启动。</li>
                   <li>使用 <code className="text-ink">SMS_LAB_MODE=stub</code>（或 <code className="text-ink">node backend/dist/index.js --stub-only</code>）即以纯挡板模式自动开放 <code className="text-ink">0.0.0.0</code>。</li>
-                  <li>若外部客户端校验网关回签（如 Java CMPP SDK），请在「SP 鉴权账号」录入双方约定的密钥或保持默认密钥 <code className="text-ink">mock-secret</code>。</li>
+                  <li>若外部客户端校验网关回签（如 Java CMPP SDK），请在「SP 鉴权账号」录入双方约定的密钥。</li>
                   <li>压测 &gt; 5,000 TPS 时建议在挡板卡片开启「高速挡板模式 ON」，避免逐帧抓包与收件箱占用 CPU。</li>
                 </ul>
               </div>

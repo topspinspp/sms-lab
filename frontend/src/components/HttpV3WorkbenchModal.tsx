@@ -1,4 +1,7 @@
-import { useCallback, useEffect, useState } from 'react';
+import { integerInRange, isHost, isPhoneNumber } from '@sms-lab/shared';
+import { SecretInput, SecretText } from './SecretField.tsx';
+import { useConfirmAction } from './ConfirmAction.tsx';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   ChannelConfig,
   HttpV3CallbackReceiverStatus,
@@ -23,6 +26,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { api } from '../api/client';
+import { CloseEditDialog, EditDialog } from './EditDialog.tsx';
 
 type WorkbenchTab = 'diagnose' | 'templates' | 'contract' | 'callback';
 
@@ -30,7 +34,7 @@ interface Props {
   channel: ChannelConfig;
   initialTab?: WorkbenchTab;
   onClose: () => void;
-  onChannelUpdated?: () => void;
+  onChannelUpdated?: (updated: ChannelConfig) => void;
 }
 
 interface RemoteTemplateItem {
@@ -47,6 +51,7 @@ export function HttpV3WorkbenchModal({
   onClose,
   onChannelUpdated,
 }: Props) {
+  const confirm = useConfirmAction();
   const [tab, setTab] = useState<WorkbenchTab>(initialTab);
   const [notice, setNotice] = useState<string>('');
   const [errorMsg, setErrorMsg] = useState<string>('');
@@ -73,13 +78,17 @@ export function HttpV3WorkbenchModal({
 
   // Tab 4: Persistent callback receiver
   const [cbStatus, setCbStatus] = useState<HttpV3CallbackReceiverStatus | null>(null);
-  const [cbHost, setCbHost] = useState('0.0.0.0');
-  const [cbPort, setCbPort] = useState(9090);
-  const [cbPublicHost, setCbPublicHost] = useState('');
-  const [cbVerifySign, setCbVerifySign] = useState(true);
-  const [cbAppKey, setCbAppKey] = useState(channel.account || '');
-  const [cbAppSecret, setCbAppSecret] = useState(channel.password || '');
-  const [cbStrictTs, setCbStrictTs] = useState(true);
+  const [receiver, setReceiver] = useState({
+    cbHost: '0.0.0.0', cbPort: 9090, cbPublicHost: '', cbVerifySign: true,
+    cbAppKey: channel.account || '', cbAppSecret: channel.password || '', cbStrictTs: true,
+    dirty: false,
+  });
+  const { cbHost, cbPort, cbPublicHost, cbVerifySign, cbAppKey, cbAppSecret, cbStrictTs } = receiver;
+  const editReceiver = (patch: Partial<typeof receiver>) => {
+    setReceiver((prev) => ({ ...prev, ...patch, dirty: true }));
+  };
+  const [otherEdits, setOtherEdits] = useState(false);
+  const lastPoll = useRef(0);
   const [cbBusy, setCbBusy] = useState(false);
 
   const flashNotice = (msg: string) => {
@@ -98,17 +107,20 @@ export function HttpV3WorkbenchModal({
   };
 
   const loadCallbackStatus = useCallback(async () => {
+    const poll = ++lastPoll.current;
     try {
       const st = await api.getHttpV3CallbackReceiver();
+      if (poll !== lastPoll.current) return;
       setCbStatus(st);
+      // Refresh telemetry continuously, without replacing an in-progress edit.
       if (st.running) {
-        setCbHost(st.config.listenHost);
-        setCbPort(st.config.listenPort);
-        setCbPublicHost(st.config.publicHost || '');
-        setCbVerifySign(st.config.verifySign);
-        if (st.config.appKey) setCbAppKey(st.config.appKey);
-        if (st.config.appSecret) setCbAppSecret(st.config.appSecret);
-        setCbStrictTs(st.config.strictTimestamp !== false);
+        setReceiver((prev) => prev.dirty ? prev : {
+          cbHost: st.config.listenHost, cbPort: st.config.listenPort,
+          cbPublicHost: st.config.publicHost || '', cbVerifySign: st.config.verifySign,
+          cbAppKey: st.config.appKey || prev.cbAppKey,
+          cbAppSecret: st.config.appSecret || prev.cbAppSecret,
+          cbStrictTs: st.config.strictTimestamp !== false, dirty: false,
+        });
       }
     } catch {
       // ignore
@@ -116,22 +128,14 @@ export function HttpV3WorkbenchModal({
   }, []);
 
   useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onClose]);
-
-  useEffect(() => {
     void loadCallbackStatus();
   }, [loadCallbackStatus]);
 
   useEffect(() => {
-    if (tab !== 'callback') return;
+    if (tab !== 'callback' || cbBusy) return;
     const t = setInterval(() => void loadCallbackStatus(), 2000);
     return () => clearInterval(t);
-  }, [tab, loadCallbackStatus]);
+  }, [tab, loadCallbackStatus, cbBusy]);
 
   const runDiagnose = async () => {
     setDiagLoading(true);
@@ -150,9 +154,9 @@ export function HttpV3WorkbenchModal({
     if (!diagResult?.suggestedPatch) return;
     setApplyingPatch(true);
     try {
-      await api.updateChannel(channel.id, { ...channel, ...diagResult.suggestedPatch });
+      const updated = await api.updateChannel(channel.id, { ...channel, ...diagResult.suggestedPatch });
       flashNotice('已将探测到的签名与时间戳格式回填到通道');
-      onChannelUpdated?.();
+      onChannelUpdated?.(updated);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
@@ -187,7 +191,10 @@ export function HttpV3WorkbenchModal({
 
   const fetchTemplateDetail = async (code: string) => {
     const trimmed = code.trim();
-    if (!trimmed) return;
+    if (!trimmed) {
+      setErrorMsg('请先填写要查询的模板编码');
+      return;
+    }
     setTplLoading(true);
     setErrorMsg('');
     try {
@@ -204,25 +211,33 @@ export function HttpV3WorkbenchModal({
     const varMatch = tpl.templateContent.match(/\{\{([^}]+)\}\}|\$\{([^}]+)\}/);
     const paramKey = (varMatch?.[1] || varMatch?.[2] || channel.httpV3TemplateParamKey || 'custmized').trim();
     try {
-      await api.updateChannel(channel.id, {
+      const updated = await api.updateChannel(channel.id, {
         ...channel,
         httpV3SendMode: 'template',
         httpV3TemplateCode: tpl.templateCode,
         httpV3TemplateParamKey: paramKey,
       });
       flashNotice(`已应用模板 ${tpl.templateCode}（默认变量键=${paramKey}）到当前通道`);
-      onChannelUpdated?.();
+      onChannelUpdated?.(updated);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     }
   };
 
   const runIdempotency = async () => {
+    if (!isPhoneNumber(idemPhone.trim()) || idemPhone.trim().length < 6) {
+      setErrorMsg('请输入 6 到 20 位有效手机号');
+      return;
+    }
+    if (!idemContent.trim() || idemContent.length > 1000) {
+      setErrorMsg('联调正文应为 1 到 1000 个字符');
+      return;
+    }
     setIdemLoading(true);
     setErrorMsg('');
     try {
       const res = await api.testHttpV3Idempotency(channel.id, {
-        phone: idemPhone,
+        phone: idemPhone.trim(),
         content: idemContent,
         requestId: idemReqId.trim() || undefined,
         bizProperties: idemBizProps.trim() || undefined,
@@ -237,11 +252,20 @@ export function HttpV3WorkbenchModal({
   };
 
   const handleStartReceiver = async () => {
+    if (!isHost(cbHost.trim()) || !integerInRange(cbPort, 0, 65535)) {
+      setErrorMsg('请填写有效监听主机和 0 到 65535 之间的整数端口');
+      return;
+    }
+    if (cbVerifySign && !cbAppSecret.trim()) {
+      setErrorMsg('启用验签时必须填写 appSecret');
+      return;
+    }
+    lastPoll.current++;
     setCbBusy(true);
     setErrorMsg('');
     try {
       const st = await api.startHttpV3CallbackReceiver({
-        listenHost: cbHost,
+        listenHost: cbHost.trim(),
         listenPort: Number(cbPort),
         publicHost: cbPublicHost.trim() || undefined,
         verifySign: cbVerifySign,
@@ -250,6 +274,7 @@ export function HttpV3WorkbenchModal({
         strictTimestamp: cbStrictTs,
       });
       setCbStatus(st);
+      setReceiver((prev) => ({ ...prev, dirty: false }));
       flashNotice(`常驻回调接收器已监听在 :${st.actualPort}`);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
@@ -259,6 +284,7 @@ export function HttpV3WorkbenchModal({
   };
 
   const handleStopReceiver = async () => {
+    lastPoll.current++;
     setCbBusy(true);
     try {
       const st = await api.stopHttpV3CallbackReceiver();
@@ -284,24 +310,24 @@ export function HttpV3WorkbenchModal({
   const applyReceiverUrlToChannel = async () => {
     if (!cbStatus?.running) return;
     try {
-      await api.updateChannel(channel.id, {
+      const updated = await api.updateChannel(channel.id, {
         ...channel,
         httpCallbackUrl: cbStatus.reportUrl,
         httpMoCallbackUrl: cbStatus.moUrl,
       });
       flashNotice('已将常驻回调 URL 写入当前通道配置');
-      onChannelUpdated?.();
+      onChannelUpdated?.(updated);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     }
   };
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
+    <EditDialog
+      label="HTTP V3 客户联调工作台"
+      onClose={onClose}
+      dirty={receiver.dirty || otherEdits}
+      busy={cbBusy || applyingPatch}
     >
       <div className="flex max-h-[90vh] w-full max-w-4xl flex-col overflow-hidden rounded-[12px] border border-line bg-panel shadow-2xl">
         {/* Header */}
@@ -319,17 +345,17 @@ export function HttpV3WorkbenchModal({
               </div>
             </div>
           </div>
-          <button
-            onClick={onClose}
+          <CloseEditDialog
+            disabled={cbBusy || applyingPatch}
             aria-label="关闭联调工作台"
             className="rounded-[6px] p-1.5 text-ink-3 transition-colors hover:bg-well hover:text-ink"
           >
             <X className="h-4 w-4" />
-          </button>
+          </CloseEditDialog>
         </div>
 
         {/* Tabs */}
-        <div className="flex items-center gap-1 overflow-x-auto border-b border-line bg-bench/50 px-5 pt-2">
+        <div className="flex items-center gap-1 flex-wrap border-b border-line bg-bench/50 px-5 pt-2">
           {(
             [
               { id: 'diagnose', label: '一键诊断 & curl', icon: Terminal },
@@ -383,7 +409,7 @@ export function HttpV3WorkbenchModal({
         )}
 
         {/* Content */}
-        <div className="flex-1 overflow-y-auto p-5 space-y-4">
+        <div onChangeCapture={() => { if (tab === 'contract' || tab === 'templates') setOtherEdits(true); }} className="flex-1 overflow-y-auto p-5 space-y-4">
           {tab === 'diagnose' && (
             <>
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -489,11 +515,11 @@ export function HttpV3WorkbenchModal({
                         className="inline-flex items-center gap-1 text-xs text-brand hover:underline"
                       >
                         <Copy className="w-3.5 h-3.5" />
-                        复制 curl
+                        复制含签名的 curl
                       </button>
                     </div>
                     <pre className="text-[11px] font-mono text-ink-2 overflow-x-auto whitespace-pre-wrap break-all bg-well p-2.5 rounded border border-line">
-                      {diagResult.curlCommand}
+                      <SecretText label="联调命令" value={diagResult.curlCommand} />
                     </pre>
                   </div>
                 </div>
@@ -707,12 +733,12 @@ export function HttpV3WorkbenchModal({
                 启动常驻固定端口 HTTP V3 回调接收器，提前将下方 URL 报备给客户后台；压测结束后仍持续接收尾包状态报告与上行短信，并可校验客户推送签名是否符合 HMAC-SHA1 规范。
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-3 p-3.5 rounded-lg border border-line bg-bench/70">
+              <fieldset disabled={cbBusy} className="grid min-w-0 grid-cols-1 md:grid-cols-3 gap-3 p-3.5 rounded-lg border border-line bg-bench/70">
                 <div>
                   <label className="block text-xs text-ink-3 mb-1">监听网卡 Host</label>
                   <input
                     value={cbHost}
-                    onChange={(e) => setCbHost(e.target.value)}
+                    onChange={(e) => editReceiver({ cbHost: e.target.value })}
                     className="rounded-[6px] border border-line-strong bg-panel px-2.5 py-1.5 text-ink text-xs w-full font-mono"
                   />
                 </div>
@@ -721,7 +747,7 @@ export function HttpV3WorkbenchModal({
                   <input
                     type="number"
                     value={cbPort}
-                    onChange={(e) => setCbPort(Number(e.target.value))}
+                    onChange={(e) => editReceiver({ cbPort: Number(e.target.value) })}
                     className="rounded-[6px] border border-line-strong bg-panel px-2.5 py-1.5 text-ink text-xs w-full font-mono"
                   />
                 </div>
@@ -731,7 +757,7 @@ export function HttpV3WorkbenchModal({
                   </label>
                   <input
                     value={cbPublicHost}
-                    onChange={(e) => setCbPublicHost(e.target.value)}
+                    onChange={(e) => editReceiver({ cbPublicHost: e.target.value })}
                     placeholder="如 10.10.1.20 或公网域名"
                     className="rounded-[6px] border border-line-strong bg-panel px-2.5 py-1.5 text-ink text-xs w-full font-mono"
                   />
@@ -741,7 +767,7 @@ export function HttpV3WorkbenchModal({
                     id="cb-verify-sign"
                     type="checkbox"
                     checked={cbVerifySign}
-                    onChange={(e) => setCbVerifySign(e.target.checked)}
+                    onChange={(e) => editReceiver({ cbVerifySign: e.target.checked })}
                     className="rounded border-line"
                   />
                   <label htmlFor="cb-verify-sign" className="text-xs text-ink">
@@ -752,16 +778,17 @@ export function HttpV3WorkbenchModal({
                   <label className="block text-xs text-ink-3 mb-1">验签 appKey（留空不限）</label>
                   <input
                     value={cbAppKey}
-                    onChange={(e) => setCbAppKey(e.target.value)}
+                    onChange={(e) => editReceiver({ cbAppKey: e.target.value })}
                     className="rounded-[6px] border border-line-strong bg-panel px-2.5 py-1.5 text-ink text-xs w-full font-mono"
                     disabled={!cbVerifySign}
                   />
                 </div>
                 <div>
                   <label className="block text-xs text-ink-3 mb-1">验签 appSecret</label>
-                  <input
+                  <SecretInput
+                    label="回调验签密钥"
                     value={cbAppSecret}
-                    onChange={(e) => setCbAppSecret(e.target.value)}
+                    onChange={(e) => editReceiver({ cbAppSecret: e.target.value })}
                     className="rounded-[6px] border border-line-strong bg-panel px-2.5 py-1.5 text-ink text-xs w-full font-mono"
                     disabled={!cbVerifySign}
                   />
@@ -797,14 +824,19 @@ export function HttpV3WorkbenchModal({
                     )}
                   </div>
                   <button
-                    onClick={handleResetReceiver}
+                    onClick={() => confirm({
+                      title: '清空回调统计',
+                      detail: `将清空回调接收器的计数与明细，此操作无法撤销。`,
+                      accept: '确认清空',
+                      run: handleResetReceiver,
+                    })}
                     className="text-xs text-ink-3 hover:text-ink inline-flex items-center gap-1"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                     清空统计
                   </button>
                 </div>
-              </div>
+              </fieldset>
 
               {cbStatus && (
                 <div className="space-y-3">
@@ -923,6 +955,6 @@ export function HttpV3WorkbenchModal({
           )}
         </div>
       </div>
-    </div>
+    </EditDialog>
   );
 }

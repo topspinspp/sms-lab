@@ -13,6 +13,8 @@ import {
 } from '@sms-lab/shared';
 import { decodeSmsBody, SequenceGenerator } from '../codec-helper.js';
 import {
+  callbackListener,
+  messageKey,
   composeSrcId,
   normalizeDestPhone,
   WaiterQueue,
@@ -37,6 +39,7 @@ import {
 } from './codec.js';
 
 interface CallbackListeners {
+  channelId: string;
   onReport?: (e: DeliveryReportEvent) => void;
   onDeliver?: (e: MoDeliverEvent) => void;
   onPacket?: (e: RawPacketEvent) => void;
@@ -218,7 +221,7 @@ class SharedHttpV3CallbackServer {
       const first = this.msgOwners.keys().next().value;
       if (first !== undefined) this.msgOwners.delete(first);
     }
-    this.msgOwners.set(smsId, { primaryMsgId, channelId, cb });
+    this.msgOwners.set(messageKey(channelId, smsId), { primaryMsgId, channelId, cb });
   }
 
   addListeners(l: CallbackListeners): () => void {
@@ -283,7 +286,12 @@ class SharedHttpV3CallbackServer {
               (firstItem.moTime !== undefined && firstItem.smsId === undefined) ||
               (firstItem.content !== undefined && firstItem.smsId === undefined);
 
-            const firstListener = this.listeners.values().next().value;
+            const firstListener = callbackListener(this.listeners, reqPath);
+            if (!firstListener) {
+              res.writeHead(404);
+              res.end();
+              return;
+            }
             const capturePkt = firstListener?.onPacket;
 
             if (isMo) {
@@ -346,11 +354,10 @@ class SharedHttpV3CallbackServer {
               for (const item of items) {
                 const smsId = String(item.smsId ?? '');
                 const statCode = String(item.code ?? 'DELIVRD').toUpperCase();
-                const isDuplicate = this.markAndCheckDuplicateSmsId(smsId);
-                const owner = smsId ? this.msgOwners.get(smsId) : undefined;
-                if (owner && smsId) {
-                  this.msgOwners.delete(smsId);
-                }
+                const key = smsId ? messageKey(firstListener.channelId, smsId) : '';
+                const isDuplicate = this.markAndCheckDuplicateSmsId(key);
+                const owner = this.msgOwners.get(key);
+                if (owner) this.msgOwners.delete(key);
                 const rawCost = Number(item.cost);
                 const evt: DeliveryReportEvent = {
                   protocol: 'http_v3',
@@ -737,9 +744,11 @@ export class HttpV3Client implements ISmsClient {
       const pool = getCallbackPool(this.config.httpCallbackHost, this.config.httpCallbackPort);
       await pool.retain();
       this.cbPool = pool;
-      this.reportCallbackUrl = this.config.httpCallbackUrl || pool.getReportUrl();
-      this.moCallbackUrl = this.config.httpMoCallbackUrl || pool.getMoUrl();
+      const route = '?channel=' + encodeURIComponent(this.channelId);
+      this.reportCallbackUrl = pool.getReportUrl() + route;
+      this.moCallbackUrl = this.config.httpMoCallbackUrl || pool.getMoUrl() + route;
       this.removeCb = pool.addListeners({
+        channelId: this.channelId,
         onReport: (e) => this.onReport?.({ ...e, channelId: this.channelId }),
         onDeliver: (e) => this.onDeliver?.({ ...e, channelId: this.channelId }),
         onPacket: (e) =>
@@ -901,7 +910,10 @@ export class HttpV3Client implements ISmsClient {
       input.customRequestId?.trim() ||
       `${this.instanceTag}${Date.now().toString(36)}${seq.toString(36)}`
     ).slice(0, 64);
-    const hasDynVars = text.includes('{{');
+    const recipientText = (phone: string, idx: number) => {
+      const body = input.recipientTexts?.[idx] ?? text;
+      return body.includes('{{') ? expandHttpV3DynamicVars(body, { phone, seq, idx }) : body;
+    };
     const bizProps = (input.bizProperties ?? this.config.httpV3BizProperties ?? '').trim() || undefined;
     const timerVal = (input.timer ?? '').trim() || undefined;
 
@@ -913,9 +925,7 @@ export class HttpV3Client implements ISmsClient {
         ...(this.config.httpV3SignName ? { signName: this.config.httpV3SignName } : {}),
         customerInfos: phones.map((phoneNumber, idx) => ({
           phoneNumber,
-          templateParam: this.buildTemplateParamJson(
-            hasDynVars ? expandHttpV3DynamicVars(text, { phone: phoneNumber, seq, idx }) : text
-          ),
+          templateParam: this.buildTemplateParamJson(recipientText(phoneNumber, idx)),
         })),
         ...(timerVal ? { timer: timerVal } : {}),
         ...(extCode ? { smsUpExtendCode: extCode } : {}),
@@ -925,9 +935,7 @@ export class HttpV3Client implements ISmsClient {
         requestId,
         customerInfos: phones.map((phoneNumber, idx) => ({
           phoneNumber,
-          content: hasDynVars
-            ? expandHttpV3DynamicVars(text, { phone: phoneNumber, seq, idx })
-            : text,
+          content: recipientText(phoneNumber, idx),
           ...(extCode ? { smsUpExtendCode: extCode } : {}),
           ...(bizProps ? { bizProperties: bizProps } : {}),
         })),

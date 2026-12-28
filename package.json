@@ -1,6 +1,6 @@
 {
   "name": "sms-lab",
-  "version": "1.5.2",
+  "version": "1.5.3",
   "private": true,
   "description": "SMS-Lab · Ant Edition — China 3-Carrier, Global & HTTP V3 SMS Protocol Load Testing & Stub Platform (CMPP 2.0/3.0, SGIP 1.2, SMGP 3.0, SMPP 3.4, HTTP GW, HTTP V3)",
   "workspaces": [
@@ -17,7 +17,7 @@
     "test:all": "npm test && npm run test:e2e",
     "bench:stub": "npm run build --workspace=shared && tsx backend/src/scripts/bench-stub.ts",
     "package": "npm run build && node scripts/package-release.mjs",
-    "release": "npm run build && npm test && node scripts/package-release.mjs"
+    "release": "npm run build && npm run test:all && node scripts/package-release.mjs && node scripts/verify-release.mjs"
   },
   "devDependencies": {
     "@playwright/test": "^1.65.1",

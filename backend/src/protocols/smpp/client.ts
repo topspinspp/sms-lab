@@ -376,6 +376,9 @@ export class SmppClient implements ISmsClient {
     if (!this.isConnected() || !this.socket) {
       throw new Error('SMPP 3.4 通道未连接');
     }
+    if ((input.destPhones?.length ?? 0) > 1) {
+      throw new Error('SMPP submit_sm 仅支持单个收件人');
+    }
     await this.waitForWindowSlot();
     if (!this.isConnected() || !this.socket) {
       this.windowReserved--;

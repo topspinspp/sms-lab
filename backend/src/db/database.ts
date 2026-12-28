@@ -921,10 +921,21 @@ export class SmsLabDatabase {
     };
   }
 
-  deleteTestRun(id: string): boolean {
-    this.db.prepare('DELETE FROM run_snapshots WHERE run_id = ?').run(id);
-    const res = this.db.prepare('DELETE FROM test_runs WHERE id = ?').run(id);
-    return Number(res.changes) > 0;
+  deleteTestRun(id: string): boolean | 'active' {
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const row = this.db.prepare('SELECT status FROM test_runs WHERE id = ?').get(id);
+      const active = row?.status === 'running' || row?.status === 'draining';
+      if (row && !active) {
+        this.db.prepare('DELETE FROM run_snapshots WHERE run_id = ?').run(id);
+        this.db.prepare('DELETE FROM test_runs WHERE id = ?').run(id);
+      }
+      this.db.exec('COMMIT;');
+      return active ? 'active' : Boolean(row);
+    } catch (err) {
+      this.db.exec('ROLLBACK;');
+      throw err;
+    }
   }
 
   listPlans(): LoadTestPlan[] {

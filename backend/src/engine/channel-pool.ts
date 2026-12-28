@@ -83,6 +83,7 @@ function resolveTargetConns(ch: ChannelConfig): number {
  */
 export class ChannelPoolManager {
   private readonly deps: ChannelPoolManagerDeps;
+  private readonly borrowedFrom = new WeakMap<ISmsClient, ManagedPool>();
   private readonly pools = new Map<string, ManagedPool>();
   private healthTimer: NodeJS.Timeout | null = null;
   private emitTimer: NodeJS.Timeout | null = null;
@@ -418,8 +419,8 @@ export class ChannelPoolManager {
     }
     const existing = this.pools.get(channel.id);
     if (existing?.suspended) {
-      existing.config = { ...channel, keepConnected: true };
-      existing.signature = buildConfigSignature(channel);
+      // Keep the identity of the live sockets until the loan is returned.
+      // returnClients/resumeChannels re-read the desired configuration from storage.
       return this.computeStatus(channel, existing);
     }
     return this.connectChannel(channel);
@@ -444,6 +445,7 @@ export class ChannelPoolManager {
     const remaining: ISmsClient[] = [];
     for (const c of pool.clients) {
       if (borrowed.length < maxCount && c.isConnected()) {
+        this.borrowedFrom.set(c, pool);
         borrowed.push(c);
       } else {
         remaining.push(c);
@@ -474,6 +476,19 @@ export class ChannelPoolManager {
       await Promise.allSettled(clients.map((c) => c.disconnect()));
       this.stopHealthTimerIfIdle();
       this.scheduleEmit(true);
+      return;
+    }
+
+    // A reconnect during the run may have installed an entirely different pool.
+    if (!pool.suspended || clients.some((c) => this.borrowedFrom.get(c) !== pool)) {
+      await Promise.allSettled(clients.map((c) => c.disconnect()));
+      return;
+    }
+    for (const client of clients) this.borrowedFrom.delete(client);
+    if (pool.signature !== buildConfigSignature(fresh)) {
+      // Retire both borrowed and idle sockets from the old endpoint.
+      await Promise.allSettled(clients.map((c) => c.disconnect()));
+      if (this.pools.get(channelId) === pool) await this.resumeChannels([channelId]);
       return;
     }
 

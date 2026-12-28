@@ -1,3 +1,4 @@
+import { dispatchTarget, isLocalMock } from '@sms-lab/shared';
 import { useEffect, useMemo, useState } from 'react';
 import type {
   ChannelConfig,
@@ -107,6 +108,10 @@ export function DashboardPage({
   }, [diagTab, activeRunId, latestHistoryRun]);
 
   const s = latestSnapshot;
+  // Keep historical chart data separate from live connection gauges.
+  const liveSnapshot = activeRun && s?.runId === activeRun.id &&
+    (activeRun.status === 'running' || activeRun.status === 'draining') &&
+    (s.status === 'running' || s.status === 'draining') ? s : null;
   const liveMocks = stubTelemetry?.instances?.length ? stubTelemetry.instances : mocks;
   const httpV3Channels = useMemo(
     () => channels.filter((c) => c.protocol === 'http_v3' && c.enabled !== false),
@@ -118,21 +123,19 @@ export function DashboardPage({
   );
   const showHttpV3Strip = httpV3Channels.length > 0 || httpV3Mocks.length > 0;
   const v3ClientStats = useMemo(() => {
-    const runV3 = (s?.channelMetrics ?? []).filter((c) => c.protocol === 'http_v3');
-    const isRunningOrHasSnapshot = runV3.length > 0;
+    const runV3 = (liveSnapshot?.channelMetrics ?? []).filter((c) => c.protocol === 'http_v3');
+    const fromRun = runV3.length > 0;
     let active = 0;
     let free = 0;
     let max = 0;
     let queued = 0;
-    let conns = 0;
     let inFlight = 0;
-    if (isRunningOrHasSnapshot) {
+    if (fromRun) {
       for (const c of runV3) {
         active += c.httpActiveSockets ?? 0;
         free += c.httpFreeSockets ?? 0;
         max += c.httpMaxSockets ?? c.windowCapacity ?? 0;
         queued += c.httpQueuedRequests ?? 0;
-        conns += c.activeConnections;
         inFlight += c.inFlight;
       }
     }
@@ -149,21 +152,21 @@ export function DashboardPage({
         persistentFreeSock += pst.httpFreeSockets ?? 0;
       }
     }
-    const established = isRunningOrHasSnapshot
-      ? Math.max(conns, active + free)
-      : Math.max(persistentOnline, persistentActiveSock + persistentFreeSock);
+    const established = fromRun
+      ? active + free
+      : persistentActiveSock + persistentFreeSock;
     return {
-      fromRun: isRunningOrHasSnapshot,
-      active: isRunningOrHasSnapshot ? active : persistentActiveSock,
-      free: isRunningOrHasSnapshot ? free : persistentFreeSock,
+      fromRun,
+      active: fromRun ? active : persistentActiveSock,
+      free: fromRun ? free : persistentFreeSock,
       established,
-      max: isRunningOrHasSnapshot ? max : configuredMax,
+      max: fromRun ? max : configuredMax,
       queued,
       inFlight,
-      channelCount: isRunningOrHasSnapshot ? runV3.length : httpV3Channels.length,
+      channelCount: fromRun ? runV3.length : httpV3Channels.length,
       persistentOnline,
     };
-  }, [s, httpV3Channels, channelPoolStatuses]);
+  }, [liveSnapshot, httpV3Channels, channelPoolStatuses]);
   const v3StubStats = useMemo(() => {
     let running = 0;
     let tcpConns = 0;
@@ -202,8 +205,8 @@ export function DashboardPage({
     [stubTelemetry, liveMocks]
   );
   const totalRunConns = useMemo(
-    () => (s?.channelMetrics ?? []).reduce((acc, c) => acc + c.activeConnections, 0),
-    [s]
+    () => (liveSnapshot?.channelMetrics ?? []).reduce((acc, c) => acc + c.activeConnections, 0),
+    [liveSnapshot]
   );
   const rateUnit =
     s?.rateLimitUnit ??
@@ -287,7 +290,10 @@ export function DashboardPage({
   };
 
   const applyQps = async (val: number) => {
-    if (!Number.isFinite(val) || val < 1) return;
+    if (!Number.isFinite(val) || val < 1 || val > 100000) {
+      pushToast('error', '目标速率需在 1 到 100000 之间');
+      return;
+    }
     setQpsInput(String(val));
     setBusy(true);
     try {
@@ -301,17 +307,16 @@ export function DashboardPage({
   };
 
   const handleQuickDemoRun = async () => {
-    const enabledChannels = channels.filter((c) => c.enabled !== false);
-    const mockIds = enabledChannels.filter((c) => c.isBuiltinMock).map((c) => c.id);
-    const targetIds = mockIds.length > 0 ? mockIds : enabledChannels.slice(0, 4).map((c) => c.id);
+    const local = channels.filter((c) => isLocalMock(c, liveMocks));
+    const targetIds = local.map((c) => c.id);
     if (targetIds.length === 0) {
-      pushToast('error', '未找到已启用的通道，请先在通道管理中启用通道');
+      pushToast('error', '没有可用的本机模拟通道，请先启用内置通道和对应挡板');
       return;
     }
     setBusy(true);
     try {
       await api.startLoadTest({
-        name: '10秒三网全场景体验压测',
+        name: '10 秒本机模拟体验压测',
         channelIds: targetIds,
         loadMode: 'constant',
         targetQps: 40,
@@ -341,8 +346,8 @@ export function DashboardPage({
         enableReportTracking: true,
         drainTimeoutSec: 2,
         normalizeCrlf: false,
-      });
-      pushToast('success', '已启动 10 秒三网混压体验任务 (40 QPS)');
+      }, local.map((c) => dispatchTarget(c, liveMocks)));
+      pushToast('success', `已使用 ${targetIds.length} 个本机模拟通道启动 10 秒体验压测 (40 QPS)`);
     } catch (err) {
       pushToast('error', err instanceof Error ? err.message : String(err));
     } finally {
@@ -532,7 +537,11 @@ export function DashboardPage({
                 {latestHistoryRun && (
                   <button
                     onClick={async () => {
-                      const ok = await onLoadLastReport();
+                      const ok = await onLoadLastReport().catch(err => {
+                        pushToast('error', err?.status === 404 ? '报告已删除，正在更新历史记录' : '报告波形加载失败，请稍后重试');
+                        return null;
+                      });
+                      if (ok === null) return;
                       if (ok) {
                         pushToast('info', `已载入历史波形：${latestHistoryRun.name}`);
                       } else {
@@ -1002,8 +1011,8 @@ export function DashboardPage({
             </div>
             <span className="text-xs text-ink-3 tabular-nums">
               {connViewTab === 'channels'
-                ? (s?.channelMetrics ?? []).length > 0
-                  ? `${s?.channelMetrics.length ?? 0} 个活动通道`
+                ? (liveSnapshot?.channelMetrics ?? []).length > 0
+                  ? `${liveSnapshot?.channelMetrics.length ?? 0} 个活动通道`
                   : `${channels.filter((c) => c.enabled !== false).length} 个启用通道（待机）`
                 : `${liveMocks.filter((m) => m.running).length}/${liveMocks.length} 在线挡板 · ${totalStubTcp} TCP`}
             </span>
@@ -1101,7 +1110,7 @@ export function DashboardPage({
                   </tr>
                 </thead>
                 <tbody>
-                  {(s?.channelMetrics ?? []).length === 0 ? (
+                  {(liveSnapshot?.channelMetrics ?? []).length === 0 ? (
                     channels.filter((ch) => ch.enabled !== false).length === 0 ? (
                       <tr>
                         <td colSpan={7} className="px-4 py-8 text-center text-ink-3">
@@ -1137,7 +1146,7 @@ export function DashboardPage({
                                   <div className="space-y-0.5">
                                     <div>
                                       {pst?.keepConnected
-                                        ? `${Math.max(poolOnline, httpSocketsTotal)}/${ch.connections ?? 2} 条`
+                                        ? `${httpSocketsTotal}/${ch.connections ?? 2} 条`
                                         : `0/${ch.connections ?? 2} 条（按需建连）`}
                                     </div>
                                     {pst?.keepConnected && (
@@ -1164,7 +1173,7 @@ export function DashboardPage({
                         })
                     )
                   ) : (
-                    s?.channelMetrics.map((c) => {
+                    liveSnapshot?.channelMetrics.map((c) => {
                       const winPct =
                         c.windowCapacity > 0
                           ? Math.min(100, Math.round((c.inFlight / c.windowCapacity) * 100))

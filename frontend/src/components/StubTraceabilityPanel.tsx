@@ -1,3 +1,5 @@
+import { integerInRange } from '@sms-lab/shared';
+import { useConfirmAction } from './ConfirmAction.tsx';
 import { useCallback, useEffect, useState } from 'react';
 import type {
   MockInboxItem,
@@ -33,7 +35,8 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { api, downloadAuthenticated } from '../api/client.ts';
+import { useDownload } from '../components/useDownload.ts';
+import { api } from '../api/client.ts';
 import { ProtocolBadge } from './StatusBadge.tsx';
 import { useToast } from './Toast.tsx';
 
@@ -71,6 +74,8 @@ function toIsoOrUndefined(localVal: string): string | undefined {
 
 export function StubTraceabilityPanel() {
   const { pushToast } = useToast();
+  const confirm = useConfirmAction();
+  const downloadAuthenticated = useDownload();
   const [subTab, setSubTab] = useState<TraceSubTab>('archives');
 
   // Archives state
@@ -117,29 +122,37 @@ export function StubTraceabilityPanel() {
   const PAGE_SIZE = 30;
 
   const loadArchives = useCallback(async () => {
-    const list = await api.listStubArchives(100).catch(() => []);
-    setArchives(list);
-    setSelectedArchiveId((prev) => {
-      if (list.length === 0) return null;
-      if (prev && list.some((a) => a.id === prev)) return prev;
-      return list[0].id;
-    });
-  }, []);
+    try {
+      const list = await api.listStubArchives(100);
+      setArchives(list);
+      setSelectedArchiveId((prev) => prev && list.some((a) => a.id === prev) ? prev : list[0]?.id ?? null);
+    } catch {
+      pushToast('error', '挡板归档加载失败，请稍后重试');
+    }
+  }, [pushToast]);
 
   const loadRetention = useCallback(async () => {
     try {
       const res = await api.getStubRetention();
-      setRetention(res.config);
+      setRetention((current) => current ?? res.config);
       setStorageStats(res.stats);
     } catch {
-      // ignore
+      pushToast('error', '留存策略加载失败，请稍后重试');
     }
-  }, []);
+  }, [pushToast]);
 
-  const loadMessages = useCallback(
-    async (pageOverride?: number) => {
-      const p = pageOverride ?? msgPage;
-      setMsgLoading(true);
+  const [msgRetry, setMsgRetry] = useState(0);
+  const msgInvalid = Boolean(msgFrom && msgTo && msgFrom > msgTo);
+  useEffect(() => {
+    if (subTab !== 'messages') return;
+    setMtRows([]);
+    setMoRows([]);
+    setMsgTotal(0);
+    setMsgLoading(!msgInvalid);
+    if (msgInvalid) return;
+    let stale = false;
+    const timer = window.setTimeout(async () => {
+      const p = msgPage;
       try {
         if (msgKind === 'mt') {
           const res = await api.queryStubInboxHistory({
@@ -151,6 +164,7 @@ export function StubTraceabilityPanel() {
             limit: PAGE_SIZE,
             offset: p * PAGE_SIZE,
           });
+          if (stale) return;
           setMtRows(res.items);
           setMsgTotal(res.total);
         } else {
@@ -164,22 +178,30 @@ export function StubTraceabilityPanel() {
             limit: PAGE_SIZE,
             offset: p * PAGE_SIZE,
           });
+          if (stale) return;
           setMoRows(res.items);
           setMsgTotal(res.total);
         }
       } catch (err) {
-        pushToast('error', err instanceof Error ? err.message : '查询留存短信失败');
+        if (!stale) pushToast('error', err instanceof Error ? err.message : '查询留存短信失败');
       } finally {
-        setMsgLoading(false);
+        if (!stale) setMsgLoading(false);
       }
-    },
-    [msgKind, msgProto, moDirection, msgPhone, msgKeyword, msgFrom, msgTo, msgPage, pushToast]
-  );
+    }, 220);
+    return () => { stale = true; window.clearTimeout(timer); };
+  }, [subTab, msgInvalid, msgRetry, msgKind, msgProto, moDirection, msgPhone, msgKeyword, msgFrom, msgTo, msgPage, pushToast]);
 
-  const loadEvents = useCallback(
-    async (pageOverride?: number) => {
-      const p = pageOverride ?? evPage;
-      setEventLoading(true);
+  const [evRetry, setEvRetry] = useState(0);
+  const evInvalid = Boolean(evFrom && evTo && evFrom > evTo);
+  useEffect(() => {
+    if (subTab !== 'events') return;
+    setEventRows([]);
+    setEventTotal(0);
+    setEventLoading(!evInvalid);
+    if (evInvalid) return;
+    let stale = false;
+    const timer = window.setTimeout(async () => {
+      const p = evPage;
       try {
         const res = await api.queryStubEvents({
           eventType: evType,
@@ -191,16 +213,17 @@ export function StubTraceabilityPanel() {
           limit: PAGE_SIZE,
           offset: p * PAGE_SIZE,
         });
+        if (stale) return;
         setEventRows(res.items);
         setEventTotal(res.total);
       } catch (err) {
-        pushToast('error', err instanceof Error ? err.message : '查询事件审计失败');
+        if (!stale) pushToast('error', err instanceof Error ? err.message : '查询事件审计失败');
       } finally {
-        setEventLoading(false);
+        if (!stale) setEventLoading(false);
       }
-    },
-    [evType, evProto, evAccount, evKeyword, evFrom, evTo, evPage, pushToast]
-  );
+    }, 220);
+    return () => { stale = true; window.clearTimeout(timer); };
+  }, [subTab, evInvalid, evRetry, evType, evProto, evAccount, evKeyword, evFrom, evTo, evPage, pushToast]);
 
   useEffect(() => {
     void loadArchives();
@@ -227,14 +250,8 @@ export function StubTraceabilityPanel() {
   }, [selectedArchiveId]);
 
   useEffect(() => {
-    if (subTab === 'messages') {
-      void loadMessages();
-    } else if (subTab === 'events') {
-      void loadEvents();
-    } else if (subTab === 'retention') {
-      void loadRetention();
-    }
-  }, [subTab, loadMessages, loadEvents, loadRetention]);
+    if (subTab === 'retention') void loadRetention();
+  }, [subTab, loadRetention]);
 
   const handleCreateArchive = async () => {
     setArchiving(true);
@@ -309,11 +326,19 @@ export function StubTraceabilityPanel() {
   };
 
   const handleSaveRetention = async () => {
-    if (!retention) return;
+    if (!retention || savingRetention) return;
+    if (![retention.rollupRetentionDays, retention.inboxRetentionDays, retention.eventRetentionDays, retention.moRetentionDays]
+        .every((n) => integerInRange(n, 1, 365)) || !integerInRange(retention.archiveRetentionDays, 7, 3650)) {
+      return pushToast('error', '归档留存天数须为 7 到 3650，其他留存天数须为 1 到 365');
+    }
+    if (!integerInRange(retention.inboxMaxRows, 500, 500000) || !integerInRange(retention.eventMaxRows, 500, 500000) ||
+        !integerInRange(retention.moMaxRows, 500, 200000)) {
+      return pushToast('error', '收件箱和事件上限须为 500 到 500000 条，MO 上限须为 500 到 200000 条');
+    }
     setSavingRetention(true);
     try {
       const res = await api.saveStubRetention(retention);
-      setRetention(res.config);
+      setRetention((current) => current === retention ? res.config : current);
       setStorageStats(res.stats);
       pushToast('success', '挡板数据留存策略已保存');
     } catch (err) {
@@ -472,7 +497,12 @@ export function StubTraceabilityPanel() {
                               type="button"
                               onClick={(e) => {
                                 e.stopPropagation();
-                                void handleDeleteArchive(a.id, a.name);
+                                confirm({
+                                  title: '删除挡板归档',
+                                  detail: `将永久删除归档「${a.name}」及其快照数据。`,
+                                  accept: '确认删除',
+                                  run: () => handleDeleteArchive(a.id, a.name),
+                                });
                               }}
                               title="删除归档"
                               className="rounded-[4px] p-1 text-ink-3 hover:bg-danger/10 hover:text-danger"
@@ -791,6 +821,7 @@ export function StubTraceabilityPanel() {
                 <span className="text-ink-3 tabular-nums">共 {msgTotal} 条持久留存记录</span>
                 <button
                   type="button"
+                  disabled={msgInvalid || msgLoading || !msgTotal}
                   onClick={() => void handleExportMessages('csv')}
                   className="inline-flex h-8 items-center gap-1 rounded-[5px] border border-line-strong bg-bench px-2.5 font-medium text-ink hover:border-brand hover:text-brand"
                 >
@@ -799,6 +830,7 @@ export function StubTraceabilityPanel() {
                 </button>
                 <button
                   type="button"
+                  disabled={msgInvalid || msgLoading || !msgTotal}
                   onClick={() => void handleExportMessages('json')}
                   className="inline-flex h-8 items-center gap-1 rounded-[5px] border border-line-strong bg-bench px-2.5 font-medium text-ink hover:border-brand hover:text-brand"
                 >
@@ -843,29 +875,29 @@ export function StubTraceabilityPanel() {
               )}
 
               <input
-                value={msgPhone}
-                onChange={(e) => setMsgPhone(e.target.value)}
+                aria-label="筛选手机号或特服号" value={msgPhone}
+                onChange={(e) => { setMsgPage(0); setMsgPhone(e.target.value); }}
                 placeholder="按手机号/特服号筛选"
                 className="h-8 rounded-[5px] border border-line-strong bg-bench px-2.5 font-mono text-ink"
               />
               <input
-                value={msgKeyword}
-                onChange={(e) => setMsgKeyword(e.target.value)}
+                aria-label="短信关键词" value={msgKeyword}
+                onChange={(e) => { setMsgPage(0); setMsgKeyword(e.target.value); }}
                 placeholder="内容 / MsgId / SP 关键字"
                 className="h-8 rounded-[5px] border border-line-strong bg-bench px-2.5 text-ink"
               />
               <input
                 type="datetime-local"
-                value={msgFrom}
-                onChange={(e) => setMsgFrom(e.target.value)}
+                aria-label="短信开始时间" value={msgFrom}
+                onChange={(e) => { setMsgPage(0); setMsgFrom(e.target.value); }}
                 title="开始时间"
                 className="h-8 rounded-[5px] border border-line-strong bg-bench px-2 text-ink"
               />
               <div className="flex items-center gap-1.5">
                 <input
                   type="datetime-local"
-                  value={msgTo}
-                  onChange={(e) => setMsgTo(e.target.value)}
+                  aria-label="短信结束时间" value={msgTo}
+                  onChange={(e) => { setMsgPage(0); setMsgTo(e.target.value); }}
                   title="结束时间"
                   className="h-8 min-w-0 flex-1 rounded-[5px] border border-line-strong bg-bench px-2 text-ink"
                 />
@@ -873,7 +905,7 @@ export function StubTraceabilityPanel() {
                   type="button"
                   onClick={() => {
                     setMsgPage(0);
-                    void loadMessages(0);
+                    setMsgRetry((n) => n + 1);
                   }}
                   className="inline-flex h-8 shrink-0 items-center gap-1 rounded-[5px] bg-brand px-3 font-medium text-white hover:bg-brand-hover"
                 >
@@ -885,7 +917,9 @@ export function StubTraceabilityPanel() {
           </div>
 
           <div className="divide-y divide-line">
-            {msgLoading ? (
+            {msgInvalid ? (
+              <p role="alert" className="p-4 text-danger">开始时间不能晚于结束时间</p>
+            ) : msgLoading ? (
               <div className="px-4 py-12 text-center text-xs text-ink-3">正在检索 SQLite 留存记录...</div>
             ) : msgKind === 'mt' ? (
               mtRows.length === 0 ? (
@@ -1046,6 +1080,7 @@ export function StubTraceabilityPanel() {
                 <span className="text-ink-3 tabular-nums">共 {eventTotal} 条事件</span>
                 <button
                   type="button"
+                  disabled={evInvalid || eventLoading || !eventTotal}
                   onClick={() => void handleExportEvents('csv')}
                   className="inline-flex h-8 items-center gap-1 rounded-[5px] border border-line-strong bg-bench px-2.5 font-medium text-ink hover:border-brand hover:text-brand"
                 >
@@ -1054,6 +1089,7 @@ export function StubTraceabilityPanel() {
                 </button>
                 <button
                   type="button"
+                  disabled={evInvalid || eventLoading || !eventTotal}
                   onClick={() => void handleExportEvents('json')}
                   className="inline-flex h-8 items-center gap-1 rounded-[5px] border border-line-strong bg-bench px-2.5 font-medium text-ink hover:border-brand hover:text-brand"
                 >
@@ -1099,35 +1135,35 @@ export function StubTraceabilityPanel() {
               </select>
 
               <input
-                value={evAccount}
-                onChange={(e) => setEvAccount(e.target.value)}
+                aria-label="筛选 SP 账号" value={evAccount}
+                onChange={(e) => { setEvPage(0); setEvAccount(e.target.value); }}
                 placeholder="SP 账号筛选"
                 className="h-8 rounded-[5px] border border-line-strong bg-bench px-2.5 font-mono text-ink"
               />
               <input
-                value={evKeyword}
-                onChange={(e) => setEvKeyword(e.target.value)}
+                aria-label="事件关键词" value={evKeyword}
+                onChange={(e) => { setEvPage(0); setEvKeyword(e.target.value); }}
                 placeholder="IP / 会话 ID / 摘要关键字"
                 className="h-8 rounded-[5px] border border-line-strong bg-bench px-2.5 text-ink"
               />
               <input
                 type="datetime-local"
-                value={evFrom}
-                onChange={(e) => setEvFrom(e.target.value)}
+                aria-label="事件开始时间" value={evFrom}
+                onChange={(e) => { setEvPage(0); setEvFrom(e.target.value); }}
                 className="h-8 rounded-[5px] border border-line-strong bg-bench px-2 text-ink"
               />
               <div className="flex items-center gap-1.5">
                 <input
                   type="datetime-local"
-                  value={evTo}
-                  onChange={(e) => setEvTo(e.target.value)}
+                  aria-label="事件结束时间" value={evTo}
+                  onChange={(e) => { setEvPage(0); setEvTo(e.target.value); }}
                   className="h-8 min-w-0 flex-1 rounded-[5px] border border-line-strong bg-bench px-2 text-ink"
                 />
                 <button
                   type="button"
                   onClick={() => {
                     setEvPage(0);
-                    void loadEvents(0);
+                    setEvRetry((n) => n + 1);
                   }}
                   className="inline-flex h-8 shrink-0 items-center gap-1 rounded-[5px] bg-brand px-3 font-medium text-white hover:bg-brand-hover"
                 >
@@ -1151,7 +1187,9 @@ export function StubTraceabilityPanel() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-line">
-                {eventLoading ? (
+                {evInvalid ? (
+                  <tr><td role="alert" colSpan={6} className="p-4 text-danger">开始时间不能晚于结束时间</td></tr>
+                ) : eventLoading ? (
                   <tr>
                     <td colSpan={6} className="px-4 py-10 text-center text-ink-3">
                       正在加载事件审计流水...
@@ -1298,7 +1336,12 @@ export function StubTraceabilityPanel() {
                   <button
                     type="button"
                     disabled={pruning}
-                    onClick={handlePruneNow}
+                    onClick={() => confirm({
+                      title: '清理过期数据',
+                      detail: `按已保存的留存策略永久清理过期或超出上限的短信、事件、趋势和归档。未保存的设置不会生效。`,
+                      accept: '确认清理',
+                      run: handlePruneNow,
+                    })}
                     className="inline-flex h-8 items-center gap-1.5 rounded-[5px] border border-line-strong bg-bench px-3 font-medium text-ink-2 hover:border-danger hover:text-danger disabled:opacity-50"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
