@@ -855,6 +855,8 @@ export function StubTraceabilityPanel() {
                 <option value="sgip12">SGIP 1.2</option>
                 <option value="smgp3">SMGP 3.0</option>
                 <option value="smpp34">SMPP 3.4</option>
+                <option value="http_plain">HTTP Plain</option>
+                      <option value="http_techown">HTTP Techown</option>
                 <option value="http_gw">HTTP 网关</option>
                 <option value="http_v3">HTTP V3 (新短信平台)</option>
               </select>
@@ -1130,6 +1132,8 @@ export function StubTraceabilityPanel() {
                 <option value="sgip12">SGIP 1.2</option>
                 <option value="smgp3">SMGP 3.0</option>
                 <option value="smpp34">SMPP 3.4</option>
+                <option value="http_plain">HTTP Plain</option>
+                      <option value="http_techown">HTTP Techown</option>
                 <option value="http_gw">HTTP 网关</option>
                 <option value="http_v3">HTTP V3 (新短信平台)</option>
               </select>

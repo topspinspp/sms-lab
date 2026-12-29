@@ -25,7 +25,8 @@ async function smoke(dir) {
   for (const item of [
     'start.bat', 'start.ps1', 'start.sh', 'status.sh', 'stop.sh', 'restart.sh', 'install-service.sh',
     'README.md', 'CHANGELOG.md', 'RELEASE_NOTES.md', 'docs/BUGS.md', 'docs/DEPLOYMENT.md',
-    'docs/OPERATIONS.md', 'docs/UPGRADE.md', 'docs/USER_MANUAL.md',
+    'docs/OPERATIONS.md', 'docs/UPGRADE.md', 'docs/USER_MANUAL.md', 'docs/HTTP_PLAIN_TECHOWN.md',
+    'backend/dist/db/receipts.js', 'backend/dist/protocols/http-sms/client.js',
     ...['docx', 'pdf'].map(ext => 'docs/SMS-Lab-v' + version + '-用户使用操作手册.' + ext),
   ]) assert.ok(fs.statSync(path.join(dir, item)).size > 0, item);
   const names = fs.readdirSync(dir, { recursive: true });
@@ -52,6 +53,19 @@ async function smoke(dir) {
     assert.ok(health.mockGateways.every(m => m.running && m.host === '127.0.0.1'));
     assert.equal((await get('/api/channels')).status, 401);
     assert.equal((await (await get('/api/channels', true)).json()).length, 4);
+    assert.equal((await get('/api/receipts')).status, 401);
+    const inbox = await (await get('/api/receipts?state=unmatched&limit=1', true)).json();
+    assert.equal(inbox.total, 0);
+    assert.deepEqual(inbox.items, []);
+    for (const protocol of ['http_plain', 'http_techown']) {
+      const created = await fetch(origin + '/api/stub/instances', {
+        method: 'POST', headers: { Authorization: 'Bearer ' + authToken, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: protocol, protocol, host: '127.0.0.1',
+          port: protocol === 'http_plain' ? 38090 : 38091, enabled: false }),
+      });
+      assert.equal(created.status, 201);
+      assert.equal((await created.json()).protocol, protocol);
+    }
     assert.equal((await get('/metrics')).status, 401);
     assert.match(await (await get('/metrics', true)).text(), /sms_lab_/);
     const index = await (await get('/')).text();

@@ -1,10 +1,27 @@
-# SMS-Lab 部署文档 (`v1.5.3`)
+# SMS-Lab 部署文档 (`v1.6.0`)
 
 本文档说明如何在 **离线发布包**、**Windows 服务器**、**Linux (systemd / RHEL 7/8/9)**、**Nginx 反向代理** 以及 **Docker 容器** 环境中构建与部署 SMS-Lab（包含 **全功能多核并行压测模式** 与 **纯运营商挡板 / 多核 Worker 隔离模式**），并给出对接真实三大运营商网关时的网络与防火墙配置规范。
 
-> 若您正在从 `v1.0.0` ~ `v1.5.2` 升级至 `v1.5.3`，请先阅读 [升级指南 (UPGRADE.md)](UPGRADE.md)。
+> 若您正在从 `v1.0.0` ~ `v1.5.3` 升级至 `v1.6.0`，请先阅读 [升级指南 (UPGRADE.md)](UPGRADE.md)。
 
 ---
+
+## Plain 和 Techown 的网络规划
+
+这两种挡板按需创建，空库默认不监听下列端口。端口可改，跨机器联调时应按实际配置放行。全功能模式可运行压测和常驻接收器，纯挡板模式只负责模拟网关。
+
+| 方向 | Plain 示例 | Techown 示例 | 允许来源 |
+|---|---|---|---|
+| 压测端向挡板提交或拉取 | 8090，`/plain/SmsMt.php` | 8091，`/techown/mt.php` | 指定压测机 |
+| 网关向压测端推送 DR 和 MO | 18090，`/plain/callback` | 18091，`/techown/callback` | 指定网关出口 |
+
+1. 选择推送或拉取。拉取模式无需开放接收端口，请为每条通道准备独立测试账号。推送模式需配置通道本地监听地址和端口，打开空闲接收，保存后确认通道已上线。两个接收器不能占用同一监听端口。
+2. 跨机时本地绑定实际网卡 IP 或 `0.0.0.0`。网关使用压测机可达的 IP，例如 `http://192.0.2.15:18090/plain/callback`，请替换示例地址。管理站点的 3100 端口与推送端口独立。不要把通配地址、远端网关自己的回环地址或容器内网地址发布给外部网关。
+3. Compose 中按需启用对应端口映射。默认注释示例只允许宿主机访问，跨机应改为绑定受控内网接口，并在容器中监听所有接口。若使用反向代理，请原样转发路径、查询参数、表单和 JSON，保留 HTTP 状态码及纯文本应答。禁止在访问日志记录带凭据的完整 URL。
+4. 在管理端设置 `SMS_LAB_AUTH_TOKEN`。该令牌不保护独立协议监听端口。Plain 接收器不会校验推送账号密码，外部联调需配置来源限制和受保护的传输链路。挡板端使用严格鉴权及合成账号。
+5. 挂载可写且持久的数据库目录，包含 SQLite 的 WAL 和 SHM 文件。确保账号可建表、写索引。按提交量和留存任务数规划空间。消息 ID、完整号码和挡板凭据可能落盘，限制数据库和备份的文件权限。
+
+部署后用一条合成消息核对 MT、DR、MO。验证收件箱接口、带令牌访问和断开重连步骤见[运维手册](OPERATIONS.md)。具体协议及样例见[联调指南](HTTP_PLAIN_TECHOWN.md)。
 
 ## 选择交付方式
 
@@ -12,7 +29,7 @@
 |---|---|---|
 | 内网 Linux 服务器 | TAR.GZ 离线包，单机脚本或 systemd | Node.js、运行账号、数据目录写权限、开放范围 |
 | Windows 单机 | ZIP 离线包，PowerShell 或批处理 | Node.js、空闲端口、数据库路径和校验值 |
-| 源码或容器 | Git 标签 `v1.5.3` | 使用对应锁文件，容器将 `/app/backend/data` 挂到持久卷 |
+| 源码或容器 | Git 标签 `v1.6.0` | 使用对应锁文件，容器将 `/app/backend/data` 挂到持久卷 |
 | 已有服务 | [升级与回滚](UPGRADE.md) | 先做一致性备份，不覆盖运行目录 |
 
 封版环境为 Node.js 24.3.0。先执行 `node -v` 和 `node -e "require('node:sqlite')"`。SQLite 实验性提示不等同于加载失败。离线包已含前端及运行依赖，解压后直接启动，勿在其中执行 `npm ci`。本次离线验收在 Windows 完成，其他环境需执行第 9 节。
@@ -89,7 +106,7 @@
 ```bash
 npm ci
 npx playwright install chromium
-# 全量构建、后端和浏览器测试、双包解压启动检查。生成 release/sms-lab-ant-edition-v1.5.3.tar.gz、.zip 及 SHA256SUMS.txt
+# 全量构建、后端和浏览器测试、双包解压启动检查。生成 release/sms-lab-ant-edition-v1.6.0.tar.gz、.zip 及 SHA256SUMS.txt
 npm run release
 ```
 
@@ -99,11 +116,11 @@ Linux 交互终端中，默认以独立后台进程启动并记录 PID 与日志
 
 ```bash
 # 1. 校验压缩包 SHA-256
-grep -F '  sms-lab-ant-edition-v1.5.3.tar.gz' SHA256SUMS.txt | sha256sum -c - || exit 1
+grep -F '  sms-lab-ant-edition-v1.6.0.tar.gz' SHA256SUMS.txt | sha256sum -c - || exit 1
 
 # 2. 解压至部署目录并授予脚本可执行权限
-tar -xzf sms-lab-ant-edition-v1.5.3.tar.gz -C /opt
-cd /opt/sms-lab-ant-edition-v1.5.3
+tar -xzf sms-lab-ant-edition-v1.6.0.tar.gz -C /opt
+cd /opt/sms-lab-ant-edition-v1.6.0
 chmod +x start.sh start-high-perf.sh stop.sh restart.sh status.sh install-service.sh
 
 # 3. 在服务账号可写目录中启动。此示例仅对本机开放内置挡板
@@ -124,7 +141,7 @@ tail -n 50 logs/sms-lab.log
 在包含 ZIP 和校验清单的目录打开 PowerShell，使用已注入口令的服务环境。首次安装在独立目录下操作，升级时参阅升级手册。
 
 ```powershell
-$pkg = 'sms-lab-ant-edition-v1.5.3'
+$pkg = 'sms-lab-ant-edition-v1.6.0'
 $zip = "$pkg.zip"
 $entry = Get-Content -LiteralPath .\SHA256SUMS.txt | Where-Object { $_.EndsWith("  $zip") }
 if (-not $entry -or (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne ($entry -split '\s+')[0]) { throw '校验失败' }
@@ -325,7 +342,7 @@ node backend/dist/index.js --stub-only --stub-workers
 ```bash
 # 1. 健康探针与版本核验
 curl -s http://127.0.0.1:3100/api/health
-# 预期返回: {"ok":true,"version":"1.5.3","mode":"full",...,"mockGateways":[{"id":"mock-cmpp2","protocol":"cmpp2","running":true,"host":"0.0.0.0","port":7890},...]}
+# 预期返回: {"ok":true,"version":"1.6.0","mode":"full",...,"mockGateways":[{"id":"mock-cmpp2","protocol":"cmpp2","running":true,"host":"0.0.0.0","port":7890},...]}
 
 # 2. 使用与服务端相同的管理口令，在受控终端检查接口
 curl -fsS -H "Authorization: Bearer $SMS_LAB_AUTH_TOKEN" http://127.0.0.1:3100/api/stub/telemetry | head -c 240

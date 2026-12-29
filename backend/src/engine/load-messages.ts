@@ -1,4 +1,4 @@
-import { isPhoneNumber, csvPhone, validateCsvRecipients, RefNumGenerator, type ChannelConfig, type LoadTestConfig, type ScenarioCategory } from '@sms-lab/shared';
+import { isSmsHttp, isPhoneNumber, csvPhone, validateCsvRecipients, RefNumGenerator, type ChannelConfig, type LoadTestConfig, type ScenarioCategory } from '@sms-lab/shared';
 import {
   decodeSmsBody,
   materializePreparedSms,
@@ -91,7 +91,7 @@ export function createMessageSource(
   let localRecipient = 0;
   function next(channel: ChannelConfig): Batch {
     const scenario = pick();
-    const count = Math.min(channel.protocol === 'http_v3' ? 1000 : 100,
+    const count = Math.min(channel.protocol === 'http_v3' || isSmsHttp(channel.protocol) ? 1000 : 100,
       scenario.batchSize ?? config.batchPhonesPerSubmit ?? 1);
     const seq = cursors ? Number(Atomics.add(cursors, 0, 1n)) + 1 : ++localSeq;
     const first = cursors ? Number(Atomics.add(cursors, 1, BigInt(count))) : localRecipient;
@@ -139,7 +139,7 @@ export function createMessageSource(
       const destPhone = phones[i];
       const refNum = refNums.next(destPhone, config.udhMode);
       const text = expand(batch, i);
-      const unsplit = v3 && channel.httpV3NoSplitLongSms && text.length <= 1000;
+      const unsplit = isSmsHttp(channel.protocol) || (v3 && channel.httpV3NoSplitLongSms && text.length <= 1000);
       const chunks = unsplit
         ? [{ index: 1, msgFmt: 8, payloadBytes: Buffer.alloc(0) }]
         : scenario.precompiled
@@ -159,7 +159,7 @@ export function createMessageSource(
           pkTotal: chunks.length,
           pkNumber: chunk.index,
           payloadBytes: chunk.payloadBytes,
-          rawText: unsplit ? text : undefined,
+          rawText: unsplit ? (config.normalizeCrlf ? text.replace(/\r\n?/g, '\n') : text) : undefined,
         });
       }
     }

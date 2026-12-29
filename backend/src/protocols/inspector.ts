@@ -2,6 +2,7 @@ import type { ChannelConfig, ProtocolType } from '@sms-lab/shared';
 import type { InspectedPacketMeta, ISmsClient } from './common.js';
 import { CmppClient } from './cmpp/client.js';
 import { inspectCmppPacket } from './cmpp/codec.js';
+import { SmsHttpClient } from './http-sms/client.js';
 import { HttpGwClient } from './http-gw/client.js';
 import { inspectHttpGwPacket } from './http-gw/codec.js';
 import { HttpV3Client, type HttpV3ClientOptions } from './http-v3/client.js';
@@ -27,6 +28,9 @@ export function createSmsClient(
       return new SmgpClient(channel);
     case 'smpp34':
       return new SmppClient(channel);
+    case 'http_plain':
+    case 'http_techown':
+      return new SmsHttpClient(channel);
     case 'http_gw':
       return new HttpGwClient(channel);
     case 'http_v3':
@@ -48,6 +52,8 @@ export function inspectProtocolPacket(
       return inspectSmgpPacket(frame);
     case 'smpp34':
       return inspectSmppPacket(frame);
+    case 'http_plain':
+    case 'http_techown':
     case 'http_gw':
       return inspectHttpGwPacket(frame);
     case 'http_v3':

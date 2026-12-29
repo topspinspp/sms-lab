@@ -79,14 +79,14 @@ const CARRIER_META: Array<{
   { carrier: 'cucc', label: '中国联通 (SGIP)', protocols: ['sgip12'], alwaysShow: true },
   { carrier: 'ctcc', label: '中国电信 (SMGP)', protocols: ['smgp3'], alwaysShow: true },
   { carrier: 'intl', label: '国际短信 (SMPP)', protocols: ['smpp34'], alwaysShow: false },
-  { carrier: 'http', label: 'HTTP / HTTP V3 网关', protocols: ['http_gw', 'http_v3'], alwaysShow: false },
+  { carrier: 'http', label: 'HTTP 网关', protocols: ['http_gw', 'http_v3', 'http_plain', 'http_techown'], alwaysShow: false },
 ];
 
 function protocolToCarrier(proto: ProtocolType): CarrierKey {
   if (proto === 'sgip12') return 'cucc';
   if (proto === 'smgp3') return 'ctcc';
   if (proto === 'smpp34') return 'intl';
-  if (proto === 'http_gw' || proto === 'http_v3') return 'http';
+  if (proto === 'http_plain' || proto === 'http_techown' || proto === 'http_gw' || proto === 'http_v3') return 'http';
   return 'cmcc';
 }
 
@@ -113,6 +113,12 @@ function aggregateReportRespLatency(
     p99Ms: Math.round(p99 * 100) / 100,
     maxMs: Math.round(max * 100) / 100,
   };
+}
+
+function publicStub(config: MockGatewayConfig): MockGatewayConfig {
+  const { httpPlainPushPassword, ...safe } = config;
+  return config.protocol === 'http_plain'
+    ? { ...safe, httpPlainPushPasswordSet: Boolean(httpPlainPushPassword) } : safe;
 }
 
 export class MockManager {
@@ -393,7 +399,7 @@ export class MockManager {
         onPacket: handler.onPacket,
       });
     }
-    if (cfg.protocol === 'http_gw') {
+    if (cfg.protocol === 'http_gw' || cfg.protocol === 'http_plain' || cfg.protocol === 'http_techown') {
       return new HttpGwMockServer({
         initialConfig: cfg,
         stubEngine: this.stubEngine,
@@ -605,7 +611,7 @@ export class MockManager {
     await srv.start();
     const cfg = srv.getConfig();
     if (this.db && !this.hasPortOffset) this.db.upsertStubInstance(cfg);
-    return cfg;
+    return publicStub(cfg);
   }
 
   async stopInstance(idOrProtocol: string): Promise<MockGatewayConfig> {
@@ -615,7 +621,7 @@ export class MockManager {
     await srv.stop();
     const cfg = srv.getConfig();
     if (this.db && !this.hasPortOffset) this.db.upsertStubInstance(cfg);
-    return cfg;
+    return publicStub(cfg);
   }
 
   async updateInstance(
@@ -637,6 +643,12 @@ export class MockManager {
       }
     }
 
+    if (prev.protocol === 'http_plain' && prev.httpPlainPushPassword &&
+        patch.httpPlainPushPassword === undefined &&
+        (['httpReportCallbackUrl', 'httpMoCallbackUrl'] as const).some(key =>
+          patch[key] !== undefined && patch[key] !== (prev[key] ?? ''))) {
+      throw Error('推送地址已修改，请重新填写或清除 Plain 推送密码');
+    }
     const updated = srv.updateConfig(patch);
     if ((portChanged || hostChanged) && prev.running) {
       await srv.stop();
@@ -646,7 +658,7 @@ export class MockManager {
     if (this.db && !this.hasPortOffset) {
       this.db.upsertStubInstance(finalCfg);
     }
-    return finalCfg;
+    return publicStub(finalCfg);
   }
 
   async createInstance(input: {
@@ -672,6 +684,10 @@ export class MockManager {
     sgipCallbackHost?: string;
     sgipCallbackPort?: number;
     sgipCallbackPoolSize?: number;
+    httpSmsPushMethod?: MockGatewayConfig['httpSmsPushMethod'];
+    httpPlainBatchSize?: number;
+    httpPlainPushUser?: string;
+    httpPlainPushPassword?: string;
     httpReportCallbackUrl?: string;
     httpMoCallbackUrl?: string;
     httpV3SignFormat?: MockGatewayConfig['httpV3SignFormat'];
@@ -705,7 +721,7 @@ export class MockManager {
       slowResponseRate: input.slowResponseRate ?? 0,
       slowResponseDelayMs: input.slowResponseDelayMs ?? 0,
       submitFailRate: input.submitFailRate ?? 0,
-      submitErrorCode: input.submitErrorCode ?? (input.protocol === 'sgip12' ? 11 : input.protocol === 'smgp3' ? 1 : 8),
+      submitErrorCode: input.submitErrorCode ?? (input.protocol === 'http_techown' ? 9702 : input.protocol === 'http_plain' ? 100 : input.protocol === 'sgip12' ? 11 : input.protocol === 'smgp3' ? 1 : 8),
       reportDelayMs: input.reportDelayMs ?? 60,
       reportFailRate: input.reportFailRate ?? 0,
       reportErrorStat: input.reportErrorStat ?? 'UNDELIV',
@@ -713,6 +729,10 @@ export class MockManager {
       sgipCallbackHost: input.sgipCallbackHost ?? (input.protocol === 'sgip12' ? 'auto' : undefined),
       sgipCallbackPort: input.sgipCallbackPort ?? (input.protocol === 'sgip12' ? 8802 : undefined),
       sgipCallbackPoolSize: input.sgipCallbackPoolSize,
+      httpSmsPushMethod: input.httpSmsPushMethod,
+      httpPlainBatchSize: input.httpPlainBatchSize,
+      httpPlainPushUser: input.httpPlainPushUser,
+      httpPlainPushPassword: input.httpPlainPushPassword,
       httpReportCallbackUrl: input.httpReportCallbackUrl,
       httpMoCallbackUrl: input.httpMoCallbackUrl,
       httpV3SignFormat: input.httpV3SignFormat,
@@ -741,7 +761,7 @@ export class MockManager {
     if (this.db && !this.hasPortOffset) {
       this.db.upsertStubInstance(finalCfg);
     }
-    return finalCfg;
+    return publicStub(finalCfg);
   }
 
   async deleteInstance(id: string): Promise<boolean> {
@@ -780,7 +800,7 @@ export class MockManager {
       if (this.db && !this.hasPortOffset) {
         this.db.upsertStubInstance(updated);
       }
-      results.push(updated);
+      results.push(publicStub(updated));
     }
     return results;
   }
@@ -913,7 +933,7 @@ export class MockManager {
   }
 
   getStatuses(): MockGatewayConfig[] {
-    return Array.from(this.servers.values()).map((s) => s.getConfig());
+    return Array.from(this.servers.values()).map((s) => publicStub(s.getConfig()));
   }
 
   private sampleTelemetryTick(broadcast: boolean): void {
@@ -928,6 +948,8 @@ export class MockManager {
       sgip12: { inboundTps: 0, reportTps: 0, sessions: 0 },
       smgp3: { inboundTps: 0, reportTps: 0, sessions: 0 },
       smpp34: { inboundTps: 0, reportTps: 0, sessions: 0 },
+      http_plain: { inboundTps: 0, reportTps: 0, sessions: 0 },
+      http_techown: { inboundTps: 0, reportTps: 0, sessions: 0 },
       http_gw: { inboundTps: 0, reportTps: 0, sessions: 0 },
       http_v3: { inboundTps: 0, reportTps: 0, sessions: 0 },
     };
@@ -2061,7 +2083,7 @@ export class MockManager {
         const content = params.content
           .replace(/\{seq\}/g, String(seq))
           .replace(/\{phone\}/g, phone);
-        void Promise.resolve(
+        void Promise.resolve().then(() =>
           srv.pushMo({
             srcPhone: phone,
             destId: params.destId,

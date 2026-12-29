@@ -1,3 +1,4 @@
+import { observeReceipts, submissionTargets, type ReceiptEvent } from './receipt-events.js';
 import { parentPort, workerData } from 'node:worker_threads';
 import {
   type ChannelConfig,
@@ -184,6 +185,15 @@ async function main() {
 
   const init = workerData as LoadWorkerInitData;
   const { workerId, config, channelShards, workerChannelWeights, scenarios } = init;
+  const receipts: ReceiptEvent[] = [];
+  const seenReceipts = new Set<string>();
+  const flushReceipts = () => {
+    if (receipts.length) port.postMessage({ type: 'receipts', receipts: receipts.splice(0) });
+  };
+  const emitReceipt = (event: ReceiptEvent) => {
+    receipts.push(event);
+    if (receipts.length >= 256) flushReceipts();
+  };
   const messages = createMessageSource(config, scenarios, init.cursors);
 
   const captureMode = config.packetCaptureMode ?? 'all';
@@ -453,6 +463,7 @@ async function main() {
             }
           };
         }
+        observeReceipts(client, emitReceipt, seenReceipts);
         clients.push(client);
         pendingConnects.push(client);
       };
@@ -528,6 +539,7 @@ async function main() {
   await startBarrier;
 
   const flushDelta = () => {
+    flushReceipts();
     const channelDeltas: WorkerChannelDelta[] = [];
     const poolById = new Map<string, ActivePool>();
     for (const p of pools) {
@@ -787,6 +799,7 @@ async function main() {
                 const ack = await client.submit(submission);
                 const catAfter = scCategory ? getCatDelta(scCategory) : undefined;
                 if (ack.result === 0) {
+                  if (config.enableReportTracking) emitReceipt(submissionTargets(client, ack, submission, scCategory));
                   consecutiveFailures = 0;
                   dPduSuccess++;
                   dRespCount++;
@@ -868,6 +881,7 @@ async function main() {
       pools.flatMap((p) => p.clients.map((c) => c.disconnect()))
     );
   }
+  flushReceipts();
   // An exception in dispatch or cleanup must reach the error handler, never signal success.
   port.postMessage({ type: 'done', workerId });
 }

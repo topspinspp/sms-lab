@@ -578,6 +578,10 @@ export function LoadTestConfigPage({
   const isPureHttpV3Selected =
     selectedChannels.length > 0 &&
     selectedChannels.every((id) => channels.find((c) => c.id === id)?.protocol === 'http_v3');
+  const supportsLargeBatch = selectedChannels.every(id => {
+    const proto = channels.find(c => c.id === id)?.protocol;
+    return proto === 'http_v3' || proto === 'http_plain' || proto === 'http_techown';
+  });
   const maxConnectionsLimit = isPureHttpV3Selected ? 2000 : 200;
 
   useEffect(() => {
@@ -715,8 +719,8 @@ export function LoadTestConfigPage({
         scenarios.some((s) => !integerInRange(s.batchSize ?? batchPhonesPerSubmit, 1, 1000))) {
       return invalid('单包群发人数需为 1 到 1000 之间的整数', 'batchPhonesPerSubmit');
     }
-    if (!isPureHttpV3Selected && scenarios.some((s) => (s.batchSize ?? batchPhonesPerSubmit) > 100)) {
-      return invalid('非 HTTP V3 通道单包最多支持 100 个号码，请调整批量或重新选择通道', 'batchPhonesPerSubmit');
+    if (!supportsLargeBatch && scenarios.some((s) => (s.batchSize ?? batchPhonesPerSubmit) > 100)) {
+      return invalid('所选通道中有协议单包最多支持 100 个号码，请调整批量或重新选择通道', 'batchPhonesPerSubmit');
     }
     if (channelDispatchMode === 'weighted' && selectedChannels.some((id) => !integerInRange(channelWeights[id] ?? 1, 1, 100))) {
       return invalid('通道权重需为 1 到 100 之间的整数');

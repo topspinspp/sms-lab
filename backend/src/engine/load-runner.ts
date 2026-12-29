@@ -3,6 +3,7 @@ import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import {
+  isSmsHttp,
   type ChannelConfig,
   type ConformanceCaseResult,
   type ConformanceSuiteResult,
@@ -42,6 +43,7 @@ import { MetricsCollector } from './metrics.js';
 import type { PacketCaptureBuffer } from './packet-capture.js';
 import { DynamicRateLimiter, getRunLimits } from './rate-limiter.js';
 import { allocateMessages, WorkerBudget } from './worker-budget.js';
+import { observeReceipts, submissionTargets, type ReceiptEvent } from './receipt-events.js';
 import { sendRunWebhookNotification } from './webhook.js';
 
 const CONNECT_BATCH_SIZE = 20;
@@ -536,6 +538,7 @@ class SingleLoadRunner {
             }
           : (pkt: RawPacketEvent) => this.deps.packetCapture.record(pkt);
 
+    const seenReceipts = new Set<string>();
     const wireClient = (client: ISmsClient, chId: string) => {
       client.onPacket = clientOnPacket;
       client.onDeliver = (mo) => this.deps.mockManager.recordMoMessage(mo);
@@ -557,6 +560,7 @@ class SingleLoadRunner {
             );
           }
         : undefined;
+      observeReceipts(client, event => this.deps.db.receipts.write([event]), seenReceipts);
     };
 
     const pools: ActiveChannelPool[] = [];
@@ -768,8 +772,8 @@ class SingleLoadRunner {
       desiredWorkers = Math.min(maxAutoWorkers, Math.max(2, cpuCount - 1));
     }
 
-    // Group SGIP channels sharing the same callback bind address into a single shard to avoid EADDRINUSE,
-    // while spreading CMPP/SMGP connections evenly across all workers.
+    // A fixed listener or consuming poll queue must have a single worker owner.
+    // Other channel connections can be spread across workers.
     const buckets: Array<Map<string, LoadWorkerChannelShard>> = Array.from(
       { length: desiredWorkers },
       () => new Map()
@@ -781,13 +785,13 @@ class SingleLoadRunner {
 
     for (const ch of channels) {
       const chConns = this.resolveChannelConnections(ch, config);
-      const hasFixedCallbackPort =
+      const needsSingleReceiver = isSmsHttp(ch.protocol) ||
         ch.protocol === 'sgip12' ||
         (ch.protocol === 'http_v3' &&
           Number(ch.httpCallbackPort ?? 0) > 0 &&
           !(ch.httpCallbackUrl && ch.httpCallbackUrl.trim().length > 0));
-      if (hasFixedCallbackPort) {
-        const cbKey =
+      if (needsSingleReceiver) {
+        const cbKey = isSmsHttp(ch.protocol) ? 'http-sms:' + ch.id :
           ch.protocol === 'sgip12'
             ? `sgip:${ch.sgipCallbackHost || '0.0.0.0'}:${ch.sgipCallbackPort || 8802}`
             : `v3:${ch.httpCallbackHost || '127.0.0.1'}:${ch.httpCallbackPort}`;
@@ -1033,6 +1037,7 @@ class SingleLoadRunner {
           (msg: {
             type: string;
             delta?: WorkerMetricsDelta;
+            receipts?: ReceiptEvent[];
             packet?: {
               protocol: ProtocolType;
               channelId?: string;
@@ -1048,6 +1053,12 @@ class SingleLoadRunner {
               readyResolve();
             } else if (msg.type === 'draining') {
               budget.retire(i);
+            } else if (msg.type === 'receipts' && msg.receipts) {
+              try {
+                this.deps.db.receipts.write(msg.receipts, runRecord.id);
+              } catch (err) {
+                failWorker(err instanceof Error ? err.message : '回执存储失败');
+              }
             } else if (msg.type === 'delta' && msg.delta) {
               metrics.mergeWorkerDelta(msg.delta);
             } else if (msg.type === 'packet' && msg.packet) {
@@ -1416,6 +1427,9 @@ class SingleLoadRunner {
                 try {
                   const ack = await client.submit(submission);
                   if (ack.result === 0) {
+                    if (config.enableReportTracking) {
+                      this.deps.db.receipts.write([submissionTargets(client, ack, submission, scCategory)], runRecord.id);
+                    }
                     metrics.recordSubmitSuccess(
                       pool.config.id,
                       pool.config.protocol,
@@ -1728,17 +1742,18 @@ export class LoadRunner {
     client.onReport = (rpt) => {
       reportMap.set(rpt.msgId, { event: rpt, receivedAtMs: performance.now() });
     };
+    observeReceipts(client, event => this.deps.db.receipts.write([event]));
 
     const segmentResults: SingleSendSegmentResult[] = [];
-    const useV3Unsplit =
-      channel.protocol === 'http_v3' && Boolean(channel.httpV3NoSplitLongSms) && req.content.length <= 1000;
-    const pkTotal = useV3Unsplit ? 1 : split.chunks.length;
+    const useUnsplit = isSmsHttp(channel.protocol) ||
+      (channel.protocol === 'http_v3' && Boolean(channel.httpV3NoSplitLongSms) && req.content.length <= 1000);
+    const pkTotal = useUnsplit ? 1 : split.chunks.length;
     const cancel = () => { void client.disconnect().catch(() => {}); };
     signal?.addEventListener('abort', cancel, { once: true });
     try {
       await client.connect();
       signal?.throwIfAborted();
-      if (useV3Unsplit) {
+      if (useUnsplit) {
         const t0 = performance.now();
         const ack = await client.submit({
           destPhone: req.phone,
@@ -1749,7 +1764,7 @@ export class LoadRunner {
           pkTotal: 1,
           pkNumber: 1,
           payloadBytes: new Uint8Array(0),
-          rawText: req.content,
+          rawText: split.preview.normalizedText,
         });
         sentTimes.set(ack.msgId, t0);
         segmentResults.push({
@@ -1868,7 +1883,7 @@ export class LoadRunner {
       return {
         ok: true,
         latencyMs,
-        message: `${channel.protocol.toUpperCase()} 握手鉴权成功 (${latencyMs}ms)`,
+        message: isSmsHttp(channel.protocol) ? `提交路径可达 (${latencyMs}ms)，账号将在提交时验证` : `${channel.protocol.toUpperCase()} 握手鉴权成功 (${latencyMs}ms)`,
       };
     } catch (err) {
       const latencyMs = Number((performance.now() - t0).toFixed(2));
@@ -1909,6 +1924,7 @@ export class LoadRunner {
     client.onReport = (rpt) => {
       reportMap.set(rpt.msgId, { event: rpt, receivedAtMs: performance.now() });
     };
+    observeReceipts(client, event => this.deps.db.receipts.write([event]));
 
     const cases: ConformanceCaseResult[] = [];
     try {
@@ -1932,12 +1948,14 @@ export class LoadRunner {
           let submitOk = true;
           let maxSubmitLatency = 0;
 
-          const pkTotal = split.chunks.length;
+          const chunks = isSmsHttp(channel.protocol) ? split.chunks.slice(0, 1) : split.chunks;
+          const pkTotal = chunks.length;
           const tpUdhi = pkTotal > 1 ? 1 : 0;
 
-          for (const chunk of split.chunks) {
+          for (const chunk of chunks) {
             const ack = await client.submit({
               destPhone: phone,
+              rawText: isSmsHttp(channel.protocol) ? split.preview.normalizedText : undefined,
               srcId: channel.spId,
               serviceId: channel.serviceId,
               msgFmt: chunk.msgFmt,
@@ -2005,7 +2023,7 @@ export class LoadRunner {
             category: tpl.category,
             encodingMode: tpl.encodingMode,
             udhMode: tpl.udhMode,
-            totalSegments: split.chunks.length,
+            totalSegments: isSmsHttp(channel.protocol) ? 1 : split.chunks.length,
             billingUnits: split.preview.billingUnits,
             submitLatencyMs: Number(maxSubmitLatency.toFixed(2)),
             reportStatus: reports[reports.length - 1]?.stat,
@@ -2020,7 +2038,7 @@ export class LoadRunner {
             category: tpl.category,
             encodingMode: tpl.encodingMode,
             udhMode: tpl.udhMode,
-            totalSegments: split.chunks.length,
+            totalSegments: isSmsHttp(channel.protocol) ? 1 : split.chunks.length,
             billingUnits: split.preview.billingUnits,
             submitLatencyMs: Number((performance.now() - caseStartMs).toFixed(2)),
             passed: false,
@@ -2063,6 +2081,14 @@ export class LoadRunner {
     }
   ): Promise<{ pushedSegments: number }> {
     const targetKey = payload.instanceId || protocol;
+    if (isSmsHttp(protocol)) {
+      const stub = this.deps.mockManager.getStatuses().find(m =>
+        m.protocol === protocol && (!payload.instanceId || m.id === payload.instanceId));
+      if (!stub?.running) throw Error('请先启动目标 HTTP 挡板');
+      // A push has its own configured destination. A poll is scoped to the
+      // account and can be collected later, even without an active session.
+      return { pushedSegments: await this.deps.mockManager.pushMockMo(stub.id ?? targetKey, payload) };
+    }
     if (this.deps.mockManager.hasActiveSession(targetKey)) {
       try {
         const pushedSegments = await this.deps.mockManager.pushMockMo(targetKey, payload);

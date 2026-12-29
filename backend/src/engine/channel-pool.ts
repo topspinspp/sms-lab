@@ -2,6 +2,7 @@ import type { ChannelConfig, ChannelPoolState, ChannelPoolStatus } from '@sms-la
 import type { SmsLabDatabase } from '../db/database.js';
 import type { MockManager } from '../mock/mock-manager.js';
 import type { ISmsClient } from '../protocols/common.js';
+import { observeReceipts } from './receipt-events.js';
 import { createSmsClient } from '../protocols/inspector.js';
 import type { PacketCaptureBuffer } from './packet-capture.js';
 
@@ -51,6 +52,7 @@ function buildConfigSignature(ch: ChannelConfig): string {
     Boolean(ch.reconnectEnabled),
     Boolean(ch.autoPrefix86),
     ch.extCode ?? '',
+    Boolean(ch.httpTechownMoHex),
     ch.httpSendPath ?? '',
     ch.httpCallbackUrl ?? '',
     ch.httpMoCallbackUrl ?? '',
@@ -250,6 +252,7 @@ export class ChannelPoolManager {
 
   private createWiredClient(ch: ChannelConfig, pool: ManagedPool): ISmsClient {
     const client = createSmsClient(ch);
+    observeReceipts(client, event => this.deps.db.receipts.write([event]));
     client.onPacket = (pkt) => this.deps.packetCapture.record(pkt);
     client.onDeliver = (mo) => this.deps.mockManager.recordMoMessage(mo);
     client.onClose = (err) => {
@@ -498,6 +501,7 @@ export class ChannelPoolManager {
     for (const c of clients) {
       if (c.isConnected() && pool.clients.length + kept.length < target) {
         c.onReport = undefined;
+        observeReceipts(c, event => this.deps.db.receipts.write([event]));
         c.onPacket = (pkt) => this.deps.packetCapture.record(pkt);
         c.onDeliver = (mo) => this.deps.mockManager.recordMoMessage(mo);
         c.onClose = (err) => {

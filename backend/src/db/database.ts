@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { ReceiptStore } from './receipts.js';
 import { DatabaseSync } from 'node:sqlite';
 import {
   BUILTIN_TEMPLATES,
@@ -32,6 +33,7 @@ import {
 
 export class SmsLabDatabase {
   private readonly db: DatabaseSync;
+  readonly receipts: ReceiptStore;
   private readonly dbFilePath: string;
 
   constructor(dbFilePath?: string) {
@@ -48,6 +50,7 @@ export class SmsLabDatabase {
     this.db = new DatabaseSync(targetPath);
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;');
     this.initSchema();
+    this.receipts = new ReceiptStore(this.db);
     this.seedDefaults();
   }
 
@@ -442,6 +445,7 @@ export class SmsLabDatabase {
   private mapChannelRow(row: Record<string, unknown>): ChannelConfig {
     let extra: {
       smppSystemType?: string;
+      httpTechownMoHex?: boolean;
       httpSendPath?: string;
       httpCallbackUrl?: string;
       httpMoCallbackUrl?: string;
@@ -491,6 +495,7 @@ export class SmsLabDatabase {
       autoPrefix86: Number(row.auto_prefix_86) === 1,
       extCode: String(row.ext_code ?? ''),
       smppSystemType: extra.smppSystemType || undefined,
+      httpTechownMoHex: extra.httpTechownMoHex === true || undefined,
       httpSendPath: extra.httpSendPath || undefined,
       httpCallbackUrl: extra.httpCallbackUrl || undefined,
       httpMoCallbackUrl: extra.httpMoCallbackUrl || undefined,
@@ -591,6 +596,7 @@ export class SmsLabDatabase {
         ch.extCode ?? '',
         JSON.stringify({
           smppSystemType: ch.smppSystemType || undefined,
+          httpTechownMoHex: ch.httpTechownMoHex || undefined,
           httpSendPath: ch.httpSendPath || undefined,
           httpCallbackUrl: ch.httpCallbackUrl || undefined,
           httpMoCallbackUrl: ch.httpMoCallbackUrl || undefined,

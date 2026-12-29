@@ -62,6 +62,7 @@ export interface SubmitAck {
   result: number;
   resultMessage: string;
   latencyMs: number;
+  receiptTargets?: { id: string; phone: string }[];
   returnedSmsCount?: number; // Actual smsId count returned in customerResults (for 100% phone return check)
 }
 
@@ -159,6 +160,7 @@ export interface ISmsClient {
   getSocketStats?(): ClientSocketStats;
   cork?(): void;
   uncork?(): void;
+  onReceipt?: (event: DeliveryReportEvent) => void;
   onReport?: (event: DeliveryReportEvent) => void;
   onDeliver?: (event: MoDeliverEvent) => void;
   onPacket?: (event: RawPacketEvent) => void;

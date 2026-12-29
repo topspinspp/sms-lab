@@ -106,7 +106,7 @@ function createServer(cfg: MockGatewayConfig) {
       onPacket: handler.onPacket,
     });
   }
-  if (cfg.protocol === 'http_gw') {
+  if (cfg.protocol === 'http_gw' || cfg.protocol === 'http_plain' || cfg.protocol === 'http_techown') {
     return new HttpGwMockServer({
       initialConfig: cfg,
       stubEngine,

@@ -1,5 +1,5 @@
-import { isLocalMock, type MockGatewayConfig } from '@sms-lab/shared';
-import { integerInRange, isHost, isHttpUrl } from '@sms-lab/shared';
+import { isSmsHttp, SMS_HTTP, isLocalMock, type MockGatewayConfig } from '@sms-lab/shared';
+import { integerInRange, isHost, isHttpUrl, isHttpPushUrl } from '@sms-lab/shared';
 import { SecretInput } from '../components/SecretField.tsx';
 import { useConfirmAction } from '../components/ConfirmAction.tsx';
 import { useRef, useState, type Dispatch, type SetStateAction } from 'react';
@@ -23,6 +23,21 @@ import { CloseEditDialog, EditDialog } from '../components/EditDialog.tsx';
 import { HttpV3WorkbenchModal } from '../components/HttpV3WorkbenchModal.tsx';
 import { ProtocolBadge } from '../components/StatusBadge.tsx';
 import { useToast } from '../components/Toast.tsx';
+
+function smsPushHint(bindHost: string | undefined, port: number, path: string) {
+  if (!integerInRange(port, 1, 65535)) return '请填写有效的监听端口。';
+  const host = bindHost?.trim() || '127.0.0.1';
+  if (!isHost(host)) return '请填写有效的本地监听地址。';
+  const url = 'http://' + (host.includes(':') ? '[' + host + ']' : host) + ':' + port + path;
+  const suffix = '状态与上行共用此地址，成功返回 HTTP 200 和纯文本 0。每个通道使用独立端口，仅向可信网关开放。';
+  if (!isHttpPushUrl(url)) {
+    return host + ' 仅用于本地监听，不能作为网关推送目标。请在网关填写 http://<网关可达的压测端IP>:' +
+      port + path + ' 。' + suffix;
+  }
+  const local = /^(localhost$|127\.)/i.test(host) || new URL(url).hostname === '[::1]';
+  return (local ? '仅限同机推送。跨主机请改为监听压测端网卡 IP 或所有网卡，并在网关填写压测端可达 IP。同机地址为 ' :
+    '请在网关配置 ') + url + ' 。' + suffix;
+}
 
 const SAMPLE_CREDENTIALS = { account: '100001', password: 'mock-secret' };
 const EMPTY_FORM: Partial<ChannelConfig> = {
@@ -149,9 +164,16 @@ export function ChannelsPage({
     if (form.protocol === 'http_gw' && form.httpCallbackUrl?.trim() && !isHttpUrl(form.httpCallbackUrl.trim(), 500)) {
       return invalid('httpCallbackUrl', 'HTTP 回调地址需为有效的 http:// 或 https:// 地址');
     }
-    if (isV3 && (!integerInRange(form.httpCallbackPort ?? 0, 0, 65535) ||
+    if (isSmsHttp(form.protocol)) {
+      const length = (s?: string) => new TextEncoder().encode(s ?? '').length;
+      if (length(form.account?.trim()) < 2 || length(form.account) > 32) return invalid('account', '请填写 2 到 32 字节的账号');
+      if (length(form.password?.trim()) < 2 || length(form.password) > 64) return invalid('password', '请填写 2 到 64 字节的密码');
+      if (form.httpSendPath && !/^\/(?!\/)[\w./-]+$/.test(form.httpSendPath)) return invalid('httpSendPath', '请填写以 / 开头的提交路径');
+      if (form.protocol === 'http_plain' && length(form.serviceId) > 32) return invalid('serviceId', '产品编号最多 32 字节');
+    }
+    if ((isV3 || isSmsHttp(form.protocol)) && (!integerInRange(form.httpCallbackPort ?? 0, 0, 65535) ||
         (form.httpCallbackHost && !isHost(form.httpCallbackHost.trim())))) {
-      return invalid(form.httpCallbackHost && !isHost(form.httpCallbackHost.trim()) ? 'httpCallbackHost' : 'httpCallbackPort', '请检查 HTTP V3 回调主机和监听端口（0 到 65535）');
+      return invalid(form.httpCallbackHost && !isHost(form.httpCallbackHost.trim()) ? 'httpCallbackHost' : 'httpCallbackPort', '请检查 HTTP 回调主机和监听端口（0 到 65535）');
     }
     if (isV3 && form.httpV3SendMode === 'template' && !(form.httpV3TemplateCode ?? 'SMS_test').trim()) {
       return invalid('httpV3TemplateCode', '模板发送模式下请填写模板编码');
@@ -163,7 +185,7 @@ export function ChannelsPage({
     if (!form.windowSize || !Number.isInteger(form.windowSize) || form.windowSize < 1 || form.windowSize > 2048) {
       return invalid('windowSize', '滑动窗口请输入 1 到 2048 之间的整数');
     }
-    if (form.protocol !== 'http_v3' && form.protocol !== 'http_gw' &&
+    if (!form.protocol?.startsWith('http_') &&
       (!form.heartbeatIntervalMs || !Number.isInteger(form.heartbeatIntervalMs) ||
         form.heartbeatIntervalMs < 3000 || form.heartbeatIntervalMs > 120000)) {
       return invalid('heartbeatIntervalMs', '心跳间隔请输入 3000 到 120000 之间的整数，单位为毫秒');
@@ -318,7 +340,7 @@ export function ChannelsPage({
   const sgipCount = channels.filter((c) => c.protocol === 'sgip12').length;
   const smgpCount = channels.filter((c) => c.protocol === 'smgp3').length;
   const httpAndIntlCount = channels.filter(
-    (c) => c.protocol === 'http_v3' || c.protocol === 'http_gw' || c.protocol === 'smpp34'
+    (c) => c.protocol.startsWith('http_') || c.protocol === 'smpp34'
   ).length;
 
   return (
@@ -635,7 +657,7 @@ export function ChannelsPage({
 
       {/* Slide-over Channel Drawer (Protocol-Aware Sectioned Form) */}
       {draft && (() => {
-        const isHttpProto = form.protocol === 'http_v3' || form.protocol === 'http_gw';
+        const isHttpProto = form.protocol?.startsWith('http_');
         return (
         <EditDialog
           drawer
@@ -696,6 +718,8 @@ export function ChannelsPage({
                           sgip12: 8801,
                           smgp3: 8890,
                           smpp34: 2775,
+                          http_plain: SMS_HTTP.http_plain.port,
+                          http_techown: SMS_HTTP.http_techown.port,
                           http_gw: 8088,
                           http_v3: 8089,
                         };
@@ -704,6 +728,10 @@ export function ChannelsPage({
                             ...p,
                             ...withoutSample,
                             protocol: nextProto,
+                            ...(isSmsHttp(nextProto) || isSmsHttp(p.protocol) ? {
+                              httpSendPath: isSmsHttp(nextProto) ? SMS_HTTP[nextProto].path : undefined,
+                              httpCallbackHost: '127.0.0.1', httpCallbackPort: 0, keepConnected: false,
+                            } : {}),
                             port: draft.portEdited ? p.port : defaultPorts[nextProto],
                             ...(nextProto === 'http_v3' && !editingId
                               ? {
@@ -723,6 +751,8 @@ export function ChannelsPage({
                       <option value="sgip12">中国联通 SGIP 1.2</option>
                       <option value="smgp3">中国电信 SMGP 3.0</option>
                       <option value="smpp34">国际通道 SMPP 3.4</option>
+                      <option value="http_plain">HTTP Plain</option>
+                      <option value="http_techown">HTTP Techown</option>
                       <option value="http_gw">HTTP/HTTPS 短信网关</option>
                       <option value="http_v3">HTTP V3 (新短信平台 /inter/sms/V3)</option>
                     </select>
@@ -812,6 +842,7 @@ export function ChannelsPage({
                   <div className="flex flex-wrap items-center justify-between gap-2 text-ink-2">
                     <span>{example ? '已使用模拟凭据，变更协议或地址时将自动清除。' :
                       form.protocol === 'http_v3' ? '联调时请填写平台分配的 appKey 与 appSecret。' :
+                      isSmsHttp(form.protocol) ? '填写账号和密码。握手只探测路径，首次提交时验证凭据。' :
                       '请填写网关分配的账号和密钥，仅免鉴权网关可留空。'}</span>
                     {!form.password && !form.account && ['localhost', '127.0.0.1', '::1'].includes(form.host ?? '') && (
                       <button type="button" className="text-brand" onClick={() =>
@@ -824,7 +855,7 @@ export function ChannelsPage({
                     <label htmlFor="channel-account" className="mb-1 block font-medium text-ink-2">
                       {form.protocol === 'http_v3'
                         ? 'appKey (公钥)'
-                        : '账号 (SourceAddr / ClientID)'}
+                        : form.protocol === 'http_plain' ? '账号 (acctno)' : form.protocol === 'http_techown' ? '账号 (un)' : '账号 (SourceAddr / ClientID)'}
                     </label>
                     <input
                       id="channel-account"
@@ -839,14 +870,14 @@ export function ChannelsPage({
                     <label htmlFor="channel-password" className="mb-1 block font-medium text-ink-2">
                       {form.protocol === 'http_v3'
                         ? 'appSecret (HMAC-SHA1 密钥)'
-                        : '鉴权密钥 (SharedSecret)'}
+                        : form.protocol === 'http_plain' ? '密码 (passwd)' : form.protocol === 'http_techown' ? '密码 (pw)' : '鉴权密钥 (SharedSecret)'}
                     </label>
                     <SecretInput
                       id="channel-password"
                       label="通道鉴权密钥"
                       value={form.password ?? ''}
                       onChange={(e) => setForm((p) => ({ ...p, password: e.target.value }))}
-                      placeholder={form.protocol === 'http_v3' ? '客户分配 appSecret' : '按网关要求填写，无需鉴权时留空'}
+                      placeholder={form.protocol === 'http_v3' ? '客户分配 appSecret' : isSmsHttp(form.protocol) ? '填写平台密码' : '按网关要求填写，无需鉴权时留空'}
                       className="h-9 w-full rounded-[6px] border border-line-strong bg-panel px-3 font-mono text-sm focus:border-brand focus:outline-none"
                     />
                   </div>
@@ -911,8 +942,7 @@ export function ChannelsPage({
               </div>
 
               {/* Section 3: Protocol-Specific Parameters */}
-              {(form.protocol === 'http_v3' ||
-                form.protocol === 'http_gw' ||
+              {(isHttpProto ||
                 form.protocol === 'sgip12' ||
                 form.protocol === 'smpp34') && (
                 <div className="space-y-3">
@@ -935,6 +965,66 @@ export function ChannelsPage({
                       placeholder="例如：EXT_SMS 或留空"
                       className="w-full rounded-[6px] border border-line-strong bg-panel px-3 py-2 font-mono text-sm"
                     />
+                  </div>
+                )}
+
+                {isSmsHttp(form.protocol) && (
+                  <div className="col-span-2 space-y-3">
+                    <label className="block text-ink-2" htmlFor="channel-httpSendPath">短信提交路径</label>
+                    <input id="channel-httpSendPath" className="h-9 w-full rounded-md border border-line-strong bg-panel px-3 font-mono"
+                      value={form.httpSendPath ?? ''} placeholder={SMS_HTTP[form.protocol].path}
+                      onChange={e => setForm(p => ({ ...p, httpSendPath: e.target.value }))} />
+                    {form.protocol === 'http_plain' ? (
+                      <div className="space-y-1.5">
+                        <p className="text-ink-3">表单使用 /plain/SmsMt.php，JSON 使用 /plain/SmsJson.php。</p>
+                        <label htmlFor="channel-serviceId" className="block text-ink-2">产品编号 (product，可选)</label>
+                        <input id="channel-serviceId" className="h-9 w-full rounded-md border border-line-strong bg-panel px-3"
+                          value={form.serviceId ?? ''} onChange={e => setForm(p => ({ ...p, serviceId: e.target.value }))} />
+                      </div>
+                    ) : form.httpCallbackPort ? (
+                      <p className="text-ink-2">推送的上行 sm 在 dc=8 时自动按 UTF-16BE 十六进制解码。</p>
+                    ) : (
+                      <label className="flex items-center gap-2">
+                        <input type="checkbox" checked={!!form.httpTechownMoHex}
+                          onChange={e => setForm(p => ({ ...p, httpTechownMoHex: e.target.checked }))} />
+                        拉取时将上行 sm 按 UTF-16BE 十六进制解码（默认 UTF-8 文本）
+                      </label>
+                    )}
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      <label className="space-y-1 text-ink-2">接收方式
+                        <select aria-label="接收方式" className="h-9 w-full rounded-md border border-line-strong bg-panel px-2"
+                          value={form.httpCallbackPort ? 'push' : 'poll'}
+                          onChange={e => setForm(p => ({ ...p, httpCallbackPort: e.target.value === 'push'
+                            ? (p.protocol === 'http_plain' ? 18090 : 18091) : 0 }))}>
+                          <option value="poll">主动拉取状态和上行</option>
+                          <option value="push">监听网关推送</option>
+                        </select>
+                      </label>
+                      {Boolean(form.httpCallbackPort) && <>
+                        <label className="space-y-1 text-ink-2">本地监听地址
+                          <input id="channel-httpCallbackHost" className="h-9 w-full rounded-md border border-line-strong bg-panel px-2"
+                            value={form.httpCallbackHost ?? '127.0.0.1'}
+                            onChange={e => setForm(p => ({ ...p, httpCallbackHost: e.target.value }))} />
+                        </label>
+                        <label className="space-y-1 text-ink-2">本地监听端口
+                          <input id="channel-httpCallbackPort" type="number" min={1} max={65535}
+                            className="h-9 w-full rounded-md border border-line-strong bg-panel px-2"
+                            value={form.httpCallbackPort === -1 ? '' : form.httpCallbackPort}
+                            onChange={e => setForm(p => ({ ...p, httpCallbackPort: Number(e.target.value) || -1 }))} />
+                        </label>
+                      </>}
+                    </div>
+                    <p className="break-all rounded-md bg-bench p-2.5 leading-relaxed text-ink-2">
+                      {form.httpCallbackPort
+                        ? smsPushHint(form.httpCallbackHost, form.httpCallbackPort, SMS_HTTP[form.protocol].callback)
+                        : '拉取会消费该账号的消息，请使用独立压测账号。' +
+                          (form.protocol === 'http_plain' ? '分别拉取 rpt.php 和 mo.php。' : '通过 mo.php 混合拉取。')}
+                    </p>
+                    <label className="flex items-center gap-2">
+                      <input type="checkbox" checked={!!form.keepConnected}
+                        onChange={e => setForm(p => ({ ...p, keepConnected: e.target.checked }))} />
+                      空闲时也保持接收状态与上行
+                    </label>
                   </div>
                 )}
 

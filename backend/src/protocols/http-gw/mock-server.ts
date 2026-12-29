@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import http from 'node:http';
 import type net from 'node:net';
 import {
+  isSmsHttp, isPhoneNumber, type SmsHttpProtocol,
   LongSmsReassembler,
   type EncodingMode,
   type MockGatewayConfig,
@@ -10,6 +11,10 @@ import {
   type StubSessionInfo,
   type UdhMode,
 } from '@sms-lab/shared';
+import { SmsOutbox } from '../http-sms/outbox.js';
+import { moRow, parseRequest, readSubmission, reportRow, submitReply, timestamp,
+  type EventRow, type Reply, type Submission } from '../http-sms/codec.js';
+import type { StubDecision } from '../../mock/stub-engine.js';
 import { DelayWheel } from '../../mock/delay-wheel.js';
 import { ReportRespLatencyTracker } from '../../mock/report-resp-tracker.js';
 import { normalizeRemoteIp, type StubEngine } from '../../mock/stub-engine.js';
@@ -62,6 +67,15 @@ export class HttpGwMockServer {
   private prevReports = 0;
   private tpsTimer: NodeJS.Timeout | null = null;
   private msgSeq = 1;
+  private smsSeq = crypto.randomInt(100000000);
+  private readonly outbox = new SmsOutbox((op, wire) => {
+    if (this.config.performanceMode) return;
+    this.onPacket?.('outbound', encodeHttpGwPacket({
+      cmd: op === 'mo' ? HTTP_GW_CMD.MO_CALLBACK : HTTP_GW_CMD.REPORT_CALLBACK,
+      commandName: op === 'mo' ? 'HTTP_MO_PUSH' : 'HTTP_DR_PUSH',
+      seq: this.msgSeq++, method: wire.method, body: wire.capture,
+    }));
+  });
 
   constructor(options: HttpGwMockServerOptions) {
     this.stubEngine = options.stubEngine;
@@ -325,6 +339,7 @@ export class HttpGwMockServer {
     this.config.inboundSubmitTps = 0;
     this.config.outboundReportTps = 0;
     this.wheel.clear();
+    this.outbox.clear();
     this.reportRespTracker.reset();
     this.sessions.clear();
     this.activeSockets.clear();
@@ -409,6 +424,93 @@ export class HttpGwMockServer {
     return sess;
   }
 
+  private reply(res: http.ServerResponse, data: Reply, status = 200): void {
+    if (res.destroyed || res.writableEnded) return;
+    const plain = typeof data === 'string';
+    res.writeHead(status, { 'Content-Type': (plain ? 'text/plain' : 'application/json') + '; charset=utf-8' });
+    res.end(plain ? data : JSON.stringify(data));
+  }
+
+  private sentReport(session: HttpVirtualSession): void {
+    this.config.totalReportsSent++;
+    session.reportsSentCount = (session.reportsSentCount ?? 0) + 1;
+    this.getOrCreateAccCounter(session.account).reportsSent++;
+  }
+
+  private queueEvent(account: string, row: EventRow, session?: HttpVirtualSession): boolean {
+    const url = row.op === 'mo' ? this.config.httpMoCallbackUrl : this.config.httpReportCallbackUrl;
+    const protocol = this.config.protocol;
+    if (!isSmsHttp(protocol)) throw Error('不支持的 HTTP 推送协议');
+    if (url && row.op === 'mo') {
+      const now = timestamp();
+      row = { ...row, id: this.smsId(now), ...(protocol === 'http_techown' && { sd: now }) };
+    }
+    return this.outbox.enqueue(account, row, url, {
+      protocol, method: this.config.httpSmsPushMethod, batchSize: this.config.httpPlainBatchSize,
+      user: this.config.httpPlainPushUser, password: this.config.httpPlainPushPassword,
+    }, (result, ms) => {
+      if (result === 'overflow') {
+        this.config.totalBackpressureDropped = (this.config.totalBackpressureDropped ?? 0) + 1;
+        this.recordErrorCode('QUEUE_FULL', account);
+      } else if (result === 'failed') {
+        this.recordErrorCode(row.op === 'mo' ? 'MO_PUSH_FAILED' : 'DR_PUSH_FAILED', account);
+      } else if (session && row.op === 'dr') {
+        this.sentReport(session);
+        this.reportRespTracker.recordDirect(ms);
+      }
+    });
+  }
+
+  private smsId(time: string): string {
+    return time.slice(0, 8) + String(++this.smsSeq % 100000000).padStart(8, '0') + '0001';
+  }
+
+  private completeSms(protocol: SmsHttpProtocol, s: Submission, res: http.ServerResponse,
+    session: HttpVirtualSession, code: number, decision: StubDecision): void {
+    const time = timestamp();
+    const batchId = this.smsId(time);
+    const ids = s.phones.map((phone, index) => !isPhoneNumber(phone) ? '' :
+      protocol === 'http_techown' || index === 0 ? batchId : this.smsId(time));
+    const send = () => {
+      const reply = submitReply(protocol, s, code, ids, time);
+      if (!this.config.performanceMode) this.onPacket?.('outbound', encodeHttpGwPacket({
+        cmd: HTTP_GW_CMD.SEND_RESP, commandName: protocol.toUpperCase() + '_SUBMIT_RESP',
+        seq: this.msgSeq++, statusCode: 200, body: typeof reply === 'string' ? { reply } : reply,
+      }));
+      this.reply(res, reply);
+      if (code) return;
+      const rawPayload = this.config.performanceMode ? null : Buffer.from(s.content, 'utf16le').swap16();
+      ids.forEach((id, i) => {
+        if (!id) return;
+        const phone = s.phones[i];
+        if (rawPayload) {
+          this.onInboxItem(buildMockInboxItem({
+            protocol, phone, spId: s.ext, msgId: id, msgFmt: 8, tpUdhi: 0,
+            rawPayload, reassembler: this.reassembler,
+          }));
+        }
+        if (!s.needReport) return;
+        const rpt = ids.length === 1 ? decision : this.stubEngine.evaluateReportForPhone({
+          instanceId: this.config.id!, protocol, config: this.config, phone, account: s.account,
+          defaultReportErrorCode: 1, getContent: () => s.content,
+        });
+        if (rpt.reportAction === 'drop') {
+          this.config.totalDropped = (this.config.totalDropped ?? 0) + 1;
+          this.recordErrorCode('REPORT_DROP', s.account);
+          return;
+        }
+        const report = () => {
+          if (rpt.reportAction === 'fail') this.recordErrorCode('RPT_' + rpt.reportStat, s.account);
+          this.queueEvent(s.account, reportRow(protocol, s, id, i, rpt.reportStat, time), session);
+        };
+        if (rpt.reportDelayMs) this.wheel.schedule(report, rpt.reportDelayMs);
+        else report();
+      });
+    };
+    if (decision.submitDelayMs) this.wheel.schedule(send, decision.submitDelayMs);
+    else send();
+  }
+
   private handleHttpRequest(req: http.IncomingMessage, res: http.ServerResponse): void {
     this.inFlightRequests++;
     let decDone = false;
@@ -420,22 +522,49 @@ export class HttpGwMockServer {
     res.once('finish', decInFlight);
     res.once('close', decInFlight);
 
-    const urlPath = req.url ?? '/';
+    const protocol = this.config.protocol;
+    const [urlPath, query = ''] = (req.url ?? '/').split('?', 2);
     const remoteIp = normalizeRemoteIp(req.socket.remoteAddress);
     const remotePort = req.socket.remotePort ?? 0;
 
     if (req.method === 'GET' && urlPath.startsWith('/health')) {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: true, protocol: 'http_gw', id: this.config.id }));
+      res.end(JSON.stringify({ ok: true, protocol, id: this.config.id }));
       return;
     }
 
+    if (isSmsHttp(protocol) && req.method === 'HEAD') {
+      this.reply(res, '', readSubmission(protocol, urlPath, {}) ? 200 : 404);
+      return;
+    }
     const chunks: Buffer[] = [];
-    req.on('data', (c: Buffer) => chunks.push(c));
+    let size = 0;
+    req.on('error', () => res.destroy());
+    req.on('data', (c: Buffer) => {
+      size += c.length;
+      if (!isSmsHttp(protocol) || size <= 256 * 1024) chunks.push(c);
+      else this.reply(res, '', 413);
+    });
     req.on('end', () => {
+      if (res.writableEnded) return;
       let body: Record<string, unknown> = {};
+      let sms: Submission | undefined;
       try {
-        body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+        const raw = Buffer.concat(chunks);
+        if (isSmsHttp(protocol)) {
+          if (req.method !== 'POST' && req.method !== 'GET') return this.reply(res, '', 405);
+          sms = readSubmission(protocol, urlPath, parseRequest(urlPath, query, raw));
+          if (!sms) return this.reply(res, '', 404);
+          if (sms.error) {
+            if (sms.error === 400) return this.reply(res, '', 400);
+            return this.reply(res, submitReply(protocol, sms, sms.error, [], timestamp()));
+          }
+          body = { account: sms.account, password: sms.password, phone: sms.phones[0],
+            phones: sms.phones, spId: sms.ext, content: sms.content };
+        } else {
+          body = JSON.parse(raw.toString('utf8') || '{}');
+          if (!body || typeof body !== 'object') throw Error('Invalid request');
+        }
       } catch {
         res.writeHead(400, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ code: 400, message: 'Invalid JSON' }));
@@ -448,7 +577,7 @@ export class HttpGwMockServer {
 
       const authRes = this.stubEngine.authenticate({
         instanceId: this.config.id ?? 'mock-http-gw',
-        protocol: 'http_gw',
+        protocol,
         authMode: this.config.authMode ?? 'permissive',
         defaultSecret: this.config.defaultSecret ?? 'mock-secret',
         account,
@@ -459,6 +588,9 @@ export class HttpGwMockServer {
 
       if (!authRes.ok) {
         this.recordErrorCode(`AUTH_${authRes.statusCode}`, account);
+        if (sms && isSmsHttp(protocol)) {
+          return this.reply(res, submitReply(protocol, sms, authRes.statusCode, [], timestamp()));
+        }
         res.writeHead(401, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ code: authRes.statusCode, message: authRes.reason ?? 'Unauthorized' }));
         return;
@@ -470,6 +602,12 @@ export class HttpGwMockServer {
       if (this.config.blackholeMode || session.blackhole) {
         this.config.totalDropped = (this.config.totalDropped ?? 0) + 1;
         return; // deliberately never respond
+      }
+
+      if (sms?.pull) {
+        const data = this.outbox.pull(sms);
+        for (const row of data) if (row.op === 'dr') this.sentReport(session);
+        return this.reply(res, { success: true, data });
       }
 
       if (urlPath.startsWith('/sms/auth')) {
@@ -487,7 +625,7 @@ export class HttpGwMockServer {
       const instanceThrottled = this.checkInstanceThrottle();
       const quotaRes = this.stubEngine.checkAccountRateAndQuota(
         this.config.id ?? 'mock-http-gw',
-        'http_gw',
+        protocol,
         account,
         nowMs
       );
@@ -513,7 +651,7 @@ export class HttpGwMockServer {
           'inbound',
           encodeHttpGwPacket({
             cmd: HTTP_GW_CMD.SEND_REQ,
-            commandName: 'HTTP_SMS_SEND',
+            commandName: sms ? protocol.toUpperCase() + '_SUBMIT' : 'HTTP_SMS_SEND',
             seq: this.msgSeq,
             method: 'POST',
             path: urlPath,
@@ -524,12 +662,12 @@ export class HttpGwMockServer {
 
       const decision = this.stubEngine.evaluateSubmit({
         instanceId: this.config.id ?? 'mock-http-gw',
-        protocol: 'http_gw',
+        protocol,
         config: this.config,
         phones,
         account,
         throttled,
-        defaultThrottleCode: 429,
+        defaultThrottleCode: protocol === 'http_plain' ? 103 : protocol === 'http_techown' ? 9032 : 429,
         defaultReportErrorCode: 1,
         segmentIndex: pkNumber,
         totalSegments: pkTotal,
@@ -547,7 +685,9 @@ export class HttpGwMockServer {
         return;
       }
 
-      const resultCode = decision.submitAction === 'reject' ? decision.submitErrorCode : 0;
+      const resultCode = decision.submitAction === 'reject'
+        ? decision.submitErrorCode || (protocol === 'http_techown' ? 9702 : protocol === 'http_plain' ? 100 : 400)
+        : 0;
       if (resultCode !== 0) {
         this.config.totalFailed++;
         session.failedCount++;
@@ -560,6 +700,9 @@ export class HttpGwMockServer {
         accCounter.accepted++;
       }
 
+      if (sms && isSmsHttp(protocol)) {
+        return this.completeSms(protocol, sms, res, session, resultCode, decision);
+      }
       const sendResp = () => {
         if (res.writableEnded) return;
         const respBody = {
@@ -593,7 +736,7 @@ export class HttpGwMockServer {
           ? new Uint8Array(Buffer.from(payloadHex, 'hex'))
           : new Uint8Array(Buffer.from(content, 'utf8'));
         const item = buildMockInboxItem({
-          protocol: 'http_gw',
+          protocol,
           phone,
           spId,
           msgId,
@@ -654,9 +797,23 @@ export class HttpGwMockServer {
     content: string;
     encodingMode?: EncodingMode;
     udhMode?: UdhMode;
+    account?: string;
     targetAccount?: string;
     targetSessionId?: string;
   }): number {
+    if (isSmsHttp(this.config.protocol)) {
+      const account = params.targetAccount || params.account;
+      const matching = [...this.sessions.values()].filter(s =>
+        (!params.targetSessionId || params.targetSessionId === s.sessionId) && (!account || s.account === account));
+      if (params.targetSessionId && !matching.length) throw Error('指定会话不存在');
+      const accounts = new Set(matching.map(s => s.account));
+      if (!account && accounts.size > 1) throw Error('存在多个账号，请指定上行目标账号');
+      const dest = account || matching[0]?.account;
+      if (!dest && !this.config.httpMoCallbackUrl) throw Error('请先指定接收账号或配置上行推送地址');
+      const row = moRow(this.config.protocol, params.srcPhone, params.destId, params.content);
+      if (!this.queueEvent(dest ?? '', row)) throw Error('上行队列已满或推送地址无效');
+      return 1;
+    }
     let target: HttpVirtualSession | undefined;
     for (const sess of this.sessions.values()) {
       if (!sess.callbackUrl) continue;

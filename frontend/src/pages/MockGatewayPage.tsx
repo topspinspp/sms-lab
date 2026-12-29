@@ -1,4 +1,4 @@
-import { integerInRange, inRange, isHost, isHttpUrl, isPhoneNumber } from '@sms-lab/shared';
+import { SMS_HTTP, isSmsHttp, integerInRange, inRange, isHost, isHttpUrl, isHttpPushUrl, isPhoneNumber } from '@sms-lab/shared';
 import { ImportText, SecretInput, SecretText } from '../components/SecretField.tsx';
 import { useConfirmAction } from '../components/ConfirmAction.tsx';
 import { useDraftState } from '../components/WorkspaceDrafts.tsx';
@@ -55,6 +55,8 @@ const GATEWAY_ROLE_NAME: Record<ProtocolType, string> = {
   sgip12: 'SGIP 1.2 挡板服务',
   smgp3: 'SMGP 3.0 挡板服务',
   smpp34: 'SMPP 3.4 国际挡板',
+  http_plain: 'HTTP Plain 挡板',
+  http_techown: 'HTTP Techown 挡板',
   http_gw: 'HTTP/Webhook 网关挡板',
   http_v3: 'HTTP V3 新短信平台挡板',
 };
@@ -96,6 +98,11 @@ interface MockDraft {
   reportFailPct: number; // 0..100
   maxTps: number;
   sgipCallbackPoolSize: number;
+  httpSmsPushMethod: 'g' | 'p' | 'gp';
+  httpPlainBatchSize: number;
+  httpPlainPushUser: string;
+  httpPlainPushPassword: string;
+  clearPushPassword: boolean;
   httpReportCallbackUrl: string;
   httpMoCallbackUrl: string;
   httpV3StrictTimestamp: boolean;
@@ -121,6 +128,11 @@ function buildDraftFromMock(m: MockGatewayConfig): MockDraft {
     reportFailPct: Math.round((m.reportFailRate ?? 0) * 100),
     maxTps: m.maxTps ?? 0,
     sgipCallbackPoolSize: m.sgipCallbackPoolSize ?? 1,
+    httpSmsPushMethod: m.httpSmsPushMethod ?? 'g',
+    httpPlainBatchSize: m.httpPlainBatchSize ?? 0,
+    httpPlainPushUser: m.httpPlainPushUser ?? '',
+    httpPlainPushPassword: '',
+    clearPushPassword: false,
     httpReportCallbackUrl: m.httpReportCallbackUrl ?? '',
     httpMoCallbackUrl: m.httpMoCallbackUrl ?? '',
     httpV3StrictTimestamp: m.httpV3StrictTimestamp !== false,
@@ -175,6 +187,7 @@ export function MockGatewayPage({
   const [moDestId, setMoDestId] = useDraftState('mock.dest', '10690001');
   const [moContent, setMoContent] = useDraftState('mock.content', 'TD 退订确认回复');
   const [moTargetAccount, setMoTargetAccount] = useState('');
+  const [moInstanceId, setMoInstanceId] = useState('');
   const [moTargetSessionId, setMoTargetSessionId] = useState('');
   const [moPushing, setMoPushing] = useState(false);
 
@@ -403,9 +416,12 @@ export function MockGatewayPage({
             (m.protocol === 'sgip12' && !integerInRange(d.sgipCallbackPoolSize, 1, 16))) {
           return pushToast('error', '请检查挡板限速、分片、心跳及回调连接池设置');
         }
-        if (m.protocol === 'http_v3' && [d.httpReportCallbackUrl, d.httpMoCallbackUrl].some((url) =>
-          url.trim() && !isHttpUrl(url.trim(), 500))) {
-          return pushToast('error', '回调地址必须是有效的 HTTP 或 HTTPS 地址，最多 500 个字符');
+        if (m.protocol === 'http_plain' && !integerInRange(d.httpPlainBatchSize, 0, 1000)) {
+          return pushToast('error', 'Plain 批量回执条数须为 0 到 1000 之间的整数');
+        }
+        if ((m.protocol === 'http_v3' || isSmsHttp(m.protocol)) && [d.httpReportCallbackUrl, d.httpMoCallbackUrl].some((url) =>
+          url.trim() && !isHttpPushUrl(url.trim()))) {
+          return pushToast('error', '推送地址须为有效的 HTTP 或 HTTPS 地址，最多 500 个字符，不能指向 0.0.0.0 或 ::');
         }
       }
       const payload: Partial<MockGatewayConfig> =
@@ -429,15 +445,26 @@ export function MockGatewayPage({
           failSegmentAction: d.failSegmentAction,
           reportStatDistribution: d.useRealisticDist ? REALISTIC_REPORT_DIST : [],
           ...(m.protocol === 'sgip12' ? { sgipCallbackPoolSize: d.sgipCallbackPoolSize } : {}),
-          ...(m.protocol === 'http_v3'
+          ...(m.protocol === 'http_v3' || isSmsHttp(m.protocol)
             ? {
                 httpReportCallbackUrl: d.httpReportCallbackUrl.trim(),
                 httpMoCallbackUrl: d.httpMoCallbackUrl.trim(),
-                httpV3StrictTimestamp: d.httpV3StrictTimestamp,
+                ...(isSmsHttp(m.protocol) && { httpSmsPushMethod: d.httpSmsPushMethod }),
+                ...(m.protocol === 'http_plain' && {
+                  httpPlainBatchSize: d.httpPlainBatchSize,
+                  httpPlainPushUser: d.httpPlainPushUser,
+                  httpPlainPushPassword: d.clearPushPassword ? '' : d.httpPlainPushPassword || undefined,
+                }),
+                ...(m.protocol === 'http_v3' && { httpV3StrictTimestamp: d.httpV3StrictTimestamp }),
               }
             : {}),
         };
       await api.updateStubInstance(id, payload);
+      if (!override && m.protocol === 'http_plain') {
+        setDrafts(prev => prev[id] === d ? {
+          ...prev, [id]: { ...d, httpPlainPushPassword: '', clearPushPassword: false },
+        } : prev);
+      }
       if (override) {
         setDrafts((p) => {
           const base = p[id] ?? buildDraftFromMock(m);
@@ -547,10 +574,12 @@ export function MockGatewayPage({
         (ruleForm.reportDelayMs.trim() && !integerInRange(Number(ruleForm.reportDelayMs), 0, 30000))) {
       return pushToast('error', '提交延迟须为 0 到 10000 毫秒，回执延迟须为 0 到 30000 毫秒');
     }
-    if ((ruleForm.submitAction === 'reject' && !integerInRange(ruleForm.submitErrorCode, 0, 255)) ||
+    const techown = ruleForm.instanceId === 'http_techown' ||
+      mocks.some(m => m.id === ruleForm.instanceId && m.protocol === 'http_techown');
+    if ((ruleForm.submitAction === 'reject' && !integerInRange(ruleForm.submitErrorCode, 1, techown ? 9999 : 255)) ||
         (ruleForm.reportAction === 'fail' && (!integerInRange(ruleForm.reportErrorCode, 0, 255) ||
           ruleForm.reportStat.trim().length > 7))) {
-      return pushToast('error', '错误码须为 0 到 255 之间的整数，回执状态最多 7 个字符');
+      return pushToast('error', '提交错误码须为 1 到 ' + (techown ? 9999 : 255) + '，回执错误码须为 0 到 255，回执状态最多 7 个字符');
     }
     setCreatingRule(true);
     try {
@@ -725,6 +754,7 @@ export function MockGatewayPage({
     setMoPushing(true);
     try {
       const res = await api.pushMockMo(moProto, {
+        instanceId: moInstanceId || undefined,
         srcPhone: moSrcPhone.trim(),
         destId: moDestId.trim() || '10690000',
         content: moContent,
@@ -735,7 +765,7 @@ export function MockGatewayPage({
       setInboxTab('mo');
       pushToast(
         'success',
-        `已从 ${moProto.toUpperCase()} 网关推送 ${res.pushedSegments} 段上行 MO 报文`
+        isSmsHttp(moProto) ? '上行已进入挡板队列，请在接收端核对结果' : `已从 ${moProto.toUpperCase()} 网关推送 ${res.pushedSegments} 段上行 MO 报文`
       );
       onRefresh();
     } catch (err) {
@@ -755,7 +785,7 @@ export function MockGatewayPage({
     setMoBatchBusy(true);
     try {
       const status = await api.startMoBatch({
-        idOrProtocol: moProto,
+        idOrProtocol: moInstanceId || moProto,
         srcPhonePrefix: moBatchPrefix.trim(),
         destId: moDestId.trim() || '10690000',
         content: moContent,
@@ -1330,6 +1360,8 @@ export function MockGatewayPage({
                   <option value="cmpp3">全部 CMPP 3.0</option>
                   <option value="sgip12">全部 SGIP 1.2</option>
                   <option value="smgp3">全部 SMGP 3.0</option>
+                  <option value="http_plain">HTTP Plain</option>
+                      <option value="http_techown">HTTP Techown</option>
                   <option value="http_v3">全部 HTTP V3</option>
                   {mocks.map((m) => (
                     <option key={m.id ?? m.protocol} value={m.id ?? m.protocol}>
@@ -2022,7 +2054,7 @@ export function MockGatewayPage({
                     >
                       <Users className="h-3 w-3" />
                       <span>
-                        {m.protocol === 'http_v3' || m.protocol === 'http_gw'
+                        {m.protocol.startsWith('http_')
                           ? `连接 (${m.activeTcpConnections ?? m.activeSessions})`
                           : `会话 (${m.activeSessions})`}
                       </span>
@@ -2066,7 +2098,7 @@ export function MockGatewayPage({
                                 <strong className="text-ink">{s.account || '(未鉴权)'}</strong>
                               </span>
                               <span>
-                                {(m.protocol === 'http_v3' || m.protocol === 'http_gw') && (
+                                {(m.protocol.startsWith('http_')) && (
                                   <span className="mr-1.5 font-semibold text-brand">
                                     {s.tcpConnections ?? 0} TCP ·
                                   </span>
@@ -2084,14 +2116,14 @@ export function MockGatewayPage({
                   <div className="grid grid-cols-3 divide-x divide-line/70 rounded-[8px] border border-line bg-bench/50 text-center">
                     <div className="py-2">
                       <div className="text-xs text-ink-3">
-                        {m.protocol === 'http_v3' || m.protocol === 'http_gw'
+                        {m.protocol.startsWith('http_')
                           ? '实时 TCP 连接'
                           : '活动会话'}
                       </div>
                       <div className="mt-0.5 text-sm font-semibold text-brand tabular-nums">
                         {m.activeTcpConnections ?? m.activeSessions}
                       </div>
-                      {(m.protocol === 'http_v3' || m.protocol === 'http_gw') && (
+                      {(m.protocol.startsWith('http_')) && (
                         <div className="mt-0.5 text-[10.5px] text-ink-3 tabular-nums">
                           在途 {m.inFlightRequests ?? 0}
                           {m.protocol === 'http_v3' &&
@@ -2228,6 +2260,72 @@ export function MockGatewayPage({
                     </div>
                   )}
 
+                  {isSmsHttp(m.protocol) && (
+                    <div className="space-y-2 rounded-md border border-line bg-bench p-3 text-xs">
+                      <div className="break-all font-medium text-ink">
+                        {m.protocol === 'http_plain' ? '提交 /plain/SmsMt.php 或 /plain/SmsJson.php' : '提交 /techown/mt.php'}
+                      </div>
+                      <p className="break-words leading-relaxed text-ink-2">
+                        {m.protocol === 'http_plain' ? '拉取 /plain/rpt.php、/plain/mo.php' : '混合拉取 /techown/mo.php'}。
+                        地址留空时按账号排队待取。接收端应返回 HTTP 200 和纯文本 0。失败时保留供拉取。
+                      </p>
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                        <label className="min-w-0 space-y-1">
+                          <span>{m.protocol === 'http_plain' ? '单条状态报告推送方式' : '状态和上行推送方式'}</span>
+                          <select value={d.httpSmsPushMethod}
+                            onChange={e => patchDraft(m, { httpSmsPushMethod: e.target.value as MockDraft['httpSmsPushMethod'] })}
+                            className="h-8 w-full rounded border border-line-strong bg-panel px-2">
+                            <option value="g">GET 查询参数 (g)</option>
+                            <option value="p">POST 表单 (p)</option>
+                            <option value="gp">兼容配置 (gp，使用 GET)</option>
+                          </select>
+                        </label>
+                        {m.protocol === 'http_plain' ? <>
+                          <label className="min-w-0 space-y-1">
+                            <span>批量回执条数（0 单条，1–1000 JSON）</span>
+                            <input type="number" min={0} max={1000} value={d.httpPlainBatchSize}
+                              onChange={e => patchDraft(m, { httpPlainBatchSize: Number(e.target.value) })}
+                              className="h-8 w-full rounded border border-line-strong bg-panel px-2" />
+                          </label>
+                          <label className="space-y-1">
+                            <span>推送账号 IUser</span>
+                            <input value={d.httpPlainPushUser} maxLength={128}
+                              onChange={e => patchDraft(m, { httpPlainPushUser: e.target.value })}
+                              className="h-8 w-full rounded border border-line-strong bg-panel px-2" />
+                          </label>
+                          <div className="min-w-0 space-y-1">
+                            <span>推送密码 IPass</span>
+                            <SecretInput label="Plain 推送密码" value={d.httpPlainPushPassword} maxLength={128}
+                              placeholder={m.httpPlainPushPasswordSet ? '已设置，留空保持原值' : '可选，仅用模拟密码'}
+                              onChange={e => patchDraft(m, { httpPlainPushPassword: e.target.value, clearPushPassword: false })}
+                              className="h-8 w-full rounded border border-line-strong bg-panel px-2" />
+                            {m.httpPlainPushPasswordSet && (
+                              <label className="flex items-center gap-1">
+                                <input type="checkbox" checked={d.clearPushPassword}
+                                  onChange={e => patchDraft(m, { clearPushPassword: e.target.checked, httpPlainPushPassword: '' })} />
+                                保存时清除推送密码
+                              </label>
+                            )}
+                          </div>
+                          <p className="text-ink-2 sm:col-span-2">
+                            上行固定用 GET。推送凭据独立于提交账号，可能出现在 URL 日志中，请仅用测试值。修改推送地址时需重填或清除已有密码。
+                          </p>
+                        </> : <p className="self-center text-ink-2">上行使用 dc=8，sm 为 UTF-16BE 十六进制。</p>}
+                      </div>
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                        {(['httpReportCallbackUrl', 'httpMoCallbackUrl'] as const).map(key => {
+                          const label = key === 'httpReportCallbackUrl' ? '状态报告推送地址' : '上行 MO 推送地址';
+                          return <div key={key} className="min-w-0 space-y-1">
+                            <span>{label}</span>
+                            <SecretInput label={label} value={d[key]} onChange={e => patchDraft(m, { [key]: e.target.value })}
+                              placeholder={'http://127.0.0.1:' + (m.protocol === 'http_plain' ? 18090 : 18091) +
+                                (m.protocol === 'http_plain' ? '/plain/callback' : '/techown/callback')}
+                              className="h-8 w-full rounded border border-line-strong bg-panel px-2 font-mono text-xs" />
+                          </div>;
+                        })}
+                      </div>
+                    </div>
+                  )}
                   {m.protocol === 'http_v3' && (
                     <div className="space-y-2 rounded-[6px] border border-[#0891B2]/30 bg-[#0891B2]/5 p-2.5 text-[11px]">
                       <div className="flex flex-wrap items-center justify-between gap-2 text-[#0891B2]">
@@ -2516,10 +2614,21 @@ export function MockGatewayPage({
           </div>
         </div>
 
+        {isSmsHttp(moProto) && (
+          <label className="flex flex-wrap items-center gap-2 text-xs text-ink-2">上行来源挡板
+            <select className="h-8 max-w-full rounded border border-line bg-panel px-2" value={moInstanceId}
+              onChange={e => { setMoInstanceId(e.target.value); setMoTargetSessionId(''); }}>
+              <option value="">按协议选择首个实例</option>
+              {mocks.filter(m => m.protocol === moProto).map(m =>
+                <option key={m.id} value={m.id}>{m.name} (:{m.port})</option>)}
+            </select>
+            未设置推送地址时，请填写接收账号，并保持压测端在线拉取。
+          </label>
+        )}
         <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-[130px_140px_130px_140px_minmax(0,1fr)_auto]">
           <select
-            value={moProto}
-            onChange={(e) => setMoProto(e.target.value as ProtocolType)}
+            aria-label="上行协议" value={moProto}
+            onChange={(e) => { setMoProto(e.target.value as ProtocolType); setMoInstanceId(''); setMoTargetSessionId(''); }}
             className="h-9 rounded-[6px] border border-line-strong bg-panel px-2.5 text-xs text-ink"
           >
             <option value="cmpp2">CMPP 2.0</option>
@@ -2527,7 +2636,9 @@ export function MockGatewayPage({
             <option value="sgip12">SGIP 1.2</option>
             <option value="smgp3">SMGP 3.0</option>
             <option value="smpp34">SMPP 3.4</option>
-            <option value="http_gw">HTTP 网关</option>
+            <option value="http_plain">HTTP Plain</option>
+                      <option value="http_techown">HTTP Techown</option>
+                    <option value="http_gw">HTTP 网关</option>
             <option value="http_v3">HTTP V3 (新短信平台)</option>
           </select>
           <input
@@ -2691,6 +2802,8 @@ export function MockGatewayPage({
               <option value="sgip12">SGIP 1.2</option>
               <option value="smgp3">SMGP 3.0</option>
               <option value="smpp34">SMPP 3.4</option>
+              <option value="http_plain">HTTP Plain</option>
+              <option value="http_techown">HTTP Techown</option>
               <option value="http_gw">HTTP 网关</option>
               <option value="http_v3">HTTP V3 (新短信平台)</option>
             </select>
@@ -2858,6 +2971,13 @@ export function MockGatewayPage({
             <div className="space-y-3 p-5 text-xs">
               <div className="flex flex-wrap items-center gap-1.5">
                 <span className="text-ink-3">快速预设：</span>
+                {(['http_plain', 'http_techown'] as const).map(protocol => (
+                  <button key={protocol} type="button" onClick={() => setNewInstForm(p => ({
+                    ...p, protocol, name: 'HTTP ' + SMS_HTTP[protocol].label + ' 挡板', port: SMS_HTTP[protocol].port,
+                  }))} className="rounded border border-line bg-bench px-2 py-0.5 text-[11px] text-ink-2 hover:border-brand hover:text-brand">
+                    {SMS_HTTP[protocol].label} (:{SMS_HTTP[protocol].port})
+                  </button>
+                ))}
                 <button
                   type="button"
                   onClick={() =>
@@ -2929,6 +3049,8 @@ export function MockGatewayPage({
                     <option value="sgip12">SGIP 1.2</option>
                     <option value="smgp3">SMGP 3.0</option>
                     <option value="smpp34">SMPP 3.4 (国际)</option>
+                    <option value="http_plain">HTTP Plain</option>
+                      <option value="http_techown">HTTP Techown</option>
                     <option value="http_gw">HTTP 网关 (JSON API)</option>
                     <option value="http_v3">HTTP V3 (新短信平台 /inter/sms/V3)</option>
                   </select>

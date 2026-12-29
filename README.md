@@ -1,10 +1,13 @@
-# SMS-Lab · Ant Edition · 运营商与新短信平台协议压测及挡板平台 (`v1.5.3`)
+# SMS-Lab · Ant Edition · 运营商与新短信平台协议压测及挡板平台 (`v1.6.0`)
+
+**本版新增**　[Plain / Techown 双端联调](docs/HTTP_PLAIN_TECHOWN.md)和[状态报告收件箱](docs/USER_MANUAL.md#63-状态报告收件箱)。开启回执追踪后可按原任务补记迟到回执。首次从旧版迁移请先备份 SQLite，再按[升级指南](docs/UPGRADE.md)验证通道及历史数据。下载包请用同一发布目录中的 SHA256SUMS.txt 校验。
 
 全功能、开箱即用、可独立部署的运营商短信协议压力测试、**全规则运营商挡板服务**、混沌故障仿真与客户实战联调平台（**Ant Edition 定制版**），完整支持：
 
 - **中国移动**：CMPP 2.0 & CMPP 3.0
 - **中国联通**：SGIP 1.2（含 SP 侧双向异步状态报告、多连接反向回调池与断链自动重建）
 - **中国电信**：SMGP 3.0（含 TLV 长短信扩展与 10B 二进制 MsgID 回执）
+- **[HTTP Plain 与 Techown](docs/HTTP_PLAIN_TECHOWN.md)** 支持接收和提交短信、推送和拉取状态报告与上行短信。按需创建挡板，建议端口分别为 `8090` 和 `8091`。
 - **国际与互联网网关**：**SMPP 3.4** (`:2775`)、**HTTP/HTTPS 短信网关** (`:8088`) 与 **HTTP V3 新短信平台协议** (`:8089`，含客户联调工作台、20,000 条/s 异构混合压测与 10 项自动验收矩阵)
 
 ---
@@ -67,7 +70,7 @@ npm start
 # 或仅启动纯运营商挡板模式（如需回退单进程模式可加 --no-stub-workers）
 SMS_LAB_MODE=stub npm start
 
-# 6. 一键校验构建、测试并封版生成离线发布包 (release/sms-lab-ant-edition-v1.5.3.tar.gz & .zip)
+# 6. 一键校验构建、测试并封版生成离线发布包 (release/sms-lab-ant-edition-v1.6.0.tar.gz & .zip)
 npm run release
 
 # 或开发模式（同时启动后端热重载与 Vite 前端 dev server http://localhost:5173）
@@ -85,13 +88,13 @@ docker compose up -d --build
 ## 文档导航
 
 - [用户操作手册 (docs/USER_MANUAL.md)](docs/USER_MANUAL.md) — 控制台使用、通道空闲常驻连接与 MO 直收、全场景长短信/Emoji/生僻字与合规验收、运营商挡板工作台与三网 1 小时监控、SLA 压测编排、客户端抓包/抽样及全量 API/WS 速查
-- 图文操作手册 [PDF](docs/SMS-Lab-v1.5.3-用户使用操作手册.pdf) 和 [Word](docs/SMS-Lab-v1.5.3-用户使用操作手册.docx)，覆盖七个主页面与联调流程。
+- 图文操作手册 [PDF](docs/SMS-Lab-v1.6.0-用户使用操作手册.pdf) 和 [Word](docs/SMS-Lab-v1.6.0-用户使用操作手册.docx)，覆盖七个主页面与联调流程。
 - [部署文档 (docs/DEPLOYMENT.md)](docs/DEPLOYMENT.md) — 离线发布包部署（含 SSH 断开保活守护脚本与一键 `systemd` 服务安装）、Windows/Linux/Nginx/Docker/RHEL 7/8/9 部署与 30,000+ PDU 调优指南
-- [升级指南 (docs/UPGRADE.md)](docs/UPGRADE.md) — v1.5.2 升级、早期版本迁移、停机备份与回滚。
+- [升级指南 (docs/UPGRADE.md)](docs/UPGRADE.md) — v1.5.3 升级、早期版本迁移、停机备份与回滚。
 - [运维文档 (docs/OPERATIONS.md)](docs/OPERATIONS.md) — 有界内存模型、通道常驻连接池、1 小时环形缓冲、多核 Worker 发压/挡板隔离架构、可选口令鉴权与审计日志、Prometheus `/metrics` 告警、SQLite 热备份与自动清理、3 万级 PDU 调优及三大运营商错误码 SOP
 - [版本发布说明 (RELEASE_NOTES.md)](RELEASE_NOTES.md) — 本版行为变化、运行要求、交付物与校验方法。
 - [缺陷修复与验收记录](docs/BUGS.md) — 核心引擎、操作保护和 24 项界面复测。
-- [更新日志 (CHANGELOG.md)](CHANGELOG.md) — `v1.5.3` 至 `v1.0.0` 完整变更记录
+- [更新日志 (CHANGELOG.md)](CHANGELOG.md) — `v1.6.0` 至 `v1.0.0` 完整变更记录
 
 ---
 

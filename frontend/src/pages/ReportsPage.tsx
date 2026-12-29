@@ -1,3 +1,4 @@
+import { ReceiptInbox } from './ReceiptInbox.tsx';
 import { useConfirmAction } from '../components/ConfirmAction.tsx';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { LoadTestConfig, MetricsSnapshot, TestRunRecord } from '@sms-lab/shared';
@@ -130,7 +131,8 @@ export function ReportsPage({
   const { pushToast } = useToast();
   const confirm = useConfirmAction();
   const download = useDownload();
-  const [reportDomain, setReportDomain] = useState<'loadtest' | 'stub'>('loadtest');
+  const [reportDomain, setReportDomain] = useState<'loadtest' | 'stub' | 'receipts'>('loadtest');
+  const [receiptRun, setReceiptRun] = useState('');
   const [runs, setRuns] = useState<TestRunRecord[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [compareIds, setCompareIds] = useState<string[]>([]);
@@ -267,10 +269,10 @@ export function ReportsPage({
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-[12px] border border-line bg-panel px-5 py-3 shadow-panel">
-        <div className="flex items-center gap-1 rounded-[6px] border border-line bg-well p-0.5 text-xs">
+        <div className="flex max-w-full flex-wrap items-center gap-1 rounded-[6px] border border-line bg-well p-0.5 text-xs">
           <button
             type="button"
-            onClick={() => setReportDomain('loadtest')}
+            onClick={() => { setReportDomain('loadtest'); void loadRuns(); }}
             className={`inline-flex items-center gap-1.5 rounded-[4px] px-3 py-1.5 font-medium transition-colors ${
               reportDomain === 'loadtest'
                 ? 'bg-panel text-ink shadow-xs'
@@ -292,15 +294,25 @@ export function ReportsPage({
             <Archive className="h-3.5 w-3.5" />
             <span>挡板数据留存与追溯</span>
           </button>
+          <button type="button" aria-pressed={reportDomain === 'receipts'}
+            className={'rounded px-3 py-1.5 font-medium ' + (reportDomain === 'receipts' ? 'bg-panel text-ink shadow-xs' : 'text-ink-2 hover:text-ink')}
+            onClick={() => { setReceiptRun(''); setReportDomain('receipts'); }}>
+            状态报告收件箱
+          </button>
         </div>
         <span className="text-xs text-ink-3">
           {reportDomain === 'loadtest'
             ? '回放历史压测曲线、对比双报告指标、导出 JSON/CSV/HTML 报告'
+            : reportDomain === 'receipts' ? '独立于报文抓包，按消息 ID 和接收号码去重'
             : '查询 SQLite 持久留存的挡板归档快照、MT/MO 短信明细与客户会话审计事件'}
         </span>
       </div>
 
-      {reportDomain === 'stub' ? (
+      {reportDomain === 'receipts' ? (
+        <ReceiptInbox runs={runs} initialRun={receiptRun} reload={loadRuns} openRun={id => {
+          setSelectedId(id); setReportDomain('loadtest'); void loadRuns();
+        }} />
+      ) : reportDomain === 'stub' ? (
         <StubTraceabilityPanel />
       ) : (
         <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-[332px_minmax(0,1fr)]">
@@ -373,7 +385,7 @@ export function ReportsPage({
                           e.stopPropagation();
                           confirm({
                             title: '删除压测报告',
-                            detail: `将永久删除「${r.name}」及该任务的全部快照。`,
+                            detail: `将永久删除「${r.name}」及该任务的全部快照、关联回执和提交索引。`,
                             accept: '确认删除',
                             run: () => handleDelete(r.id, r.name),
                           });
@@ -679,11 +691,21 @@ export function ReportsPage({
               <div className="bg-panel p-4">
                 <div className="text-xs text-ink-3">回执送达率</div>
                 <div className="mt-1 font-mono text-lg font-semibold text-brand tabular-nums">
-                  {summary?.reportDeliveryRate ?? 100}% ({summary?.totalReportsDelivered ?? 0})
+                  {summary?.totalReportsReceived ? summary.reportDeliveryRate + '%' : '—'} ({summary?.totalReportsDelivered ?? 0})
                 </div>
               </div>
             </div>
 
+            <div className="flex flex-wrap items-center gap-3 rounded-lg border border-line bg-panel p-3 text-xs text-ink-2">
+              <span>唯一回执 {summary?.totalReportsUnique ?? summary?.totalReportsReceived ?? 0}</span>
+              <span>待回收 {summary?.pendingReports ?? 0}</span>
+              <span>重复 {summary?.totalReportsDuplicate ?? 0}</span>
+              <span className="text-brand">迟到补记 {summary?.lateReports ?? 0}</span>
+              <button className="ml-auto font-medium text-brand" onClick={() => {
+                setReceiptRun(detail.run.id); setReportDomain('receipts');
+              }}>查看任务回执 →</button>
+              {!!summary?.lateReports && <p className="w-full">汇总已补记，原始时序和延迟样本保留任务结束时的数值。</p>}
+            </div>
             {/* Theme-aware Scope Chart Replay */}
             <div className="scope-surface rounded-[10px] border border-scope-line bg-scope p-4 text-scope-ink">
               <div className="mb-3 flex flex-wrap items-center justify-between gap-2">

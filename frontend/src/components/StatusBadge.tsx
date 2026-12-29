@@ -39,6 +39,14 @@ export const PROTOCOL_META: Record<
     color: '#7C3AED',
     tintCls: 'border-[#7C3AED]/30 bg-[#7C3AED]/10 text-[#7C3AED]',
   },
+  http_plain: {
+    label: 'HTTP Plain', carrier: 'HTTP API', color: '#047857',
+    tintCls: 'border-[#047857]/30 bg-[#047857]/10 text-[#047857]',
+  },
+  http_techown: {
+    label: 'HTTP Techown', carrier: 'HTTP API', color: '#6D28D9',
+    tintCls: 'border-[#6D28D9]/30 bg-[#6D28D9]/10 text-[#6D28D9]',
+  },
   http_gw: {
     label: 'HTTP 网关',
     carrier: 'HTTP API',

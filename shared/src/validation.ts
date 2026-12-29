@@ -20,6 +20,12 @@ export function isHttpUrl(value: string, maxLength = 1000): boolean {
   }
 }
 
+// Wildcard addresses are valid for bind(), but never identify a callback recipient.
+export function isHttpPushUrl(value: string, maxLength = 500): boolean {
+  if (!isHttpUrl(value, maxLength)) return false;
+  return !['0.0.0.0', '[::]', '[::ffff:0:0]'].includes(new URL(value).hostname);
+}
+
 export function isHost(value: string): boolean {
   if (!value || /[\s/\\?#@]/.test(value)) return false;
   if (value.includes(':')) {

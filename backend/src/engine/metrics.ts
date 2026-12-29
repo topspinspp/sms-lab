@@ -829,9 +829,9 @@ export class MetricsCollector {
         ? Number(((this.totalPduSuccess / completed) * 100).toFixed(2))
         : 100;
     const reportDeliveryRate =
-      this.totalReportsReceived > 0
+      this.totalReportsUnique > 0
         ? Number(
-            ((this.totalReportsDelivered / this.totalReportsReceived) * 100).toFixed(2)
+            ((this.totalReportsDelivered / this.totalReportsUnique) * 100).toFixed(2)
           )
         : 100;
 

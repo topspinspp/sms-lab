@@ -95,7 +95,7 @@ function protocolCarrier(proto: MockGatewayConfig['protocol']): CarrierKey {
   if (proto === 'sgip12') return 'cucc';
   if (proto === 'smgp3') return 'ctcc';
   if (proto === 'smpp34') return 'intl';
-  if (proto === 'http_gw' || proto === 'http_v3') return 'http';
+  if (proto.startsWith('http_')) return 'http';
   return 'cmcc';
 }
 
@@ -154,8 +154,8 @@ function buildFallbackTelemetry(
       ? [
           {
             carrier: 'http' as const,
-            label: 'HTTP / HTTP V3 网关',
-            protocols: ['http_gw' as const, 'http_v3' as const],
+            label: 'HTTP 网关',
+            protocols: ['http_gw' as const, 'http_v3' as const, 'http_plain' as const, 'http_techown' as const],
           },
         ]
       : []),
@@ -224,6 +224,8 @@ function buildFallbackTelemetry(
     sgip12: { inboundTps: 0, reportTps: 0, sessions: 0 },
     smgp3: { inboundTps: 0, reportTps: 0, sessions: 0 },
     smpp34: { inboundTps: 0, reportTps: 0, sessions: 0 },
+    http_plain: { inboundTps: 0, reportTps: 0, sessions: 0 },
+    http_techown: { inboundTps: 0, reportTps: 0, sessions: 0 },
     http_gw: { inboundTps: 0, reportTps: 0, sessions: 0 },
     http_v3: { inboundTps: 0, reportTps: 0, sessions: 0 },
   };
@@ -1692,7 +1694,7 @@ export function StubMonitorPanel({
                           {inst.performanceMode ? '高速模式' : '全抓包'}
                         </td>
                         <td className="px-2 py-2.5 font-semibold text-brand">
-                          {inst.protocol === 'http_v3' || inst.protocol === 'http_gw' ? (
+                          {inst.protocol.startsWith('http_') ? (
                             <div className="space-y-0.5">
                               <div>{inst.activeTcpConnections ?? inst.activeSessions} TCP</div>
                               <div className="font-sans text-[10.5px] font-normal text-ink-3">
@@ -1860,10 +1862,10 @@ export function StubMonitorPanel({
                 <span className="font-mono text-[11px] text-ink-3 tabular-nums">
                   {(() => {
                     const hasHttpRows = activeSessionsList.some(
-                      (s) => s.protocol === 'http_v3' || s.protocol === 'http_gw'
+                      (s) => s.protocol.startsWith('http_')
                     );
                     const totalTcp = activeSessionsList.reduce(
-                      (acc, s) => acc + (s.tcpConnections ?? (s.protocol === 'http_v3' || s.protocol === 'http_gw' ? 0 : 1)),
+                      (acc, s) => acc + (s.tcpConnections ?? (s.protocol.startsWith('http_') ? 0 : 1)),
                       0
                     );
                     return hasHttpRows
@@ -1901,7 +1903,7 @@ export function StubMonitorPanel({
                           </td>
                           <td className="px-2 py-2 text-ink">
                             <span>{s.account || '(未鉴权)'}</span>
-                            {(s.protocol === 'http_v3' || s.protocol === 'http_gw') && (
+                            {(s.protocol.startsWith('http_')) && (
                               <span className="ml-1.5 rounded bg-brand/12 px-1 py-0.5 text-[10px] font-medium text-brand">
                                 {s.tcpConnections ?? 0} TCP
                               </span>

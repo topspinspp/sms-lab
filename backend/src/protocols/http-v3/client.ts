@@ -1027,6 +1027,9 @@ export class HttpV3Client implements ISmsClient {
       return {
         sequenceId: seq,
         msgId: primaryMsgId,
+        receiptTargets: customerResults.map((r, i) => ({
+          id: String(r.smsId ?? '').trim(), phone: String(r.phoneNumber || phones[i] || ''),
+        })),
         result: resultNum,
         resultMessage: isOk ? 'SUCCESS' : rawMsg ? `${codeStr}: ${rawMsg}` : codeStr,
         latencyMs,

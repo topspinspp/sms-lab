@@ -292,6 +292,12 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(runId ? { targetQps, runId } : { targetQps }),
     }),
+  listReceipts: (params: URLSearchParams) =>
+    request<import('@sms-lab/shared').ReceiptPage>('/api/receipts?' + params.toString()),
+  associateReceipts: (runId: string, channelId: string, targets: { id: string; phone: string }[]) =>
+    request<{ registered: number; credited: number }>('/api/receipts/associate', {
+      method: 'POST', body: JSON.stringify({ runId, channelId, targets }),
+    }),
   listRuns: () => request<TestRunRecord[]>('/api/load-tests'),
   getRunDetail: (id: string) =>
     request<{ run: TestRunRecord; snapshots: MetricsSnapshot[] }>(

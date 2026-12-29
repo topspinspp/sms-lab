@@ -150,6 +150,8 @@ export function PacketInspectorPage({
               { id: 'sgip12', label: 'SGIP1.2' },
               { id: 'smgp3', label: 'SMGP3' },
               { id: 'smpp34', label: 'SMPP3.4' },
+              { id: 'http_plain', label: 'Plain' },
+              { id: 'http_techown', label: 'Techown' },
               { id: 'http_gw', label: 'HTTP' },
               { id: 'http_v3', label: 'HTTP V3' },
             ].map((item) => (

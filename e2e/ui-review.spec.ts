@@ -245,6 +245,12 @@ test('new channels start blank for every protocol and invalid saves focus the ri
     await expect(page.locator('#channel-account')).toHaveValue('');
     await expect(page.locator('#channel-password')).toHaveValue('');
     const n = payloads.length;
+    if (option === 'http_plain' || option === 'http_techown') {
+      await button(page, '保存通道').click();
+      await expect(page.locator('#channel-account')).toBeFocused();
+      expect(payloads.length).toBe(n);
+      continue;
+    }
     await button(page, '保存通道').click();
     await expect.poll(() => payloads.length).toBe(n + 1);
     await expect(button(page, '保存通道')).toBeEnabled();

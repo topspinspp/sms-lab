@@ -118,6 +118,8 @@ function authRejectedCode(protocol: ProtocolType, kind: 'bad_account' | 'bad_aut
     if (kind === 'bad_auth') return 0x0000000e; // ESME_RINVPASWD
     return 0x0000000d; // ESME_RBINDFAIL
   }
+  if (protocol === 'http_plain') return kind === 'bad_account' ? 101 : kind === 'bad_auth' ? 102 : 103;
+  if (protocol === 'http_techown') return kind === 'bad_account' ? 9107 : kind === 'bad_auth' ? 9101 : 9032;
   if (protocol === 'http_gw' || protocol === 'http_v3') {
     if (kind === 'max_conn') return 429;
     return 401;

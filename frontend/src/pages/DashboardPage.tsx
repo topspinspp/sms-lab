@@ -1040,7 +1040,7 @@ export function DashboardPage({
                   ) : (
                     liveMocks.map((m) => {
                       const tcp = m.activeTcpConnections ?? m.activeSessions ?? 0;
-                      const isHttp = m.protocol === 'http_v3' || m.protocol === 'http_gw';
+                      const isHttp = m.protocol.startsWith('http_');
                       return (
                         <tr
                           key={m.id ?? `${m.protocol}-${m.port}`}

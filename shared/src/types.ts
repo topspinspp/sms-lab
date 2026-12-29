@@ -1,4 +1,14 @@
-export type ProtocolType = 'cmpp2' | 'cmpp3' | 'sgip12' | 'smgp3' | 'smpp34' | 'http_gw' | 'http_v3';
+export type ProtocolType = 'cmpp2' | 'cmpp3' | 'sgip12' | 'smgp3' | 'smpp34' | 'http_gw' | 'http_v3' | 'http_plain' | 'http_techown';
+
+export type SmsHttpProtocol = 'http_plain' | 'http_techown';
+export function isSmsHttp(protocol?: string): protocol is SmsHttpProtocol {
+  return protocol === 'http_plain' || protocol === 'http_techown';
+}
+
+export const SMS_HTTP = {
+  http_plain: { label: 'Plain', path: '/plain/SmsMt.php', port: 8090, callback: '/plain/callback' },
+  http_techown: { label: 'Techown', path: '/techown/mt.php', port: 8091, callback: '/techown/callback' },
+} as const;
 
 export type HttpV3SendMode = 'personality' | 'template';
 export type HttpV3SignFormat = 'hex' | 'hex_upper' | 'base64';
@@ -67,7 +77,8 @@ export interface ChannelConfig {
   httpCallbackUrl?: string; // Optional HTTP GW / V3 delivery report callback URL
   httpMoCallbackUrl?: string; // Optional HTTP V3 MO uplink callback URL
   httpCallbackHost?: string; // Optional HTTP V3 local callback listener bind host (default 127.0.0.1)
-  httpCallbackPort?: number; // Optional HTTP V3 local callback listener port (0 = ephemeral)
+  httpCallbackPort?: number; // V3: 0 = ephemeral. Plain / Techown: 0 = poll, positive = push listener.
+  httpTechownMoHex?: boolean; // Pull only. Techown push with dc=8 always uses UTF-16BE hex.
   httpV3SendMode?: HttpV3SendMode; // HTTP V3 mode: 'personality' (/sendPersonality) or 'template' (/send)
   httpV3TemplateCode?: string; // HTTP V3 templateCode when sendMode='template'
   httpV3SignName?: string; // HTTP V3 optional signName
@@ -333,6 +344,9 @@ export interface MetricsSnapshot {
   totalPduSuccess: number;
   totalPduFailed: number;
   totalSubmitTimeout: number;
+  /** Unique reports first accounted for after this run ended. */
+  lateReports?: number;
+  lastReceiptAt?: string;
   totalReportsReceived: number;
   totalReportsUnique?: number; // Deduplicated received reports by smsId
   totalReportsDuplicate?: number; // Duplicate callback pushes by smsId
@@ -359,6 +373,31 @@ export interface MetricsSnapshot {
     lastCheckedAt?: string;
     lastError?: string;
   };
+}
+
+export interface ReceiptItem {
+  receiptId: number;
+  channelId: string;
+  protocol: ProtocolType;
+  messageId: string;
+  phone: string;
+  status: string;
+  delivered: number;
+  runId: string | null;
+  late: number;
+  hits: number;
+  firstAt: string;
+  lastAt: string;
+  doneTime: string;
+  conflicts: number;
+}
+export interface ReceiptPage {
+  items: ReceiptItem[];
+  total: number;
+  unmatched: number;
+  duplicates: number;
+  late: number;
+  channels: string[];
 }
 
 export interface PacketField {
@@ -520,6 +559,11 @@ export interface MockGatewayConfig {
   sgipCallbackHost?: string;
   sgipCallbackPort?: number;
   sgipCallbackPoolSize?: number;
+  httpSmsPushMethod?: 'g' | 'p' | 'gp'; // Only p uses POST. Plain MO always uses GET.
+  httpPlainBatchSize?: number; // 0 = single DR. Positive values enable Lists POST.
+  httpPlainPushUser?: string;
+  httpPlainPushPassword?: string; // Independent simulated callback credential, never the MT password
+  httpPlainPushPasswordSet?: boolean; // read-only indicator
   httpReportCallbackUrl?: string; // Optional fixed delivery report callback URL for HTTP V3/GW external clients
   httpMoCallbackUrl?: string; // Optional fixed MO uplink callback URL for HTTP V3/GW external clients
   httpV3SignFormat?: HttpV3SignFormat; // HMAC-SHA1 digest format used on outbound callbacks (default 'hex')

@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import express, { type Router } from 'express';
 import { z } from 'zod';
-import { dispatchTarget, isHttpUrl, isPhoneNumber, parseCsvText } from '@sms-lab/shared';
+import { dispatchTarget, isSmsHttp, isHost, isHttpUrl, isHttpPushUrl, isPhoneNumber, parseCsvText } from '@sms-lab/shared';
 import type {
   LoadTestPlan,
   ProtocolType,
@@ -28,7 +28,7 @@ import {
   exportRunAsJson,
 } from './report-exporter.js';
 
-const ProtocolSchema = z.enum(['cmpp2', 'cmpp3', 'sgip12', 'smgp3', 'smpp34', 'http_gw', 'http_v3']);
+const ProtocolSchema = z.enum(['cmpp2', 'cmpp3', 'sgip12', 'smgp3', 'smpp34', 'http_gw', 'http_v3', 'http_plain', 'http_techown']);
 const HttpV3SendModeSchema = z.enum(['personality', 'template']);
 const HttpV3SignFormatSchema = z.enum(['hex', 'hex_upper', 'base64']);
 const HttpV3TimestampFormatSchema = z.enum(['ms13', 'dt14']);
@@ -58,6 +58,7 @@ const ChannelSchema = z.object({
   sgipCallbackHost: z.string().default('127.0.0.1'),
   sgipCallbackPort: z.number().int().min(0).max(65535).default(8802),
   smppSystemType: z.string().max(16).optional(),
+  httpTechownMoHex: z.boolean().optional(),
   httpSendPath: z.string().max(200).optional(),
   httpCallbackUrl: z.string().max(500).optional(),
   httpMoCallbackUrl: z.string().max(500).optional(),
@@ -84,6 +85,17 @@ const ChannelSchema = z.object({
   autoPrefix86: z.boolean().default(false),
   extCode: z.string().max(20).default(''),
 }).superRefine((val, ctx) => {
+  if (isSmsHttp(val.protocol)) {
+    const invalid = (field: string, message: string) =>
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: [field], message });
+    if (!isHost(val.host)) invalid('host', '请填写 IP 或域名');
+    if (val.httpCallbackHost && !isHost(val.httpCallbackHost)) invalid('httpCallbackHost', '回调主机格式错误');
+    if (val.httpSendPath && !/^\/(?!\/)[\w./-]+$/.test(val.httpSendPath)) invalid('httpSendPath', '请填写以 / 开头的接口路径');
+    for (const [field, value, limit] of [['account', val.account, 32], ['password', val.password, 64]] as const) {
+      if (Buffer.byteLength(value.trim()) < 2 || Buffer.byteLength(value) > limit) invalid(field, field + ' 长度需为 2 到 ' + limit + ' 字节');
+    }
+    if (val.protocol === 'http_plain' && Buffer.byteLength(val.serviceId) > 32) invalid('serviceId', '产品编号最多 32 字节');
+  }
   if (val.protocol !== 'http_v3' && val.connections > 200) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
@@ -782,6 +794,38 @@ export function createApiRouter(deps: {
   });
 
   // Historical Test Runs & Export
+  router.get('/receipts', (req, res) => {
+    const params = z.object({
+      channelId: z.string().max(128).optional(), protocol: ProtocolSchema.optional(),
+      messageId: z.string().max(256).optional(), phone: z.string().max(32).optional(),
+      runId: z.string().max(128).optional(), status: z.string().max(64).optional(),
+      state: z.enum(['unmatched','matched','late','duplicate','failed','conflict']).optional(),
+      limit: z.coerce.number().int().min(1).max(200).default(30),
+      offset: z.coerce.number().int().min(0).max(100000000).default(0),
+    }).safeParse(req.query);
+    if (!params.success) return res.status(400).json({ error: '回执筛选条件或分页参数不正确' });
+    res.json(deps.db.receipts.list(params.data));
+  });
+
+  router.post('/receipts/associate', (req, res) => {
+    const parsed = z.object({
+      runId: z.string().min(1).max(128), channelId: z.string().min(1).max(128),
+      targets: z.array(z.object({
+        id: z.string().trim().min(1).max(256).regex(/^[^,\s]+$/),
+        phone: z.string().trim().refine(isPhoneNumber),
+      })).min(1).max(30000),
+    }).safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: '请核对任务、通道及消息 ID 和号码清单（每次最多 30000 条）' });
+    const { runId, channelId, targets } = parsed.data;
+    try {
+      const result = deps.db.receipts.importTargets(runId, channelId, targets);
+      recordAudit(req, 'receipts.associate', runId, { channelId, ...result });
+      res.json(result);
+    } catch (err) {
+      res.status(409).json({ error: err instanceof Error ? err.message : '关联失败' });
+    }
+  });
+
   router.get('/load-tests', (_req, res) => {
     res.json(deps.db.listTestRuns(50));
   });
@@ -882,7 +926,17 @@ export function createApiRouter(deps: {
     'report_drop',
   ]);
 
-  const StubInstancePatchSchema = z.object({
+  const pushUrl = z.string().max(500).refine(v => !v || isHttpPushUrl(v),
+    '请填写可达的推送地址，不能使用 0.0.0.0 或 :: 作为目标地址').optional();
+  const smsPushFields = {
+    httpSmsPushMethod: z.enum(['g', 'p', 'gp']).optional(),
+    httpPlainBatchSize: z.number().int().min(0).max(1000).optional(),
+    httpPlainPushUser: z.string().max(128).optional(),
+    httpPlainPushPassword: z.string().max(128).optional(),
+  };
+  const isTechownScope = (scope: string) => scope === 'http_techown' ||
+    deps.mockManager.getStatuses().some(m => m.id === scope && m.protocol === 'http_techown');
+  const stubInstancePatchSchema = (scope: string) => z.object({
     name: z.string().min(1).optional(),
     host: z.string().min(1).optional(),
     port: z.number().int().min(1).max(65535).optional(),
@@ -894,7 +948,9 @@ export function createApiRouter(deps: {
     slowResponseRate: z.number().min(0).max(1).optional(),
     slowResponseDelayMs: z.number().int().min(0).max(15000).optional(),
     submitFailRate: z.number().min(0).max(1).optional(),
-    submitErrorCode: z.number().int().min(0).max(255).optional(),
+    submitErrorCode: z.number().int().min(0).max(9999).refine(
+      code => code <= 255 || isTechownScope(scope)
+    ).optional(),
     reportDelayMs: z.number().int().min(0).max(30000).optional(),
     reportFailRate: z.number().min(0).max(1).optional(),
     reportErrorStat: z.string().max(7).optional(),
@@ -902,8 +958,9 @@ export function createApiRouter(deps: {
     sgipCallbackHost: z.string().optional(),
     sgipCallbackPort: z.number().int().min(0).max(65535).optional(),
     sgipCallbackPoolSize: z.number().int().min(1).max(16).optional(),
-    httpReportCallbackUrl: z.string().max(500).optional(),
-    httpMoCallbackUrl: z.string().max(500).optional(),
+    ...smsPushFields,
+    httpReportCallbackUrl: pushUrl,
+    httpMoCallbackUrl: pushUrl,
     httpV3SignFormat: HttpV3SignFormatSchema.optional(),
     httpV3StrictTimestamp: z.boolean().optional(),
     maxWriteBufferBytes: z.number().int().min(0).max(134217728).optional(),
@@ -924,7 +981,7 @@ export function createApiRouter(deps: {
       res.status(400).json({ error: '不支持的协议' });
       return;
     }
-    const bodyParsed = StubInstancePatchSchema.safeParse(req.body);
+    const bodyParsed = stubInstancePatchSchema(parsed.data).safeParse(req.body);
     if (!bodyParsed.success) {
       res.status(400).json({ error: bodyParsed.error.flatten() });
       return;
@@ -958,7 +1015,7 @@ export function createApiRouter(deps: {
       slowResponseRate: z.number().min(0).max(1).default(0),
       slowResponseDelayMs: z.number().int().min(0).max(15000).default(0),
       submitFailRate: z.number().min(0).max(1).default(0),
-      submitErrorCode: z.number().int().min(0).max(255).optional(),
+      submitErrorCode: z.number().int().min(0).max(req.body?.protocol === 'http_techown' ? 9999 : 255).optional(),
       reportDelayMs: z.number().int().min(0).max(30000).default(60),
       reportFailRate: z.number().min(0).max(1).default(0),
       reportErrorStat: z.string().max(7).default('UNDELIV'),
@@ -966,8 +1023,9 @@ export function createApiRouter(deps: {
       sgipCallbackHost: z.string().optional(),
       sgipCallbackPort: z.number().int().min(0).max(65535).optional(),
       sgipCallbackPoolSize: z.number().int().min(1).max(16).optional(),
-      httpReportCallbackUrl: z.string().max(500).optional(),
-      httpMoCallbackUrl: z.string().max(500).optional(),
+      ...smsPushFields,
+      httpReportCallbackUrl: pushUrl,
+      httpMoCallbackUrl: pushUrl,
       httpV3SignFormat: HttpV3SignFormatSchema.optional(),
       httpV3StrictTimestamp: z.boolean().optional(),
       maxWriteBufferBytes: z.number().int().min(0).max(134217728).optional(),
@@ -995,7 +1053,7 @@ export function createApiRouter(deps: {
   });
 
   router.put('/stub/instances/:id', async (req, res) => {
-    const parsed = StubInstancePatchSchema.safeParse(req.body);
+    const parsed = stubInstancePatchSchema(req.params.id).safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.flatten() });
       return;
@@ -1913,7 +1971,7 @@ export function createApiRouter(deps: {
     contentKeyword: safePatternField(200),
     accountPattern: safePatternField(120),
     submitAction: z.enum(['accept', 'reject', 'timeout']).default('accept'),
-    submitErrorCode: z.number().int().min(0).max(255).optional(),
+    submitErrorCode: z.number().int().min(0).max(9999).optional(),
     submitDelayMs: z.number().int().min(0).max(10000).optional(),
     submitDelayJitterMs: z.number().int().min(0).max(5000).optional(),
     reportAction: z.enum(['deliver', 'fail', 'drop']).default('deliver'),
@@ -1922,6 +1980,8 @@ export function createApiRouter(deps: {
     reportDelayMs: z.number().int().min(0).max(30000).optional(),
     reportDelayJitterMs: z.number().int().min(0).max(5000).optional(),
     description: z.string().max(200).optional(),
+  }).refine(r => (r.submitErrorCode ?? 0) <= 255 || isTechownScope(r.instanceId), {
+    path: ['submitErrorCode'], message: '四位提交错误码仅适用于 Techown 挡板',
   });
 
   router.get('/stub/rules', (_req, res) => {
