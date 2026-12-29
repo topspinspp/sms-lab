@@ -449,8 +449,8 @@ export function PerformanceAnalysisPanel({
                   {failureBreakdown.reportFailed}
                 </div>
                 <div className="text-[11px] text-ink-3 tabular-nums">
-                  {snapshot.totalReportsReceived > 0
-                    ? `${((failureBreakdown.reportFailed / snapshot.totalReportsReceived) * 100).toFixed(2)}%`
+                  {(snapshot.totalReportsUnique ?? snapshot.totalReportsReceived) > 0
+                    ? `${((failureBreakdown.reportFailed / (snapshot.totalReportsUnique ?? snapshot.totalReportsReceived)) * 100).toFixed(2)}%`
                     : '0.00%'}
                 </div>
               </div>
@@ -737,6 +737,7 @@ export function PerformanceAnalysisPanel({
             <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-xs text-ink-2 tabular-nums">
               <span>号码返回率 <strong className="text-ink">{snapshot.phoneReturnRate ?? 100}%</strong></span>
               <span>回执回收率 <strong className="text-ink">{snapshot.reportRecoveryRate ?? 100}%</strong></span>
+              <span>冲突 {snapshot.totalReportConflicts ?? 0} · 修正 {snapshot.totalReportCorrections ?? 0}</span>
               <span>重复推送率 <strong className="text-ink">{snapshot.duplicateReportRate ?? 0}%</strong></span>
               <span>总计费 <strong className="text-ink">{(snapshot.totalBilledCost ?? 0).toLocaleString()}</strong> 条</span>
             </div>

@@ -50,7 +50,11 @@ export type PacketCaptureMode = 'all' | 'sample' | 'off';
 
 export type TestRunStatus = 'running' | 'draining' | 'completed' | 'stopped' | 'failed';
 
+export type ReceiptPolicy = 'latest' | 'first' | 'success' | 'manual';
+
 export interface ChannelConfig {
+  receiptPolicy?: ReceiptPolicy;
+  receiptTimeOrder?: boolean;
   id: string;
   name: string;
   protocol: ProtocolType;
@@ -293,6 +297,8 @@ export interface CategoryMetrics {
   reportsDelivered: number;
   reportsFailed: number;
   reportsDuplicate: number;
+  reportConflicts?: number;
+  reportCorrections?: number;
   reportRecoveryRate: number; // unique reports / returned smsIds (%)
   deliveryRate: number; // DELIVRD / returned smsIds (%)
   duplicateRate: number; // duplicate / total received (%)
@@ -349,7 +355,9 @@ export interface MetricsSnapshot {
   lastReceiptAt?: string;
   totalReportsReceived: number;
   totalReportsUnique?: number; // Deduplicated received reports by smsId
-  totalReportsDuplicate?: number; // Duplicate callback pushes by smsId
+  totalReportsDuplicate?: number; // Same status, same recipient
+  totalReportConflicts?: number;
+  totalReportCorrections?: number;
   duplicateReportRate?: number; // duplicate / totalReportsReceived * 100
   reportRecoveryRate?: number; // unique / totalReturnedSmsIds * 100
   totalReportsDelivered: number;
@@ -375,7 +383,28 @@ export interface MetricsSnapshot {
   };
 }
 
+export interface ReceiptChange {
+  eventId: number;
+  at: string;
+  previousStatus: string | null;
+  previousDelivered: number | null;
+  status: string;
+  delivered: number;
+  doneTime: string;
+  policy: ReceiptPolicy | null;
+  action: 'initial' | 'duplicate' | 'applied' | 'older' | 'kept' | 'pending' | 'superseded' | 'approved' | 'rejected';
+  decidedAt: string | null;
+}
+export interface ReceiptHistory {
+  items: ReceiptChange[];
+  total: number;
+}
+
 export interface ReceiptItem {
+  corrections: number;
+  pendingId: number | null;
+  pendingStatus: string | null;
+  pendingDelivered: number | null;
   receiptId: number;
   channelId: string;
   protocol: ProtocolType;
@@ -396,6 +425,9 @@ export interface ReceiptPage {
   total: number;
   unmatched: number;
   duplicates: number;
+  conflicts: number;
+  corrections: number;
+  pending: number;
   late: number;
   channels: string[];
 }

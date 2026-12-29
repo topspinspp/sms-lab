@@ -445,6 +445,8 @@ export class SmsLabDatabase {
   private mapChannelRow(row: Record<string, unknown>): ChannelConfig {
     let extra: {
       smppSystemType?: string;
+      receiptPolicy?: ChannelConfig['receiptPolicy'];
+      receiptTimeOrder?: boolean;
       httpTechownMoHex?: boolean;
       httpSendPath?: string;
       httpCallbackUrl?: string;
@@ -495,6 +497,8 @@ export class SmsLabDatabase {
       autoPrefix86: Number(row.auto_prefix_86) === 1,
       extCode: String(row.ext_code ?? ''),
       smppSystemType: extra.smppSystemType || undefined,
+      receiptPolicy: extra.receiptPolicy ?? 'latest',
+      receiptTimeOrder: extra.receiptTimeOrder ?? true,
       httpTechownMoHex: extra.httpTechownMoHex === true || undefined,
       httpSendPath: extra.httpSendPath || undefined,
       httpCallbackUrl: extra.httpCallbackUrl || undefined,
@@ -596,6 +600,8 @@ export class SmsLabDatabase {
         ch.extCode ?? '',
         JSON.stringify({
           smppSystemType: ch.smppSystemType || undefined,
+          receiptPolicy: ch.receiptPolicy ?? 'latest',
+          receiptTimeOrder: ch.receiptTimeOrder ?? true,
           httpTechownMoHex: ch.httpTechownMoHex || undefined,
           httpSendPath: ch.httpSendPath || undefined,
           httpCallbackUrl: ch.httpCallbackUrl || undefined,

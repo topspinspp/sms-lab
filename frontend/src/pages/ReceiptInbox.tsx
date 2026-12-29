@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import type { ReceiptPage, TestRunRecord } from '@sms-lab/shared';
+import type { ReceiptPage, ReceiptItem, ReceiptHistory, TestRunRecord } from '@sms-lab/shared';
 import { api } from '../api/client.ts';
 import { useConfirmAction } from '../components/ConfirmAction.tsx';
 import { useToast } from '../components/Toast.tsx';
@@ -8,8 +8,49 @@ const input = 'block mt-1 h-9 w-full min-w-0 rounded-md border border-line-stron
 const button = 'rounded-md border border-line-strong px-3 py-2 font-medium hover:bg-well disabled:opacity-50';
 const empty = { state: '', channelId: '', runId: '', phone: '', messageId: '', status: '' };
 const states = [['','全部'],['unmatched','未匹配'],['matched','已匹配'],['late','迟到补记'],
-  ['duplicate','重复推送'],['conflict','状态冲突'],['failed','送达失败']];
+  ['pending','待确认'],['corrected','已修正'],['duplicate','重复推送'],['conflict','状态冲突'],['failed','送达失败']];
 const size = 30;
+
+const actions = {
+  initial: '首次接收', duplicate: '重复推送', applied: '已自动修正', older: '较早报告，已忽略',
+  kept: '按策略保留', pending: '待确认', superseded: '候选已失效', approved: '已确认覆盖', rejected: '已确认保留',
+};
+const policies = { latest: '最新状态', first: '首次状态', success: '成功优先', manual: '手动确认' };
+const outcome = (status: string, delivered: number) => status + (delivered ? '（送达）' : '（失败）');
+
+function History({ row }: { row: ReceiptItem }) {
+  const [offset, setOffset] = useState(0);
+  const [data, setData] = useState<ReceiptHistory>();
+  const [failed, setFailed] = useState(false);
+  const [retry, setRetry] = useState(0);
+  useEffect(() => {
+    let ignore = false;
+    setFailed(false);
+    setData(undefined);
+    api.receiptHistory(row.receiptId, offset).then(result => {
+      if (!ignore) setData(result);
+    }).catch(() => { if (!ignore) setFailed(true); });
+    return () => { ignore = true; };
+  }, [row.receiptId, row.hits, row.pendingId, offset, retry]);
+  if (failed) return <button className={button} onClick={() => setRetry(x => x + 1)}>加载轨迹失败，重试</button>;
+  if (!data) return <div>加载回执轨迹中…</div>;
+  return <section className="min-w-0 rounded-md bg-well px-3 py-2 md:col-span-4" aria-label="回执变更轨迹">
+    {data.total < row.hits && <p>升级前的部分重推只保留了统计次数。</p>}
+    <ol className="divide-y divide-line">{data.items.map(item =>
+      <li key={item.eventId} className="grid gap-1 py-2 sm:grid-cols-2 lg:grid-cols-3">
+        <div>{new Date(item.at).toLocaleString()}<div className="text-ink-3">报告时间 {item.doneTime || '未提供'}</div></div>
+        <div>{item.previousStatus != null && outcome(item.previousStatus, item.previousDelivered!) + ' → '}
+          {outcome(item.status,item.delivered)}</div>
+        <div><strong>{actions[item.action]}</strong>{item.policy && ' · ' + policies[item.policy]}
+          {item.decidedAt && <div>{new Date(item.decidedAt).toLocaleString()}</div>}</div>
+      </li>)}</ol>
+    {data.total > 20 && <div className="flex flex-wrap items-center gap-2 pt-2">
+      <button className={button} disabled={!offset} onClick={() => setOffset(offset-20)}>更新的记录</button>
+      <span>共 {data.total} 条</span>
+      <button className={button} disabled={offset+20 >= data.total} onClick={() => setOffset(offset+20)}>更早的记录</button>
+    </div>}
+  </section>;
+}
 
 export function ReceiptInbox({ runs, initialRun, reload, openRun }: {
   runs: TestRunRecord[]; initialRun: string; reload: () => Promise<void>; openRun: (id: string) => void;
@@ -19,6 +60,7 @@ export function ReceiptInbox({ runs, initialRun, reload, openRun }: {
   const [page, setPage] = useState<ReceiptPage>();
   const [error, setError] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [expanded, setExpanded] = useState<number>();
   const [auto, setAuto] = useState(false);
   const [version, setVersion] = useState(0);
   const [importRun, setImportRun] = useState(initialRun);
@@ -51,6 +93,26 @@ export function ReceiptInbox({ runs, initialRun, reload, openRun }: {
     void request();
     return () => { cancelled = true; clearTimeout(timer); };
   }, [query, version, auto]);
+
+  function review(row: ReceiptItem, approve: boolean) {
+    const eventId = row.pendingId;
+    if (!eventId || row.pendingStatus == null) return;
+    const current = outcome(row.status, row.delivered);
+    const next = outcome(row.pendingStatus,row.pendingDelivered!);
+    confirm({
+      title: approve ? '确认覆盖回执状态' : '确认保留当前状态',
+      detail: `${row.channelId} · ${row.messageId} · ${row.phone}。当前 ${current}，候选 ${next}。` +
+        (approve ? '确认后同步修正关联报告，不会增加计费。' : '此候选将被拒绝，处理记录会保留。'),
+      accept: approve ? '确认覆盖' : '确认保留',
+      run: async () => {
+        try {
+          const result = await api.resolveReceipt(row.receiptId,eventId,approve);
+          pushToast('success', '已处理，当前回执状态为 ' + result.status);
+          await reload();
+        } finally { refresh(); }
+      },
+    });
+  }
 
   function associate() {
     if (!selected || !channel || !source.trim()) return pushToast('error', '请选择任务、通道并填写提交清单');
@@ -111,6 +173,7 @@ export function ReceiptInbox({ runs, initialRun, reload, openRun }: {
       <div className="flex flex-wrap gap-x-6 gap-y-2 rounded-md bg-well p-3 tabular-nums">
         <strong className="text-ink">筛选结果 {page.total} 条唯一回执</strong>
         <span>未匹配 {page.unmatched}</span><span>迟到补记 {page.late}</span><span>重复推送 {page.duplicates} 次</span>
+        <span>冲突 {page.conflicts} 次</span><span>已修正 {page.corrections} 次</span><span>待确认 {page.pending} 条</span>
       </div>
       {!page.items.length ? <p className="py-6 text-center">没有符合条件的回执</p> :
         <div className="divide-y divide-line">{page.items.map(r => <article
@@ -121,10 +184,22 @@ export function ReceiptInbox({ runs, initialRun, reload, openRun }: {
           <div><code className="select-all text-ink">{r.messageId}</code>
             <div>{r.runId ? <button className="break-all text-left text-brand hover:underline" onClick={() => openRun(r.runId!)}>
               {r.late ? '迟到补记' : '已匹配'} · {r.runId}</button> : <span className="text-warn">未匹配</span>}</div></div>
-          <div>收到 {r.hits} 次 · 重复 {r.hits - 1} 次
-            {!!r.conflicts && <div className="text-warn">冲突 {r.conflicts} 次，按首条统计</div>}
+          <div>收到 {r.hits} 次 · 重复 {r.hits - 1 - r.conflicts} 次
+            {!!r.conflicts && <div className="text-warn">冲突 {r.conflicts} 次 · 修正 {r.corrections} 次</div>}
             {r.doneTime && <div>报告时间 {r.doneTime}</div>}</div>
           <div>首次 {new Date(r.firstAt).toLocaleString()}<div>最近 {new Date(r.lastAt).toLocaleString()}</div></div>
+          <div className="flex flex-wrap items-center gap-2 md:col-span-4">
+            <button className="text-brand" aria-expanded={expanded === r.receiptId}
+              onClick={() => setExpanded(expanded === r.receiptId ? undefined : r.receiptId)}>
+              {expanded === r.receiptId ? '收起轨迹' : '查看轨迹'}
+            </button>
+            {r.pendingId != null && <>
+              <span className="text-warn">待确认 {outcome(r.pendingStatus!,r.pendingDelivered!)}</span>
+              <button className={button} disabled={busy} onClick={() => review(r,true)}>采用新状态</button>
+              <button className={button} disabled={busy} onClick={() => review(r,false)}>保留当前状态</button>
+            </>}
+          </div>
+          {expanded === r.receiptId && <History row={r} />}
         </article>)}</div>}
       <div className="flex flex-wrap items-center justify-end gap-3">
         <button className={button} disabled={!query.offset || busy} onClick={() => setQuery({ ...query, offset: query.offset-size })}>上一页</button>

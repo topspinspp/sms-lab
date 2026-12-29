@@ -294,6 +294,12 @@ export const api = {
     }),
   listReceipts: (params: URLSearchParams) =>
     request<import('@sms-lab/shared').ReceiptPage>('/api/receipts?' + params.toString()),
+  receiptHistory: (id: number, offset: number) =>
+    request<import('@sms-lab/shared').ReceiptHistory>(`/api/receipts/${id}/history?offset=${offset}&limit=20`),
+  resolveReceipt: (id: number, eventId: number, approve: boolean) =>
+    request<{ status: string }>(`/api/receipts/${id}/resolve`, {
+      method: 'POST', body: JSON.stringify({ eventId, approve }),
+    }),
   associateReceipts: (runId: string, channelId: string, targets: { id: string; phone: string }[]) =>
     request<{ registered: number; credited: number }>('/api/receipts/associate', {
       method: 'POST', body: JSON.stringify({ runId, channelId, targets }),

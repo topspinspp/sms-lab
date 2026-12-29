@@ -478,19 +478,28 @@ describe('Plain and Techown HTTP submit, push and pull', () => {
       assert.deepEqual([summary.totalReportsReceived, summary.totalReportsUnique, summary.totalReportsDuplicate,
         summary.totalReportsDelivered, summary.totalReportsFailed, summary.pendingReports, summary.totalBilledCost,
         summary.lateReports, summary.reportRecoveryRate, summary.duplicateReportRate, summary.reportDeliveryRate],
-        [4,2,2,1,1,0,2,2,100,50,50]);
+        [4,2,1,0,2,0,2,2,100,25,0]);
+      assert.equal(summary.totalReportCorrections, 1);
+      assert.equal(summary.totalReportConflicts, 1);
+      assert.equal(summary.errorCodes['http_plain:RPT_UNDELIV'], 2);
       assert.equal(summary.channelMetrics[0].reportsReceived, 2);
       const exportUrl = api + '/load-tests/' + id + '/export?format=';
       const csv = await (await fetch(exportUrl + 'csv')).text();
       assert.match(csv, /唯一回执,重复推送,待回收,迟到补记/);
-      assert.match(csv, /,2,2,0,2,\d{4}-/);
+      assert.match(csv, /,2,1,0,2,\d{4}-/);
       assert.match(await (await fetch(exportUrl + 'html')).text(), /迟到补记 2/);
       assert.equal(JSON.stringify(after.snapshots), originals);
       const matches = await (await fetch(api + '/receipts?state=late&runId=' + id + '&limit=1')).json();
-      assert.deepEqual([matches.total, matches.duplicates, matches.items.length], [2,2,1]);
+      assert.deepEqual([matches.total, matches.duplicates, matches.items.length], [2,1,1]);
       const conflicts = await (await fetch(api + '/receipts?state=conflict&runId=' + id)).json();
       assert.equal(conflicts.items[0].hits, 3);
-      assert.equal(conflicts.items[0].status, 'DELIVRD');
+      assert.equal(conflicts.items[0].status, 'UNDELIV');
+      assert.match(csv, /状态冲突,状态修正/);
+      assert.match(csv, /http_plain:RPT_UNDELIV,2/);
+      assert.match(await (await fetch(exportUrl + 'html')).text(), /修正 1/);
+      const history = await (await fetch(api + '/receipts/' + conflicts.items[0].receiptId + '/history')).json();
+      assert.deepEqual(history.items.map((x: {action: string}) => x.action), ['applied','duplicate','initial']);
+      assert.ok(!JSON.stringify(history).includes(a.phone));
       assert.equal((await fetch(api + '/receipts?limit=0')).status, 400);
       assert.equal((await post(api + '/receipts/associate', { runId: id, channelId: protocol,
         targets: [{ id: a.id, phone: a.phone }] })).status, 409);

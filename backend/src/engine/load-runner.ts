@@ -190,6 +190,7 @@ class SingleLoadRunner {
   }
 
   private attachProbeStats(snap: MetricsSnapshot): MetricsSnapshot {
+    this.deps.db.receipts.reconcile(snap);
     if (this.probeStats) {
       snap.probeStats = { ...this.probeStats };
     }

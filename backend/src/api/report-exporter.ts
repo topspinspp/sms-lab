@@ -57,7 +57,7 @@ export function exportRunAsCsv(detail: RunDetailExport): string {
     const failRate = Number((100 - s.submitSuccessRate).toFixed(2));
     lines.push('');
     lines.push(
-      '总逻辑短信,总PDU/HTTP提交,折合短信总条数,提交成功,提交失败,提交超时,提交成功率(%),提交失败率(%),平均请求TPS,峰值请求TPS,平均折合短信TPS,峰值折合短信TPS,回执接收,回执送达,回执失败,回执送达率(%),Submit_Min(ms),Submit_Avg(ms),Submit_P50(ms),Submit_P75(ms),Submit_P90(ms),Submit_P95(ms),Submit_P99(ms),Submit_Max(ms),Submit_StdDev(ms),回执平均耗时(ms),回执P95(ms),回执P99(ms),唯一回执,重复推送,待回收,迟到补记,最后补记或重推时间'
+      '总逻辑短信,总PDU/HTTP提交,折合短信总条数,提交成功,提交失败,提交超时,提交成功率(%),提交失败率(%),平均请求TPS,峰值请求TPS,平均折合短信TPS,峰值折合短信TPS,回执接收,回执送达,回执失败,回执送达率(%),Submit_Min(ms),Submit_Avg(ms),Submit_P50(ms),Submit_P75(ms),Submit_P90(ms),Submit_P95(ms),Submit_P99(ms),Submit_Max(ms),Submit_StdDev(ms),回执平均耗时(ms),回执P95(ms),回执P99(ms),唯一回执,重复推送,待回收,迟到补记,最后补记或重推时间,状态冲突,状态修正,计费条数'
     );
     lines.push(
       [
@@ -94,10 +94,20 @@ export function exportRunAsCsv(detail: RunDetailExport): string {
         s.pendingReports,
         s.lateReports ?? 0,
         s.lastReceiptAt ?? '',
+        s.totalReportConflicts ?? 0, s.totalReportCorrections ?? 0, s.totalBilledCost ?? 0,
       ]
         .map(escapeCsv)
         .join(',')
     );
+
+    lines.push('', '=== 分通道回执 ===', '通道,唯一回执,送达,失败');
+    for (const ch of s.channelMetrics ?? []) {
+      lines.push([ch.channelName,ch.reportsReceived,ch.reportsDelivered,ch.reportsFailed].map(escapeCsv).join(','));
+    }
+    lines.push('', '=== 当前错误码分布 ===', '错误码,次数');
+    for (const [code,n] of Object.entries(s.errorCodes ?? {})) {
+      lines.push([code,n].map(escapeCsv).join(','));
+    }
 
     const appendBucketsCsv = (title: string, buckets?: LatencyBucket[]) => {
       if (!buckets || buckets.length === 0) return;
@@ -117,7 +127,7 @@ export function exportRunAsCsv(detail: RunDetailExport): string {
       lines.push('');
       lines.push('=== 分业务类型指标对比 ===');
       lines.push(
-        '消息类型,提交请求数,成功请求数,接口成功率(%),提交号码数,返回smsId数,号码返回率(%),Submit均耗(ms),Submit_P95(ms),Submit_P99(ms),去重回执数,回执回收率(%),状态率DELIVRD(%),10s到达率(%),30s到达率(%),重复推送率(%),计费条数(cost)'
+        '消息类型,提交请求数,成功请求数,接口成功率(%),提交号码数,返回smsId数,号码返回率(%),Submit均耗(ms),Submit_P95(ms),Submit_P99(ms),去重回执数,回执回收率(%),状态率DELIVRD(%),10s到达率(%),30s到达率(%),重复推送率(%),计费条数(cost),状态冲突,状态修正'
       );
       for (const cm of s.categoryMetrics) {
         lines.push(
@@ -138,7 +148,7 @@ export function exportRunAsCsv(detail: RunDetailExport): string {
             cm.within10sRate,
             cm.within30sRate,
             cm.duplicateRate,
-            cm.billedCost,
+            cm.billedCost, cm.reportConflicts ?? 0, cm.reportCorrections ?? 0,
           ]
             .map(escapeCsv)
             .join(',')
@@ -326,7 +336,7 @@ export function exportRunAsHtml(detail: RunDetailExport): string {
       <div class="card"><div class="label">平均 / 峰值速率 (请求/s${hasBatchedSms ? ' · 折合短信/s' : ''})</div><div class="val">${avgPduTps} / ${peakPduTps}</div><div class="label" style="margin-top:6px">${hasBatchedSms ? `折合短信 ${avgSmsTps} / ${peakSmsTps} 条/s · 共 ${totalSmsCount} 条` : `总提交 ${s?.totalPduSent ?? 0} PDU · 逻辑 ${s?.totalLogicalSent ?? 0} 条`}</div></div>
       <div class="card"><div class="label">提交成功率 / 失败率</div><div class="val" style="color:${failRate > 0 ? '#fbbf24' : '#34d399'}">${s?.submitSuccessRate ?? 100}% / ${failRate}%</div><div class="label" style="margin-top:6px">成功 ${s?.totalPduSuccess ?? 0} · 失败 ${s?.totalPduFailed ?? 0} · 超时 ${s?.totalSubmitTimeout ?? 0}</div></div>
       <div class="card"><div class="label">Submit 延迟 (P50 / P95 / P99)</div><div class="val" style="color:#fbbf24">${s?.submitLatency.p50 ?? 0} / ${s?.submitLatency.p95 ?? 0} / ${s?.submitLatency.p99 ?? 0} ms</div><div class="label" style="margin-top:6px">Min ${s?.submitLatency.min ?? 0} · Avg ${s?.submitLatency.avg ?? 0} · Max ${s?.submitLatency.max ?? 0} ms</div></div>
-      <div class="card"><div class="label">回执送达率 (${s?.totalReportsReceived ?? 0}条)</div><div class="val" style="color:#a78bfa">${s?.totalReportsReceived ? s.reportDeliveryRate + '%' : '—'}</div><div class="label" style="margin-top:6px">送达 ${s?.totalReportsDelivered ?? 0} · 异常 ${s?.totalReportsFailed ?? 0} · 唯一 ${s?.totalReportsUnique ?? s?.totalReportsReceived ?? 0} · 重复 ${s?.totalReportsDuplicate ?? 0} · 待回收 ${s?.pendingReports ?? 0} · 迟到补记 ${s?.lateReports ?? 0} · 运行期均耗 ${s?.reportLatency.avg ?? 0}ms</div></div>
+      <div class="card"><div class="label">回执送达率 (${s?.totalReportsReceived ?? 0}条)</div><div class="val" style="color:#a78bfa">${s?.totalReportsReceived ? s.reportDeliveryRate + '%' : '—'}</div><div class="label" style="margin-top:6px">送达 ${s?.totalReportsDelivered ?? 0} · 异常 ${s?.totalReportsFailed ?? 0} · 唯一 ${s?.totalReportsUnique ?? s?.totalReportsReceived ?? 0} · 重复 ${s?.totalReportsDuplicate ?? 0} · 冲突 ${s?.totalReportConflicts ?? 0} · 修正 ${s?.totalReportCorrections ?? 0} · 计费 ${s?.totalBilledCost ?? 0} · 待回收 ${s?.pendingReports ?? 0} · 迟到补记 ${s?.lateReports ?? 0} · 运行期均耗 ${s?.reportLatency.avg ?? 0}ms</div></div>
     </div>
 
     <div class="section">
@@ -342,12 +352,12 @@ export function exportRunAsHtml(detail: RunDetailExport): string {
         ? `<div class="section">
       <h2>分业务类型指标对比（批量 / 动参通知 / 验证码）</h2>
       <table>
-        <thead><tr><th>类型</th><th>请求数</th><th>下发smsId</th><th>号码返回率</th><th>接口成功率</th><th>Submit Avg/P95/P99</th><th>状态率</th><th>10s / 30s到达率</th><th>重推率</th><th>计费cost</th></tr></thead>
+        <thead><tr><th>类型</th><th>请求数</th><th>下发smsId</th><th>号码返回率</th><th>接口成功率</th><th>Submit Avg/P95/P99</th><th>状态率</th><th>10s / 30s到达率</th><th>重复率</th><th>冲突 / 修正</th><th>计费cost</th></tr></thead>
         <tbody>
           ${s.categoryMetrics
             .map(
               (c) =>
-                `<tr><td>${escapeHtml(c.category)}</td><td>${c.requestsSent}</td><td>${c.returnedSmsIds}</td><td>${c.phoneReturnRate}%</td><td>${c.submitSuccessRate}%</td><td>${c.submitAvgMs} / ${c.submitP95Ms} / ${c.submitP99Ms} ms</td><td>${c.deliveryRate}%</td><td>${c.within10sRate}% / ${c.within30sRate}%</td><td>${c.duplicateRate}%</td><td>${c.billedCost}</td></tr>`
+                `<tr><td>${escapeHtml(c.category)}</td><td>${c.requestsSent}</td><td>${c.returnedSmsIds}</td><td>${c.phoneReturnRate}%</td><td>${c.submitSuccessRate}%</td><td>${c.submitAvgMs} / ${c.submitP95Ms} / ${c.submitP99Ms} ms</td><td>${c.deliveryRate}%</td><td>${c.within10sRate}% / ${c.within30sRate}%</td><td>${c.duplicateRate}%</td><td>${c.reportConflicts ?? 0} / ${c.reportCorrections ?? 0}</td><td>${c.billedCost}</td></tr>`
             )
             .join('')}
         </tbody>
@@ -378,12 +388,12 @@ export function exportRunAsHtml(detail: RunDetailExport): string {
     <div class="section">
       <h2>分通道统计</h2>
       <table>
-        <thead><tr><th>通道名称</th><th>协议</th><th>逻辑短信</th><th>PDU提交</th><th>成功</th><th>失败</th><th>回执数</th></tr></thead>
+        <thead><tr><th>通道名称</th><th>协议</th><th>逻辑短信</th><th>PDU提交</th><th>成功</th><th>失败</th><th>唯一回执</th><th>送达</th><th>回执失败</th></tr></thead>
         <tbody>
           ${(s?.channelMetrics ?? [])
             .map(
               (c) =>
-                `<tr><td>${escapeHtml(c.channelName)}</td><td>${escapeHtml(c.protocol.toUpperCase())}</td><td>${c.logicalSent}</td><td>${c.pduSent}</td><td>${c.pduSuccess}</td><td>${c.pduFailed}</td><td>${c.reportsReceived}</td></tr>`
+                `<tr><td>${escapeHtml(c.channelName)}</td><td>${escapeHtml(c.protocol.toUpperCase())}</td><td>${c.logicalSent}</td><td>${c.pduSent}</td><td>${c.pduSuccess}</td><td>${c.pduFailed}</td><td>${c.reportsReceived}</td><td>${c.reportsDelivered}</td><td>${c.reportsFailed}</td></tr>`
             )
             .join('')}
         </tbody>
@@ -399,7 +409,7 @@ export function exportRunAsHtml(detail: RunDetailExport): string {
       }
       ${
         errEntries.length === 0
-          ? '<p style="color:#34d399;margin:0">全程无错误码产生 (0 errors)</p>'
+          ? '<p style="color:#34d399;margin:0">当前无错误码 (0 errors)</p>'
           : `<table><thead><tr><th>错误码</th><th style="text-align:right">次数</th><th style="text-align:right">占失败比例</th></tr></thead><tbody>${errEntries
               .sort((a, b) => b[1] - a[1])
               .map(
@@ -412,7 +422,7 @@ export function exportRunAsHtml(detail: RunDetailExport): string {
     ${
       (run.failedSamples?.length ?? 0) > 0
         ? `<div class="section">
-      <h2>失败与异常回执样本明细 (${run.failedSamples!.length})</h2>
+      <h2>运行期失败与异常回执样本明细 (${run.failedSamples!.length})</h2>
       <table>
         <thead><tr><th>时间</th><th>协议</th><th>类型</th><th>错误码</th><th>号码 / MsgID</th><th>说明</th></tr></thead>
         <tbody>

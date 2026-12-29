@@ -58,6 +58,8 @@ const ChannelSchema = z.object({
   sgipCallbackHost: z.string().default('127.0.0.1'),
   sgipCallbackPort: z.number().int().min(0).max(65535).default(8802),
   smppSystemType: z.string().max(16).optional(),
+  receiptPolicy: z.enum(['latest','first','success','manual']).default('latest'),
+  receiptTimeOrder: z.boolean().default(true),
   httpTechownMoHex: z.boolean().optional(),
   httpSendPath: z.string().max(200).optional(),
   httpCallbackUrl: z.string().max(500).optional(),
@@ -365,6 +367,8 @@ export function createApiRouter(deps: {
       enabled: req.body?.enabled ?? existing.enabled ?? true,
       connections: req.body?.connections ?? existing.connections ?? 2,
       keepConnected: req.body?.keepConnected ?? existing.keepConnected ?? false,
+      receiptPolicy: req.body?.receiptPolicy === undefined ? existing.receiptPolicy : req.body.receiptPolicy,
+      receiptTimeOrder: req.body?.receiptTimeOrder === undefined ? existing.receiptTimeOrder : req.body.receiptTimeOrder,
     });
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.flatten() });
@@ -799,12 +803,42 @@ export function createApiRouter(deps: {
       channelId: z.string().max(128).optional(), protocol: ProtocolSchema.optional(),
       messageId: z.string().max(256).optional(), phone: z.string().max(32).optional(),
       runId: z.string().max(128).optional(), status: z.string().max(64).optional(),
-      state: z.enum(['unmatched','matched','late','duplicate','failed','conflict']).optional(),
+      state: z.enum(['unmatched','matched','late','duplicate','failed','conflict','pending','corrected']).optional(),
       limit: z.coerce.number().int().min(1).max(200).default(30),
       offset: z.coerce.number().int().min(0).max(100000000).default(0),
     }).safeParse(req.query);
     if (!params.success) return res.status(400).json({ error: '回执筛选条件或分页参数不正确' });
     res.json(deps.db.receipts.list(params.data));
+  });
+
+  router.get('/receipts/:id/history', (req, res) => {
+    const params = z.object({
+      id: z.coerce.number().int().positive().safe(),
+      offset: z.coerce.number().int().min(0).max(100000000).default(0),
+      limit: z.coerce.number().int().min(1).max(200).default(30),
+    }).safeParse({ ...req.query, id: req.params.id });
+    if (!params.success) return res.status(400).json({ error: '无效的回执编号或分页参数' });
+    const { id, offset, limit } = params.data;
+    const history = deps.db.receipts.history(id,offset,limit);
+    if (!history) return res.status(404).json({ error: '回执不存在' });
+    res.json(history);
+  });
+
+  router.post('/receipts/:id/resolve', (req, res) => {
+    const params = z.object({
+      id: z.coerce.number().int().positive().safe(),
+      eventId: z.number().int().positive().safe(),
+      approve: z.boolean(),
+    }).safeParse({ ...req.body, id: req.params.id });
+    if (!params.success) return res.status(400).json({ error: '无效的回执确认参数' });
+    const { id, eventId, approve } = params.data;
+    try {
+      const result = deps.db.receipts.resolve(id,eventId,approve);
+      recordAudit(req, 'receipts.resolve', String(id), { eventId, ...result });
+      res.json(result);
+    } catch (err) {
+      res.status(409).json({ error: err instanceof Error ? err.message : '回执确认失败' });
+    }
   });
 
   router.post('/receipts/associate', (req, res) => {

@@ -26,6 +26,7 @@ async function smoke(dir) {
     'start.bat', 'start.ps1', 'start.sh', 'status.sh', 'stop.sh', 'restart.sh', 'install-service.sh',
     'README.md', 'CHANGELOG.md', 'RELEASE_NOTES.md', 'docs/BUGS.md', 'docs/DEPLOYMENT.md',
     'docs/OPERATIONS.md', 'docs/UPGRADE.md', 'docs/USER_MANUAL.md', 'docs/HTTP_PLAIN_TECHOWN.md',
+    'docs/RECEIPT_POLICIES.md', 'backend/dist/db/receipt-policy.js', 'backend/dist/db/receipt-stats.js',
     'backend/dist/db/receipts.js', 'backend/dist/protocols/http-sms/client.js',
     ...['docx', 'pdf'].map(ext => 'docs/SMS-Lab-v' + version + '-用户使用操作手册.' + ext),
   ]) assert.ok(fs.statSync(path.join(dir, item)).size > 0, item);
@@ -66,6 +67,33 @@ async function smoke(dir) {
       assert.equal(created.status, 201);
       assert.equal((await created.json()).protocol, protocol);
     }
+    // Exercise the shipped code and the HTTP review contract in the disposable database.
+    const db = app.db;
+    const ch = db.upsertChannel({ ...db.listChannels()[0], id: 'release-review',
+      protocol: 'http_techown', isBuiltinMock: false, enabled: false, receiptPolicy: 'latest' });
+    const report = (stat) => ({ type: 'receipt', at: new Date().toISOString(), report: {
+      protocol: ch.protocol, channelId: ch.id, msgId: '000001', destPhone: '13800000000',
+      stat, isDelivered: stat === 'DELIVRD',
+    } });
+    db.receipts.write([report('UNDELIV'), report('DELIVRD'), report('DELIVRD')]);
+    db.upsertChannel({ ...ch, receiptPolicy: 'manual' });
+    db.receipts.write([report('UNDELIV')]);
+    const review = await (await get('/api/receipts?state=pending', true)).json();
+    assert.deepEqual([review.pending, review.duplicates, review.conflicts, review.corrections], [1, 1, 2, 1]);
+    const { receiptId, pendingId } = review.items[0];
+    const base = '/api/receipts/' + receiptId;
+    assert.equal((await get(base + '/history')).status, 401);
+    const resolve = () => fetch(origin + base + '/resolve', {
+      method: 'POST', headers: { Authorization: 'Bearer ' + authToken, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ eventId: pendingId, approve: true }),
+      signal: AbortSignal.timeout(10000),
+    });
+    const accepted = await resolve();
+    assert.equal(accepted.status, 200);
+    assert.equal((await accepted.json()).status, 'UNDELIV');
+    assert.equal((await resolve()).status, 409);
+    const history = await (await get(base + '/history', true)).json();
+    assert.deepEqual(history.items.map(r => r.action), ['approved', 'duplicate', 'applied', 'initial']);
     assert.equal((await get('/metrics')).status, 401);
     assert.match(await (await get('/metrics', true)).text(), /sms_lab_/);
     const index = await (await get('/')).text();

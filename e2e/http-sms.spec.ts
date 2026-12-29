@@ -9,6 +9,13 @@ test('Plain and Techown channels switch between pull and callback modes on narro
     await dialog.locator('#channel-protocol').selectOption(protocol);
     await expect(dialog.locator('#channel-port')).toHaveValue(String(port));
     await expect(dialog.locator('#channel-httpSendPath')).toHaveValue(path);
+    const policy = dialog.getByLabel('回执覆盖策略');
+    await expect(policy).toHaveValue('latest');
+    await expect(dialog.getByLabel('优先按报告时间排序')).toBeChecked();
+    for (const key of ['first', 'success', 'manual', 'latest']) {
+      await policy.selectOption(key);
+      await expect(policy).toHaveValue(key);
+    }
     const mode = dialog.getByRole('combobox', { name: '接收方式' });
     await expect(mode).toHaveValue('poll');
     await mode.selectOption('push');

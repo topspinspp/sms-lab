@@ -700,11 +700,14 @@ export function ReportsPage({
               <span>唯一回执 {summary?.totalReportsUnique ?? summary?.totalReportsReceived ?? 0}</span>
               <span>待回收 {summary?.pendingReports ?? 0}</span>
               <span>重复 {summary?.totalReportsDuplicate ?? 0}</span>
+              <span>冲突 {summary?.totalReportConflicts ?? 0}</span>
+              <span>已修正 {summary?.totalReportCorrections ?? 0}</span>
+              <span>计费 {summary?.totalBilledCost ?? 0}</span>
               <span className="text-brand">迟到补记 {summary?.lateReports ?? 0}</span>
               <button className="ml-auto font-medium text-brand" onClick={() => {
                 setReceiptRun(detail.run.id); setReportDomain('receipts');
               }}>查看任务回执 →</button>
-              {!!summary?.lateReports && <p className="w-full">汇总已补记，原始时序和延迟样本保留任务结束时的数值。</p>}
+              {!!(summary?.lateReports || summary?.totalReportCorrections) && <p className="w-full">汇总已更新，原始时序、延迟和失败样本保留运行期记录。</p>}
             </div>
             {/* Theme-aware Scope Chart Replay */}
             <div className="scope-surface rounded-[10px] border border-scope-line bg-scope p-4 text-scope-ink">

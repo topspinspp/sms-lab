@@ -758,6 +758,29 @@ export function ChannelsPage({
                     </select>
                   </div>
 
+                  <div className="col-span-2 space-y-2 rounded-md border border-line p-3">
+                    <label htmlFor="channel-receipt-policy" className="block font-medium text-ink-2">回执覆盖策略</label>
+                    <select id="channel-receipt-policy" className="h-9 w-full rounded-md border border-line-strong bg-panel px-2 text-ink"
+                      value={form.receiptPolicy ?? 'latest'}
+                      onChange={e => setForm(p => ({ ...p, receiptPolicy: e.target.value as ChannelConfig['receiptPolicy'] }))}>
+                      <option value="latest">最新状态为准（默认）</option>
+                      <option value="first">首次状态为准</option>
+                      <option value="success">成功状态优先</option>
+                      <option value="manual">手动确认覆盖</option>
+                    </select>
+                    <p className="text-xs leading-5 text-ink-3">{({
+                      latest: '新状态会修正当前任务和历史报告，重复回执不会重复计费。',
+                      first: '保留首条状态，后续不同状态仅记录冲突。',
+                      success: '允许失败修正为成功，送达后不再回退。',
+                      manual: '在历史报告的状态报告收件箱中筛选「待确认」，决定是否采用新状态。',
+                    })[form.receiptPolicy ?? 'latest']}</p>
+                    {(form.receiptPolicy ?? 'latest') !== 'first' && <label className="flex items-start gap-2 text-xs leading-5">
+                      <input type="checkbox" className="mt-1" checked={form.receiptTimeOrder ?? true}
+                        onChange={e => setForm(p => ({ ...p, receiptTimeOrder: e.target.checked }))} />
+                      优先按报告时间排序，防止旧状态回退。时间相同或无法识别时按接收顺序处理。
+                    </label>}
+                  </div>
+
                   <div>
                     <label htmlFor="channel-host" className="mb-1 block font-medium text-ink-2">网关主机 Host</label>
                     <input
