@@ -10,6 +10,16 @@ export type ReceiptEvent =
   | { type: 'targets'; channelId: string; protocol: ProtocolType; category?: string;
       targets: NonNullable<SubmitAck['receiptTargets']> };
 
+export function persistClient(client: ISmsClient, storage: import('../db/storage.js').StoragePipeline,
+  seen?: Set<string>,runId?:string) {
+  observeReceipts(client, event=>storage.track(storage.enqueue([event],runId),runId),seen);
+  if(isSmsHttp(client.protocol)) {
+    client.persistReports = reports => storage.enqueue(reports.map(report=>({
+      type:'receipt' as const, report, at:new Date().toISOString()
+    })),runId);
+  }
+}
+
 export function observeReceipts(client: Pick<ISmsClient, 'protocol' | 'channelId' | 'onReport' | 'onReceipt'>, emit: (event: ReceiptEvent) => void, seen?: Set<string>) {
   const capture = (report: DeliveryReportEvent) => emit({ type: 'receipt', report, at: new Date().toISOString() });
   if (isSmsHttp(client.protocol)) {

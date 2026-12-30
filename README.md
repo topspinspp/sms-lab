@@ -1,6 +1,10 @@
-# SMS-Lab · Ant Edition · 运营商与新短信平台协议压测及挡板平台 (`v1.8.0`)
+# SMS-Lab · Ant Edition · 运营商与新短信平台协议压测及挡板平台 (`v1.9.0`)
 
-**本版新增**　按 `Alt+8` 打开独立[回执中心](docs/USER_MANUAL.md#63-状态报告收件箱)，核对迟到与冲突报告、查看轨迹并人工确认。运营商挡板分为[七个独立子页](docs/USER_MANUAL.md#4-运营商挡板服务工作台)，支持刷新与收藏。压测编排、通道编辑提供分区定位。已有[通道回执策略](docs/RECEIPT_POLICIES.md)和计费规则不变。首次从旧版迁移请先备份 SQLite，再按[升级指南](docs/UPGRADE.md)验证通道及历史数据。下载包请用同一发布目录中的 SHA256SUMS.txt 校验。
+**v1.9.0**　从「监控大盘 → 系统性能」查看线程、回执队列、HTTP 连接和可靠推送。SQLite 仍是默认数据库，旧配置沿用标准压测。请先阅读[架构与运维说明](docs/ARCHITECTURE-1.9.md)及[测试对比](docs/PERFORMANCE-1.9.md)。
+
+**升级前先备份。** 新增汇总、索引和推送表，新版可读旧快照。回滚请恢复原程序与升级前的完整数据库备份。旧版无法读取新版压缩快照。可靠推送和分级留存默认关闭。极限性能模式不适合核账或历史补记。详见[升级指南](docs/UPGRADE.md)。
+
+**v1.8.0**　按 `Alt+8` 打开独立[回执中心](docs/USER_MANUAL.md#63-状态报告收件箱)，核对迟到与冲突报告、查看轨迹并人工确认。运营商挡板分为[七个独立子页](docs/USER_MANUAL.md#4-运营商挡板服务工作台)，支持刷新与收藏。压测编排、通道编辑提供分区定位。已有[通道回执策略](docs/RECEIPT_POLICIES.md)和计费规则不变。首次从旧版迁移请先备份 SQLite，再按[升级指南](docs/UPGRADE.md)验证通道及历史数据。下载包请用同一发布目录中的 SHA256SUMS.txt 校验。
 
 全功能、开箱即用、可独立部署的运营商短信协议压力测试、**全规则运营商挡板服务**、混沌故障仿真与客户实战联调平台（**Ant Edition 定制版**），完整支持：
 
@@ -70,7 +74,7 @@ npm start
 # 或仅启动纯运营商挡板模式（如需回退单进程模式可加 --no-stub-workers）
 SMS_LAB_MODE=stub npm start
 
-# 6. 一键校验构建、测试并封版生成离线发布包 (release/sms-lab-ant-edition-v1.8.0.tar.gz & .zip)
+# 6. 一键校验构建、测试并封版生成离线发布包 (release/sms-lab-ant-edition-v1.9.0.tar.gz & .zip)
 npm run release
 
 # 或开发模式（同时启动后端热重载与 Vite 前端 dev server http://localhost:5173）
@@ -88,13 +92,13 @@ docker compose up -d --build
 ## 文档导航
 
 - [用户操作手册 (docs/USER_MANUAL.md)](docs/USER_MANUAL.md) — 控制台使用、通道空闲常驻连接与 MO 直收、全场景长短信/Emoji/生僻字与合规验收、运营商挡板工作台与三网 1 小时监控、SLA 压测编排、客户端抓包/抽样及全量 API/WS 速查
-- 图文操作手册 [PDF](docs/SMS-Lab-v1.8.0-用户使用操作手册.pdf) 和 [Word](docs/SMS-Lab-v1.8.0-用户使用操作手册.docx)，共 15 页，含 17 张新版界面截图。回执中心和挡板子页入口见[操作说明](docs/USER_MANUAL.md#1-平台界面与主题总览)。
+- 图文操作手册 [PDF](docs/SMS-Lab-v1.9.0-用户使用操作手册.pdf) 和 [Word](docs/SMS-Lab-v1.9.0-用户使用操作手册.docx)，共 19 页，含 21 张新版界面截图。回执中心和挡板子页入口见[操作说明](docs/USER_MANUAL.md#1-平台界面与主题总览)。
 - [部署文档 (docs/DEPLOYMENT.md)](docs/DEPLOYMENT.md) — 离线发布包部署（含 SSH 断开保活守护脚本与一键 `systemd` 服务安装）、Windows/Linux/Nginx/Docker/RHEL 7/8/9 部署与 30,000+ PDU 调优指南
-- [升级指南 (docs/UPGRADE.md)](docs/UPGRADE.md) — v1.7.0 升级、早期版本迁移、停机备份与回滚。
+- [升级指南 (docs/UPGRADE.md)](docs/UPGRADE.md) — v1.8.0 升级、早期版本迁移、停机备份与回滚。
 - [运维文档 (docs/OPERATIONS.md)](docs/OPERATIONS.md) — 有界内存模型、通道常驻连接池、1 小时环形缓冲、多核 Worker 发压/挡板隔离架构、可选口令鉴权与审计日志、Prometheus `/metrics` 告警、SQLite 热备份与自动清理、3 万级 PDU 调优及三大运营商错误码 SOP
 - [版本发布说明 (RELEASE_NOTES.md)](RELEASE_NOTES.md) — 本版行为变化、运行要求、交付物与校验方法。
 - [缺陷修复与验收记录](docs/BUGS.md) — 核心引擎、操作保护和 24 项界面复测。
-- [更新日志 (CHANGELOG.md)](CHANGELOG.md) — `v1.8.0` 至 `v1.0.0` 完整变更记录
+- [更新日志 (CHANGELOG.md)](CHANGELOG.md) — `v1.9.0` 至 `v1.0.0` 完整变更记录
 
 ---
 

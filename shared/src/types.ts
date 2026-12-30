@@ -174,6 +174,8 @@ export interface SlaEvaluation {
 }
 
 export interface LoadTestConfig {
+  executionMode?: 'standard' | 'performance' | 'verification';
+  acceptReducedRetention?: boolean;
   name: string;
   channelIds: string[];
   loadMode: LoadMode;
@@ -591,6 +593,7 @@ export interface MockGatewayConfig {
   sgipCallbackHost?: string;
   sgipCallbackPort?: number;
   sgipCallbackPoolSize?: number;
+  httpReliablePush?: boolean;
   httpSmsPushMethod?: 'g' | 'p' | 'gp'; // Only p uses POST. Plain MO always uses GET.
   httpPlainBatchSize?: number; // 0 = single DR. Positive values enable Lists POST.
   httpPlainPushUser?: string;

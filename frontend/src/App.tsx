@@ -33,6 +33,7 @@ import {
 import { MockGatewayPage } from './pages/MockGatewayPage.tsx';
 import { PacketInspectorPage } from './pages/PacketInspectorPage.tsx';
 import { ReportsPage } from './pages/ReportsPage.tsx';
+import { PerformancePage } from './pages/PerformancePage.tsx';
 import { ScenarioLabPage } from './pages/ScenarioLabPage.tsx';
 
 const VALID_TABS: NavTab[] = [
@@ -557,7 +558,12 @@ function Workspace() {
         mocks={mocks}
         isLoadRunning={activeRun !== null}
       >
-        {activeTab === 'dashboard' && (
+        {activeTab === 'dashboard' && <nav aria-label="监控视图" className="workspace-switch mb-3">
+          <button aria-pressed={route!=='#dashboard/performance'} onClick={()=>setActiveTab('dashboard')}>运行概览</button>
+          <button aria-pressed={route==='#dashboard/performance'} onClick={()=>{window.location.hash='dashboard/performance';}}>系统性能</button>
+        </nav>}
+        {activeTab==='dashboard' && route==='#dashboard/performance' && <PerformancePage />}
+        {activeTab === 'dashboard' && route!=='#dashboard/performance' && (
           <DashboardPage
             activeRun={activeRun}
             activeRuns={activeRuns}

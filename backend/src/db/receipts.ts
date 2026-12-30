@@ -1,3 +1,4 @@
+import { CounterChanges, incrementSql, aggregate, rawAggregate, installReceiptIndex } from './receipt-index.js';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import type { MetricsSnapshot, ReceiptPage, ReceiptChange, ReceiptHistory, ProtocolType } from '@sms-lab/shared';
 import { receiptPhone, type ReceiptEvent } from '../engine/receipt-events.js';
@@ -10,8 +11,10 @@ const fields = 'eventId,at,previousStatus,previousDelivered,status,delivered,don
 
 export class ReceiptStore {
   private live?: ReceiptRollup;
+  private changes?:CounterChanges;
   private readonly statements = new Map<string, StatementSync>();
-  constructor(private readonly db: DatabaseSync) {
+  constructor(private readonly db: DatabaseSync, initialized = false) {
+    if (initialized) return;
     db.exec(`
       CREATE TABLE IF NOT EXISTS delivery_receipts (
         channelId TEXT NOT NULL, protocol TEXT NOT NULL, messageId TEXT NOT NULL, phone TEXT NOT NULL,
@@ -21,7 +24,7 @@ export class ReceiptStore {
         PRIMARY KEY(channelId,protocol,messageId,phone)
       );
       CREATE INDEX IF NOT EXISTS dr_run ON delivery_receipts(runId);
-      CREATE INDEX IF NOT EXISTS dr_recent ON delivery_receipts(lastAt DESC) WHERE hits>0;
+      CREATE INDEX IF NOT EXISTS dr_recent ON delivery_receipts(lastAt) WHERE hits>0;
       CREATE INDEX IF NOT EXISTS dr_message ON delivery_receipts(messageId) WHERE hits>0;
       CREATE TRIGGER IF NOT EXISTS dr_remove_run AFTER DELETE ON test_runs
       BEGIN DELETE FROM delivery_receipts WHERE runId=OLD.id; END;
@@ -61,6 +64,7 @@ export class ReceiptStore {
         }
       });
     }
+    installReceiptIndex(db);
   }
 
   private sql(sql: string) {
@@ -72,10 +76,14 @@ export class ReceiptStore {
   private transaction<T>(fn: () => T): T {
     this.db.exec('BEGIN IMMEDIATE');
     try {
+      this.changes=new CounterChanges();
       const value = fn();
+      if(this.changes.size) this.changes.commit(this.sql(incrementSql));
+      this.changes=undefined;
       this.db.exec('COMMIT');
       return value;
     } catch (err) {
+      this.changes=undefined;
       this.live = undefined;
       this.db.exec('ROLLBACK');
       throw err;
@@ -126,13 +134,14 @@ export class ReceiptStore {
     return row;
   }
 
-  write(events: ReceiptEvent[], runId?: string) {
+  write(events: (ReceiptEvent & {ownerRun?:string})[], defaultRun?: string) {
     if (!events.length) return;
     this.transaction(() => {
       const summaries = new Map<string, MetricsSnapshot | null>();
       const policies = new Map<string, Settings>();
       for (const event of events) {
         if (event.type === 'targets') {
+          const runId=event.ownerRun ?? defaultRun;
           if (!runId) continue;
           for (const t of event.targets) {
             if (!t.id || !t.phone) continue;
@@ -141,7 +150,13 @@ export class ReceiptStore {
               WHERE runId IS NULL AND firstAt >= (SELECT started_at FROM test_runs WHERE id=excluded.runId) RETURNING hits`)
               .get(event.channelId, event.protocol, t.id, receiptPhone(t.phone), runId, event.category ?? null);
             // An early callback just acquired its owner. Rebuild on the next tick.
-            if (target?.hits && this.live?.runId === runId) this.live = undefined;
+            if(target?.hits) {
+              const attached=this.sql('SELECT * FROM delivery_receipts WHERE '+match)
+                .get(event.channelId,event.protocol,t.id,receiptPhone(t.phone)) as unknown as Row;
+              this.changes!.add({...attached,runId:null},-1);
+              this.changes!.add(attached);
+              if(this.live?.runId===runId) this.live=undefined;
+            }
           }
           continue;
         }
@@ -163,6 +178,8 @@ export class ReceiptStore {
           if (!policies.has(r.channelId)) policies.set(r.channelId, this.settings(r.channelId));
           row = this.repeat(old, incoming, policies.get(r.channelId)!);
         }
+        if(old) this.changes!.add(old,-1);
+        this.changes!.add(row);
         if (!row.runId) continue;
         if (!summaries.has(row.runId)) summaries.set(row.runId, this.summary(row.runId));
         const summary = summaries.get(row.runId);
@@ -170,7 +187,11 @@ export class ReceiptStore {
           if (this.live?.runId === row.runId) this.live.update(row,old);
           continue;
         }
-        if (!old) this.markLate(row);
+        if (!old) {
+          this.markLate(row);
+          this.changes!.add(row,-1);
+          this.changes!.add({...row,late:1});
+        }
         credit(summary, row, old);
       }
       for (const [id, s] of summaries) if (s) this.save(id, s);
@@ -216,16 +237,21 @@ export class ReceiptStore {
         }
       }
       this.update(row);
+      this.changes!.add(old,-1);
+      this.changes!.add(row);
       return { action, status: row.status, runId: row.runId };
     });
   }
 
   // Worker counters only distinguish first vs repeat. After the first resend
   // use the committed ledger for both live and final snapshots.
-  reconcile(s: MetricsSnapshot) {
+  reconcile(s: MetricsSnapshot, force = false) {
+    if (force) this.live = undefined;
+    if (!s.runId) return;
     if (this.live?.runId !== s.runId) {
       this.live = undefined;
-      if (!this.sql('SELECT 1 FROM delivery_receipts WHERE runId=? AND hits>1 LIMIT 1').get(s.runId)) return;
+      if (!this.sql(force ? 'SELECT 1 FROM delivery_receipts WHERE runId=? AND hits>0 LIMIT 1' :
+        'SELECT 1 FROM delivery_receipts WHERE runId=? AND hits>1 LIMIT 1').get(s.runId)) return;
       const totals = this.sql(`SELECT channelId,protocol,category,delivered,
         CASE WHEN delivered=0 THEN status END failure, count(*) n, sum(hits) hits, sum(cost) cost,
         sum(conflicts) conflicts,sum(corrections) corrections,max(lastAt) lastAt
@@ -251,6 +277,8 @@ export class ReceiptStore {
     return this.transaction(() => {
       const run = this.sql("SELECT * FROM test_runs WHERE id=? AND status IN ('completed','stopped','failed')").get(runId);
       if (!run?.summary_json) throw Error('请选择已结束的历史任务');
+      if (JSON.parse(String(run.config_json)).executionMode==='performance')
+        throw Error('极限性能模式不支持历史补关联');
       const s: MetricsSnapshot = JSON.parse(String(run.summary_json));
       const ch = s.channelMetrics.find(c => c.channelId === channelId);
       if (!ch || !JSON.parse(String(run.config_json)).enableReportTracking) throw Error('通道不属于该任务或未开启回执追踪');
@@ -268,17 +296,31 @@ export class ReceiptStore {
           throw Error('清单超过任务受理数量，未导入任何记录');
         this.sql(`INSERT INTO delivery_receipts(channelId,protocol,messageId,phone,runId,manual)
           VALUES(?,?,?,?,?,1) ON CONFLICT DO UPDATE SET runId=excluded.runId,manual=1,late=1`).run(...key,runId);
-        if (old) { credit(s, old); credited++; }
+        if (old) {
+          this.changes!.add(old,-1);
+          this.changes!.add({...old,runId,late:1});
+          credit(s, old); credited++;
+        }
       }
       if (credited) this.save(runId, s);
       return { registered, credited };
     });
   }
 
-  list(filters: { state?: string; channelId?: string; runId?: string; messageId?: string; phone?: string;
-    protocol?: ProtocolType; status?: string; offset: number; limit: number }): ReceiptPage {
+  list(filters: Parameters<ReceiptStore['queryPage']>[0]):ReceiptPage {
+    if(this.db.isTransaction) return this.queryPage(filters);
+    this.db.exec('BEGIN');
+    try {
+      const result=this.queryPage(filters);
+      this.db.exec('COMMIT');
+      return result;
+    } catch(err){this.db.exec('ROLLBACK');throw err;}
+  }
+
+  private queryPage(filters: { state?: string; channelId?: string; runId?: string; messageId?: string; phone?: string;
+    protocol?: ProtocolType; status?: string; beforeAt?: string; beforeId?: number; offset: number; limit: number }): ReceiptPage {
     const where = ['hits>0'];
-    const args: string[] = [];
+    const args: (string|number)[] = [];
     for (const key of ['channelId','runId','messageId','phone','protocol','status'] as const) {
       const value = filters[key];
       if (value) { where.push(key + '=?'); args.push(key === 'phone' ? receiptPhone(value) : value); }
@@ -286,17 +328,27 @@ export class ReceiptStore {
     const states: Record<string,string> = { unmatched:'runId IS NULL', matched:'runId IS NOT NULL',
       late:'late=1', pending:'pendingId IS NOT NULL', corrected:'corrections>0', duplicate:'hits>1+conflicts', failed:'delivered=0', conflict:'conflicts>0' };
     if (filters.state && Object.hasOwn(states, filters.state)) where.push(states[filters.state]);
-    const from = ' FROM delivery_receipts WHERE ' + where.join(' AND ');
-    const totals = this.db.prepare(`SELECT count(*) total,coalesce(sum(runId IS NULL),0) unmatched,
-      coalesce(sum(hits-1-conflicts),0) duplicates, coalesce(sum(conflicts),0) conflicts,
-      coalesce(sum(corrections),0) corrections,coalesce(sum(pendingId IS NOT NULL),0) pending,coalesce(sum(late),0) late` + from).get(...args);
+    // With identical lastAt keys, SQLite can otherwise choose the global
+    // time index for sparse queues and walk the entire ledger on an empty page.
+    const sparse:Record<string,string> = {
+      pending:'dr_pending', unmatched:'dr_unmatched', conflict:'dr_conflict', duplicate:'dr_duplicate',
+    };
+    const index = filters.state && Object.hasOwn(sparse,filters.state) && !filters.messageId
+      ? ' INDEXED BY '+sparse[filters.state] : '';
+    const from = ' FROM delivery_receipts'+index+' WHERE ' + where.join(' AND ');
+    const simple = !filters.state && !filters.messageId && !filters.phone && !filters.status;
+    const totals = simple
+      ? this.sql('SELECT '+aggregate+' FROM receipt_totals WHERE '+['total>0',...where.slice(1)].join(' AND ')).get(...args)
+      : this.sql('SELECT '+rawAggregate+from).get(...args);
+    const seek = filters.beforeAt && filters.beforeId ? ' AND (lastAt,rowid)<(?,?)' : '';
+    if (seek) args.push(filters.beforeAt!,filters.beforeId!);
     const items = this.db.prepare(`SELECT rowid AS receiptId,channelId,protocol,messageId,
       CASE WHEN length(phone)>7 THEN substr(phone,1,3)||'****'||substr(phone,-4) ELSE '***' END phone,
       status,delivered,runId,late,hits,firstAt,lastAt,doneTime,conflicts,corrections,pendingId,
       (SELECT status FROM receipt_changes WHERE eventId=pendingId) pendingStatus,
       (SELECT delivered FROM receipt_changes WHERE eventId=pendingId) pendingDelivered` + from +
-      ' ORDER BY lastAt DESC,rowid DESC LIMIT ? OFFSET ?').all(...args,filters.limit,filters.offset);
-    const channels = this.sql('SELECT DISTINCT channelId FROM delivery_receipts WHERE hits>0').all().map(r => String(r.channelId));
+      seek+' ORDER BY lastAt DESC,rowid DESC LIMIT ? OFFSET ?').all(...args,filters.limit,seek ? 0 : filters.offset);
+    const channels = this.sql('SELECT DISTINCT channelId FROM receipt_totals WHERE total>0').all().map(r => String(r.channelId));
     return { ...totals, items, channels } as unknown as ReceiptPage;
   }
 }

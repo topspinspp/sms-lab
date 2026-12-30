@@ -5,6 +5,7 @@ import type { EventRow, Submission } from './codec.js';
 import { acceptedPush, encodePush, type PushRequest, type PushSettings } from './push.js';
 
 interface Task {
+  durable?: boolean;
   account: string;
   row: EventRow;
   done: (result: 'ok' | 'failed' | 'overflow', latency: number) => void;
@@ -71,7 +72,7 @@ export class SmsOutbox {
     return data;
   }
 
-  enqueue(account: string, row: EventRow, url: string | undefined, settings: PushSettings, done: Task['done']): boolean {
+  enqueue(account: string, row: EventRow, url: string | undefined, settings: PushSettings, done: Task['done'], durable=false): boolean {
     if (!url) {
       if (this.retain(account, row)) return true;
       done('overflow', 0);
@@ -82,7 +83,7 @@ export class SmsOutbox {
       return false;
     }
     this.waiting++;
-    const task = { account, row, done };
+    const task = { account, row, done, durable };
     if (settings.protocol === 'http_plain' && row.op === 'dr' && settings.batchSize) {
       // Don't combine different SPs, endpoints or credentials across config edits.
       const key = JSON.stringify([account, url, settings]);
@@ -127,7 +128,7 @@ export class SmsOutbox {
         if (!this.active.delete(req)) return;
         const elapsed = performance.now() - start;
         for (const task of tasks) {
-          task.done(ok ? 'ok' : this.retain(task.account, task.row) ? 'failed' : 'overflow', elapsed);
+          task.done(ok ? 'ok' : task.durable || this.retain(task.account, task.row) ? 'failed' : 'overflow', elapsed);
         }
         this.pump();
       };

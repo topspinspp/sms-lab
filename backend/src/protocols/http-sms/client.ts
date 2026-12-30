@@ -26,6 +26,7 @@ function boundedSet<T>(map: Map<string, T>, key: string, value: T, cap: number) 
 
 // One receiver per channel, even when multiple HTTP connections and an idle
 // channel pool coexist. Never let a second worker pull the same account's events.
+class CommitError extends Error {}
 class Receiver {
   readonly clients = new Set<SmsHttpClient>();
   readonly ready: Promise<void>;
@@ -80,7 +81,7 @@ class Receiver {
           throw Error('拉取失败 ' + String(json?.errcode ?? json?.r ?? res.status));
         }
         if (json.data.length >= 1000) full = true;
-        this.receive(json);
+        await this.receive(json);
       } catch (err) {
         failed = true;
         if (!this.closed) client.packet('inbound', 'POLL_ERROR', HTTP_GW_CMD.REPORT_CALLBACK,
@@ -105,21 +106,21 @@ class Receiver {
       if (bytes <= 2 * 1024 * 1024) chunks.push(c);
       else if (!res.writableEnded) res.writeHead(413).end();
     });
-    req.on('end', () => {
+    req.on('end', async () => {
       if (res.writableEnded) return;
       try {
         const raw = Buffer.concat(chunks).toString('utf8');
         const query = req.url?.slice(endpoint.length + 1) ?? '';
         const data = decodePush(this.protocol, query, raw);
-        this.receive(data, true);
+        await this.receive(data, true);
         res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' }).end('0');
-      } catch {
-        res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' }).end('1');
+      } catch (error) {
+        res.writeHead(error instanceof CommitError ? 503 : 400, { 'Content-Type': 'text/plain; charset=utf-8' }).end('1');
       }
     });
   }
 
-  private receive(payload: unknown, push = false) {
+  private async receive(payload: unknown, push = false) {
     const data = (payload as { data?: unknown })?.data ?? payload;
     const rows = Array.isArray(data) ? data : [data];
     if ((push && !rows.length) || rows.length > 1000) throw Error('推送批次过大');
@@ -145,26 +146,36 @@ class Receiver {
       } else throw Error('未知事件');
       return fields;
     });
+    const receiver = [...this.clients].find(c=>c.persistReports);
+    const reports=events.filter(row=>row.op==='dr');
+    if(receiver && reports.length) {
+      try { await receiver.persistReports!(reports.map(row=>this.event(row,row.id))); }
+      catch { throw new CommitError('回执写入失败'); }
+    }
     for (const row of events) {
       const owner = row.op === 'dr' ? this.owners.get(row.id) : undefined;
       const client = owner && this.clients.has(owner.client) ? owner.client :
-        [...this.clients].find(c => c.onDeliver || c.onReport || c.onReceipt);
-      if (!client) continue;
+        [...this.clients].find(c => c.onDeliver || c.onReport || c.onReceipt || c.persistReports);
+      if (!client) {
+        if (push && !(receiver && row.op==='dr')) throw Error('接收通道未就绪');
+        continue;
+      }
       const mo = row.op === 'mo';
       client.packet('inbound', mo ? 'MO' : 'DR', mo ? HTTP_GW_CMD.MO_CALLBACK : HTTP_GW_CMD.REPORT_CALLBACK, row);
       if (mo) {
         const text = plain ? row.cont : row.sm;
-        client.onDeliver?.({
+        if (push && !client.onDeliver) throw Error('上行接收未就绪');
+        await client.onDeliver?.({
           protocol: this.protocol, channelId: this.config.id, msgId: row.id || randomUUID(),
           srcPhone: plain ? row.phone : row.sa, destId: (plain ? row.extra : row.da) || '',
           msgFmt: 8, tpUdhi: 0, text, rawPayload: Buffer.from(text, 'utf16le').swap16(),
         });
         continue;
       }
-      client.onReceipt?.(this.event(row, row.id));
+      if (!receiver) await client.onReceipt?.(this.event(row, row.id));
       if (owner && this.clients.has(owner.client) && owner.client.onReport === owner.handler.deref()) {
         this.report(row, owner);
-      } else if ([...this.clients].some(c => c.getInFlight() > 0)) {
+      } else if ([...this.clients].some(c => c.externalOwner || c.getInFlight() > 0)) {
         // A fast gateway can push before the MT response arrives.
         const list = this.early.get(row.id) ?? [];
         if (list.length < 1000) list.push(row);
@@ -269,6 +280,12 @@ export class SmsHttpClient implements ISmsClient {
   private inFlight = 0;
   private readonly waiters = new WaiterQueue();
   private readonly seq = new SequenceGenerator();
+  persistReports?: ISmsClient['persistReports'];
+  externalOwner=false;
+  sendOnly=false;
+  registerTargets(targets:NonNullable<SubmitAck['receiptTargets']>) {
+    this.receiver?.register(this,targets.map(t=>t.id),targets);
+  }
   onReceipt?: ISmsClient['onReceipt'];
   onReport?: ISmsClient['onReport'];
   onDeliver?: ISmsClient['onDeliver'];
@@ -280,6 +297,13 @@ export class SmsHttpClient implements ISmsClient {
     this.protocol = config.protocol;
     this.channelId = config.id;
     this.agent = agentFor(config, this.getWindowSize());
+  }
+
+  getSocketStats() {
+    const size=(b:Record<string,readonly unknown[]|undefined>)=>
+      Object.values(b).reduce((n,list)=>n+(list?.length ?? 0),0);
+    return {activeSockets:size(this.agent.sockets),freeSockets:size(this.agent.freeSockets),
+      queuedRequests:size(this.agent.requests),maxSockets:this.agent.maxSockets};
   }
 
   isConnected() { return this.connected; }
@@ -300,6 +324,7 @@ export class SmsHttpClient implements ISmsClient {
 
   async connect() {
     if (this.connected) return;
+    if(this.sendOnly){ this.connected=true; return; }
     let receiver = receivers.get(this.channelId);
     if (!receiver) {
       receiver = new Receiver(this.config, this.protocol);

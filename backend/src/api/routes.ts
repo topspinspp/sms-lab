@@ -131,6 +131,8 @@ const LoadTestSchema = z.object({
     .array(z.string().min(1))
     .min(1)
     .transform((arr) => Array.from(new Set(arr))),
+  executionMode: z.enum(['standard','performance','verification']).optional(),
+  acceptReducedRetention: z.boolean().optional(),
   loadMode: z.enum(['constant', 'step', 'burst', 'fixed_count', 'stages']).default('constant'),
   targetQps: z.number().min(1).max(100000).default(50),
   stepStartQps: z.number().min(1).default(10),
@@ -208,6 +210,13 @@ const LoadTestSchema = z.object({
     (v) => !v || isHttpUrl(v),
     { message: 'Webhook 地址必须是合法的 http:// 或 https:// URL' }
   ),
+}).superRefine((v,ctx)=>{
+  if(v.executionMode==='performance' && !v.acceptReducedRetention)
+    ctx.addIssue({code:'custom',message:'极限性能模式须确认不保留逐条提交明细'});
+}).transform(v=>{
+  if(v.executionMode==='performance') return {...v,packetCaptureMode:'off' as const};
+  if(v.executionMode==='verification') return {...v,enableReportTracking:true,packetCaptureMode:'all' as const};
+  return v;
 });
 
 const PlanSchema = z.object({
@@ -218,6 +227,7 @@ const PlanSchema = z.object({
 });
 
 export function createApiRouter(deps: {
+  monitor?:import('./system.js').SystemMonitor;
   db: SmsLabDatabase;
   mockManager: MockManager;
   packetCapture: PacketCaptureBuffer;
@@ -305,6 +315,36 @@ export function createApiRouter(deps: {
       next();
     });
   }
+
+  router.get('/system/performance',async (_req,res)=>{
+    const snapshot=deps.monitor?.snapshot();
+    if(!snapshot) return res.status(503).json({error:'监控尚未就绪'});
+    const adapter=deps.db.storage.adapter;
+    const connections=deps.loadRunner.getActiveState({includeSnapshots:false}).runs
+      .flatMap(r=>r.latestSnapshot?.channelMetrics??[])
+      .reduce((a,c)=>({
+        active:a.active+(c.httpActiveSockets??0),idle:a.idle+(c.httpFreeSockets??0),
+        queued:a.queued+(c.httpQueuedRequests??0),inFlight:a.inFlight+c.inFlight,
+      }),{active:0,idle:0,queued:0,inFlight:0});
+    res.json({...snapshot,connections,workers:[...deps.mockManager.workerLoad(),...deps.loadRunner.workerLoad()],
+      pushes:await adapter.call('pushOverview')});
+  });
+
+  router.post('/system/push/retry',async (req,res)=>{
+    const args=z.object({ids:z.array(z.number().int().positive().safe()).min(1).max(100)}).safeParse(req.body);
+    if(!args.success) return res.status(400).json({error:'请选择失败任务'});
+    const count=await deps.db.storage.adapter.call('retryPush',args.data.ids);
+    recordAudit(req,'push.retry','failed',{count});
+    res.json({count});
+  });
+  router.post('/system/push/control',async (req,res)=>{
+    const args=z.object({op:z.enum(['dr','mo']),paused:z.boolean(),tps:z.number().int().min(0).max(100000)}).safeParse(req.body);
+    if(!args.success) return res.status(400).json({error:'限速须为 0 至 100000 的整数'});
+    const {op,paused,tps}=args.data;
+    await deps.db.storage.adapter.call('controlPush',op,paused,tps);
+    recordAudit(req,'push.control',op,{paused,tps});
+    res.json({ok:true});
+  });
 
   router.get('/audit-logs', (req, res) => {
     const limit = Number(req.query.limit ?? 100);
@@ -798,9 +838,10 @@ export function createApiRouter(deps: {
   });
 
   // Historical Test Runs & Export
-  router.get('/receipts', (req, res) => {
+  router.get('/receipts', async (req, res) => {
     const params = z.object({
       channelId: z.string().max(128).optional(), protocol: ProtocolSchema.optional(),
+      beforeAt:z.string().max(64).optional(),beforeId:z.coerce.number().int().positive().safe().optional(),
       messageId: z.string().max(256).optional(), phone: z.string().max(32).optional(),
       runId: z.string().max(128).optional(), status: z.string().max(64).optional(),
       state: z.enum(['unmatched','matched','late','duplicate','failed','conflict','pending','corrected']).optional(),
@@ -808,10 +849,10 @@ export function createApiRouter(deps: {
       offset: z.coerce.number().int().min(0).max(100000000).default(0),
     }).safeParse(req.query);
     if (!params.success) return res.status(400).json({ error: '回执筛选条件或分页参数不正确' });
-    res.json(deps.db.receipts.list(params.data));
+    res.json(await deps.db.storage.adapter.call('list',params.data));
   });
 
-  router.get('/receipts/:id/history', (req, res) => {
+  router.get('/receipts/:id/history', async (req, res) => {
     const params = z.object({
       id: z.coerce.number().int().positive().safe(),
       offset: z.coerce.number().int().min(0).max(100000000).default(0),
@@ -819,12 +860,12 @@ export function createApiRouter(deps: {
     }).safeParse({ ...req.query, id: req.params.id });
     if (!params.success) return res.status(400).json({ error: '无效的回执编号或分页参数' });
     const { id, offset, limit } = params.data;
-    const history = deps.db.receipts.history(id,offset,limit);
+    const history = await deps.db.storage.adapter.call('history',id,offset,limit);
     if (!history) return res.status(404).json({ error: '回执不存在' });
     res.json(history);
   });
 
-  router.post('/receipts/:id/resolve', (req, res) => {
+  router.post('/receipts/:id/resolve', async (req, res) => {
     const params = z.object({
       id: z.coerce.number().int().positive().safe(),
       eventId: z.number().int().positive().safe(),
@@ -833,7 +874,7 @@ export function createApiRouter(deps: {
     if (!params.success) return res.status(400).json({ error: '无效的回执确认参数' });
     const { id, eventId, approve } = params.data;
     try {
-      const result = deps.db.receipts.resolve(id,eventId,approve);
+      const result = await deps.db.storage.adapter.call('resolve',id,eventId,approve);
       recordAudit(req, 'receipts.resolve', String(id), { eventId, ...result });
       res.json(result);
     } catch (err) {
@@ -841,7 +882,7 @@ export function createApiRouter(deps: {
     }
   });
 
-  router.post('/receipts/associate', (req, res) => {
+  router.post('/receipts/associate', async (req, res) => {
     const parsed = z.object({
       runId: z.string().min(1).max(128), channelId: z.string().min(1).max(128),
       targets: z.array(z.object({
@@ -852,7 +893,7 @@ export function createApiRouter(deps: {
     if (!parsed.success) return res.status(400).json({ error: '请核对任务、通道及消息 ID 和号码清单（每次最多 30000 条）' });
     const { runId, channelId, targets } = parsed.data;
     try {
-      const result = deps.db.receipts.importTargets(runId, channelId, targets);
+      const result = await deps.db.storage.adapter.call('importTargets',runId,channelId,targets);
       recordAudit(req, 'receipts.associate', runId, { channelId, ...result });
       res.json(result);
     } catch (err) {
@@ -860,12 +901,12 @@ export function createApiRouter(deps: {
     }
   });
 
-  router.get('/load-tests', (_req, res) => {
-    res.json(deps.db.listTestRuns(50));
+  router.get('/load-tests', async (_req, res) => {
+    res.json(await deps.db.storage.adapter.call('listTestRuns',50));
   });
 
-  router.get('/load-tests/:id', (req, res) => {
-    const detail = deps.db.getTestRunDetail(req.params.id);
+  router.get('/load-tests/:id', async (req, res) => {
+    const detail = await deps.db.storage.adapter.call('getTestRunDetail',req.params.id);
     if (!detail) {
       res.status(404).json({ error: '压测报告不存在' });
       return;
@@ -873,8 +914,8 @@ export function createApiRouter(deps: {
     res.json(detail);
   });
 
-  router.delete('/load-tests/:id', (req, res) => {
-    const deleted = deps.db.deleteTestRun(req.params.id);
+  router.delete('/load-tests/:id', async (req, res) => {
+    const deleted = await deps.db.storage.adapter.call('deleteTestRun',req.params.id);
     if (deleted === 'active') {
       res.status(409).json({ error: '压测仍在运行或等待回执，结束后才能删除报告' });
       return;
@@ -882,8 +923,8 @@ export function createApiRouter(deps: {
     res.json({ ok: deleted });
   });
 
-  router.get('/load-tests/:id/export', (req, res) => {
-    const detail = deps.db.getTestRunDetail(req.params.id);
+  router.get('/load-tests/:id/export', async (req, res) => {
+    const detail = await deps.db.storage.adapter.call('getTestRunDetail',req.params.id);
     if (!detail) {
       res.status(404).json({ error: '压测报告不存在' });
       return;
@@ -963,6 +1004,7 @@ export function createApiRouter(deps: {
   const pushUrl = z.string().max(500).refine(v => !v || isHttpPushUrl(v),
     '请填写可达的推送地址，不能使用 0.0.0.0 或 :: 作为目标地址').optional();
   const smsPushFields = {
+    httpReliablePush:z.boolean().optional(),
     httpSmsPushMethod: z.enum(['g', 'p', 'gp']).optional(),
     httpPlainBatchSize: z.number().int().min(0).max(1000).optional(),
     httpPlainPushUser: z.string().max(128).optional(),

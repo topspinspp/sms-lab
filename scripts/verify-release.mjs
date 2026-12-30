@@ -26,6 +26,9 @@ async function smoke(dir) {
     'start.bat', 'start.ps1', 'start.sh', 'status.sh', 'stop.sh', 'restart.sh', 'install-service.sh',
     'README.md', 'CHANGELOG.md', 'RELEASE_NOTES.md', 'docs/BUGS.md', 'docs/DEPLOYMENT.md',
     'docs/OPERATIONS.md', 'docs/UPGRADE.md', 'docs/USER_MANUAL.md', 'docs/HTTP_PLAIN_TECHOWN.md',
+    'docs/ARCHITECTURE-1.9.md', 'docs/PERFORMANCE-1.9.md', 'backend/dist/db/storage-worker.js',
+    'backend/dist/db/storage.js', 'backend/dist/db/receipt-index.js', 'backend/dist/api/system.js',
+    'backend/dist/protocols/http-sms/journal.js',
     'docs/RECEIPT_POLICIES.md', 'backend/dist/db/receipt-policy.js', 'backend/dist/db/receipt-stats.js',
     'backend/dist/db/receipts.js', 'backend/dist/protocols/http-sms/client.js',
     ...['docx', 'pdf'].map(ext => 'docs/SMS-Lab-v' + version + '-用户使用操作手册.' + ext),
@@ -36,7 +39,7 @@ async function smoke(dir) {
   const { createSmsLabApp } = await import(pathToFileURL(path.join(dir, info.entrypoint)).href);
   const authToken = randomUUID();
   const app = await createSmsLabApp({
-    port: 0, mockHost: '127.0.0.1', dbPath: ':memory:', authToken, stubWorkers: true,
+    port: 0, mockHost: '127.0.0.1', dbPath: path.join(path.dirname(dir), 'smoke.db'), authToken, stubWorkers: true,
     basePortOffset: Number(process.env.RELEASE_TEST_OFFSET ?? 29000),
   });
   try {
@@ -55,6 +58,11 @@ async function smoke(dir) {
     assert.equal((await get('/api/channels')).status, 401);
     assert.equal((await (await get('/api/channels', true)).json()).length, 4);
     assert.equal((await get('/api/receipts')).status, 401);
+    assert.equal((await get('/api/system/performance')).status, 401);
+    const perf = await (await get('/api/system/performance', true)).json();
+    assert.equal(perf.lanes.length, 2);
+    assert.ok(perf.dbBytes > 0 && perf.storage.capacity > 0);
+    assert.deepEqual(perf.pushes.failed, []);
     const inbox = await (await get('/api/receipts?state=unmatched&limit=1', true)).json();
     assert.equal(inbox.total, 0);
     assert.deepEqual(inbox.items, []);
@@ -75,9 +83,11 @@ async function smoke(dir) {
       protocol: ch.protocol, channelId: ch.id, msgId: '000001', destPhone: '13800000000',
       stat, isDelivered: stat === 'DELIVRD',
     } });
-    db.receipts.write([report('UNDELIV'), report('DELIVRD'), report('DELIVRD')]);
+    await db.storage.enqueue([report('UNDELIV'), report('DELIVRD'), report('DELIVRD')]);
     db.upsertChannel({ ...ch, receiptPolicy: 'manual' });
-    db.receipts.write([report('UNDELIV')]);
+    await db.storage.enqueue([report('UNDELIV')]);
+    const after = await (await get('/api/system/performance', true)).json();
+    assert.equal(after.storage.written, 4);
     const review = await (await get('/api/receipts?state=pending', true)).json();
     assert.deepEqual([review.pending, review.duplicates, review.conflicts, review.corrections], [1, 1, 2, 1]);
     const { receiptId, pendingId } = review.items[0];
@@ -95,7 +105,7 @@ async function smoke(dir) {
     const history = await (await get(base + '/history', true)).json();
     assert.deepEqual(history.items.map(r => r.action), ['approved', 'duplicate', 'applied', 'initial']);
     assert.equal((await get('/metrics')).status, 401);
-    assert.match(await (await get('/metrics', true)).text(), /sms_lab_/);
+    assert.match(await (await get('/metrics', true)).text(), /sms_lab_storage_written_total 4\b/);
     const index = await (await get('/')).text();
     const assets = [...index.matchAll(/(?:href|src)="(\/assets\/[^"]+\.(?:js|css))"/g)];
     assert.ok(assets.length >= 2);

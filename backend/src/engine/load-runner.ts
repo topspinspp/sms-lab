@@ -43,7 +43,8 @@ import { MetricsCollector } from './metrics.js';
 import type { PacketCaptureBuffer } from './packet-capture.js';
 import { DynamicRateLimiter, getRunLimits } from './rate-limiter.js';
 import { allocateMessages, WorkerBudget } from './worker-budget.js';
-import { observeReceipts, submissionTargets, type ReceiptEvent } from './receipt-events.js';
+import { SmsHttpClient } from '../protocols/http-sms/client.js';
+import { persistClient, submissionTargets, type ReceiptEvent } from './receipt-events.js';
 import { sendRunWebhookNotification } from './webhook.js';
 
 const CONNECT_BATCH_SIZE = 20;
@@ -128,7 +129,7 @@ function collectPoolRuntimeState(pool: ActiveChannelPool): {
   const totalInFlight = pool.clients.reduce((s, c) => s + c.getInFlight(), 0);
   const totalCap = pool.clients.reduce((s, c) => s + c.getWindowSize(), 0);
   let httpStats: ClientSocketStats | undefined;
-  if (pool.config.protocol === 'http_v3') {
+  if (pool.config.protocol === 'http_v3' || isSmsHttp(pool.config.protocol)) {
     let a = 0;
     let f = 0;
     let q = 0;
@@ -166,6 +167,7 @@ class SingleLoadRunner {
   private activeMetrics: MetricsCollector | null = null;
   private activeRateLimiter: DynamicRateLimiter | null = null;
   private activeWorkers: ActiveLoadWorkerHandle[] = [];
+  workerLoad(){return this.activeWorkers.map(h=>({name:'发送 '+h.worker.threadId,util:h.worker.performance.eventLoopUtilization().utilization}));}
   private spawningWorkers: Worker[] = [];
   private activePools: ActiveChannelPool[] = [];
   private activeChannelIds = new Set<string>();
@@ -190,7 +192,7 @@ class SingleLoadRunner {
   }
 
   private attachProbeStats(snap: MetricsSnapshot): MetricsSnapshot {
-    this.deps.db.receipts.reconcile(snap);
+    // The writer reconciles once per tick. Do not query SQLite while serving metrics.
     if (this.probeStats) {
       snap.probeStats = { ...this.probeStats };
     }
@@ -443,6 +445,8 @@ class SingleLoadRunner {
   }
 
   private async startRunInternal(config: LoadTestConfig): Promise<TestRunRecord> {
+    if (config.executionMode==='performance' && !config.acceptReducedRetention)
+      throw Error('未确认极限性能模式的明细留存限制');
     const allChannels = this.deps.db.listChannels();
     const uniqueChannelIds = Array.from(new Set(config.channelIds));
     const matchedChannels = uniqueChannelIds
@@ -502,7 +506,7 @@ class SingleLoadRunner {
     const workerPlan = this.planWorkerShards(config, selectedChannels);
     if (workerPlan.length >= 2) {
       // Multi-worker mode runs TCP sockets inside worker threads, so yield idle persistent sockets first.
-      await this.deps.channelPool?.suspendChannels(selectedChannelIds);
+      await this.deps.channelPool?.suspendChannels(selectedChannels.filter(c=>!isSmsHttp(c.protocol)).map(c=>c.id));
       try {
         return await this.startMultiWorkerRun({
           runRecord,
@@ -518,7 +522,7 @@ class SingleLoadRunner {
         this.activeChannelIds.clear();
         this.activeChannelConnCounts.clear();
         this.activeSnapshots = [];
-        void this.deps.channelPool?.resumeChannels(selectedChannelIds);
+        void this.deps.channelPool?.resumeChannels(selectedChannels.filter(c=>!isSmsHttp(c.protocol)).map(c=>c.id));
         throw err;
       }
     }
@@ -561,7 +565,8 @@ class SingleLoadRunner {
             );
           }
         : undefined;
-      observeReceipts(client, event => this.deps.db.receipts.write([event]), seenReceipts);
+      if(config.executionMode!=='performance') persistClient(client,this.deps.db.storage,seenReceipts,runRecord.id);
+      else { client.onReceipt=undefined; client.persistReports=undefined; }
     };
 
     const pools: ActiveChannelPool[] = [];
@@ -625,7 +630,9 @@ class SingleLoadRunner {
           pendingConnects.push(client);
           continue;
         }
-        const borrowed = this.deps.channelPool
+        // Keep idle HTTP receivers alive throughout a run, even when the
+        // requested send window differs from the persistent connection pool.
+        const borrowed = !isSmsHttp(ch.protocol) && this.deps.channelPool
           ? this.deps.channelPool.borrowClients(ch.id, chConns, effectiveWin)
           : [];
         if (borrowed.length > 0) {
@@ -634,7 +641,7 @@ class SingleLoadRunner {
             borrowedClientSet.add(b);
             wireClient(b, ch.id);
           }
-        } else {
+        } else if (!isSmsHttp(ch.protocol)) {
           suspendedChannelIds.push(ch.id);
         }
 
@@ -786,14 +793,13 @@ class SingleLoadRunner {
 
     for (const ch of channels) {
       const chConns = this.resolveChannelConnections(ch, config);
-      const needsSingleReceiver = isSmsHttp(ch.protocol) ||
+      const needsSingleReceiver =
         ch.protocol === 'sgip12' ||
         (ch.protocol === 'http_v3' &&
           Number(ch.httpCallbackPort ?? 0) > 0 &&
           !(ch.httpCallbackUrl && ch.httpCallbackUrl.trim().length > 0));
       if (needsSingleReceiver) {
-        const cbKey = isSmsHttp(ch.protocol) ? 'http-sms:' + ch.id :
-          ch.protocol === 'sgip12'
+        const cbKey = ch.protocol === 'sgip12'
             ? `sgip:${ch.sgipCallbackHost || '0.0.0.0'}:${ch.sgipCallbackPort || 8802}`
             : `v3:${ch.httpCallbackHost || '127.0.0.1'}:${ch.httpCallbackPort}`;
         let targetBucket = sgipPortToBucket.get(cbKey);
@@ -968,6 +974,13 @@ class SingleLoadRunner {
     const budget = new WorkerBudget(plans.map((p) => p.weight), variableCost);
     const cursors = new BigInt64Array(new SharedArrayBuffer(2 * BigInt64Array.BYTES_PER_ELEMENT));
     let workerFailure: Error | undefined;
+    // HTTP senders can be sharded; a single channel receiver in the parent
+    // owns the port/poller and persists reports, even during a worker drain.
+    const receivers: SmsHttpClient[] = [];
+    const releaseWorkers = async () => {
+      await Promise.allSettled(receivers.map(c=>c.disconnect()));
+      await Promise.allSettled(handles.map(h=>h.worker.terminate()));
+    };
 
     try {
       for (let i = 0; i < plans.length; i++) {
@@ -985,6 +998,19 @@ class SingleLoadRunner {
         this.spawningWorkers.push(worker);
 
         handles.push({ workerId: i, worker });
+        const owners=new Map<string,SmsHttpClient>();
+        for(const {channel} of plan.shards) {
+          if(!isSmsHttp(channel.protocol)) continue;
+          const receiver=new SmsHttpClient(channel);
+          receiver.externalOwner=true;
+          if(config.enableReportTracking)
+            receiver.onReport=report=>worker.postMessage({type:'httpReport',report});
+          receiver.onDeliver=mo=>this.deps.mockManager.recordMoMessage(mo);
+          if(config.executionMode!=='performance') persistClient(receiver,this.deps.db.storage,undefined,runRecord.id);
+          if(config.packetCaptureMode!=='off') receiver.onPacket=p=>this.deps.packetCapture.record(p);
+          owners.set(channel.id,receiver);
+          receivers.push(receiver);
+        }
 
         let readyResolve!: () => void;
         let readyReject!: (e: Error) => void;
@@ -1055,11 +1081,12 @@ class SingleLoadRunner {
             } else if (msg.type === 'draining') {
               budget.retire(i);
             } else if (msg.type === 'receipts' && msg.receipts) {
-              try {
-                this.deps.db.receipts.write(msg.receipts, runRecord.id);
-              } catch (err) {
-                failWorker(err instanceof Error ? err.message : '回执存储失败');
-              }
+              for (const e of msg.receipts) if (e.type==='targets') owners.get(e.channelId)?.registerTargets(e.targets);
+              const events=config.executionMode==='performance'?[]:msg.receipts;
+              const store=this.deps.db.storage;
+              const done=store.enqueue(events,runRecord.id);
+              store.track(done,runRecord.id);
+              void done.then(()=>worker.postMessage({type:'committed'}),err=>failWorker(err.message));
             } else if (msg.type === 'delta' && msg.delta) {
               metrics.mergeWorkerDelta(msg.delta);
             } else if (msg.type === 'packet' && msg.packet) {
@@ -1080,15 +1107,15 @@ class SingleLoadRunner {
         worker.on('exit', (code) => failWorker(`exited before completion (code ${code})`));
       }
 
-      await Promise.all(readyPromises);
+      await Promise.all([...readyPromises,...receivers.map(c=>c.connect())]);
       if (workerFailure) throw workerFailure;
     } catch (err) {
-      await Promise.allSettled(handles.map((h) => h.worker.terminate()));
+      await releaseWorkers();
       throw err;
     }
 
     if (this.stopRequested) {
-      await Promise.allSettled(handles.map((h) => h.worker.terminate()));
+      await releaseWorkers();
       throw new Error('压测任务在启动期间被中止');
     }
 
@@ -1157,9 +1184,7 @@ class SingleLoadRunner {
             }
           }
         }
-        this.pushActiveSnapshot(snap);
-        this.deps.db.appendRunSnapshot(runRecord.id, snap);
-        this.deps.onMetricsTick?.(snap);
+        this.persistSnapshot(runRecord,snap);
       }, 1000);
 
       try {
@@ -1168,16 +1193,16 @@ class SingleLoadRunner {
         clearInterval(snapshotTimer);
         stopProbe();
 
-        this.finalizeRun(runRecord, metrics, rateLimiter.getTargetQps(performance.now() - startMs));
+        await this.finalizeRun(runRecord, metrics, rateLimiter.getTargetQps(performance.now() - startMs));
       } catch (err) {
         clearInterval(snapshotTimer);
         stopProbe();
-        this.finalizeRun(runRecord, metrics, 0, err instanceof Error ? err.message : String(err));
+        await this.finalizeRun(runRecord, metrics, 0, err instanceof Error ? err.message : String(err));
         console.error('[LoadRunner] Multi-worker run error:', err);
       } finally {
         clearInterval(refillTimer);
         stopProbe();
-        await Promise.allSettled(handles.map((h) => h.worker.terminate()));
+        await releaseWorkers();
         this.activeWorkers = [];
         this.activeRun = null;
         this.activeMetrics = null;
@@ -1189,16 +1214,30 @@ class SingleLoadRunner {
         this.activeLoopPromise = null;
         this.deps.onRunStateChange?.(runRecord);
         this.onFinished?.(runRecord.id);
-        void this.deps.channelPool?.resumeChannels(selectedChannelIds);
+        void this.deps.channelPool?.resumeChannels(selectedChannels.filter(c=>!isSmsHttp(c.protocol)).map(c=>c.id));
       }
     })();
 
     return runRecord;
   }
 
-  private finalizeRun(
+  private persistSnapshot(run:TestRunRecord,snap:MetricsSnapshot) {
+    const store=this.deps.db.storage;
+    store.flush();
+    const fast=run.config.executionMode==='performance';
+    const save=!fast || Math.floor(snap.elapsedMs/1000)%5===0;
+    const tick=store.adapter.call('saveTick',run.id,snap,!fast && run.config.enableReportTracking,save)
+      .then(updated=>{
+        if(this.activeRun?.id!==run.id) return;
+        this.pushActiveSnapshot(updated);
+        this.deps.onMetricsTick?.(updated);
+      });
+    store.track(tick,run.id);
+  }
+
+  private async finalizeRun(
     run: TestRunRecord, metrics: MetricsCollector, targetQps: number, failureReason?: string
-  ): void {
+  ): Promise<void> {
     const snap = this.attachProbeStats(metrics.snapshot(targetQps, true));
     if (failureReason === undefined && !this.stopRequested && run.config.loadMode === 'fixed_count'
       && snap.totalLogicalSent !== run.config.totalMessages) {
@@ -1212,8 +1251,15 @@ class SingleLoadRunner {
     run.finishedAt = new Date().toISOString();
     run.summary = snap;
     run.failedSamples = metrics.getFailedSamples();
-    this.deps.db.appendRunSnapshot(run.id, snap);
-    this.deps.db.updateTestRun(run.id, status, snap, run.finishedAt, run.failedSamples);
+    try {
+      Object.assign(snap,await this.deps.db.storage.finish(run));
+    } catch (e) {
+      run.status=snap.status='failed';
+      snap.failureReason='持久化任务失败：'+(e instanceof Error?e.message:String(e));
+      // Never overwrite a terminal task after IPC loss.
+      try { this.deps.db.markStorageFailure(run.id,snap,run.finishedAt); }
+      catch(error) { console.error('[storage] 无法标记失败',error); }
+    }
     this.deps.onMetricsTick?.(snap);
     if (run.config.webhookUrl) void sendRunWebhookNotification(run.config.webhookUrl, run);
   }
@@ -1292,9 +1338,7 @@ class SingleLoadRunner {
           this.stopRequested = true;
         }
       }
-      this.pushActiveSnapshot(snap);
-      this.deps.db.appendRunSnapshot(runRecord.id, snap);
-      this.deps.onMetricsTick?.(snap);
+      this.persistSnapshot(runRecord,snap);
     }, 1000);
 
     const yieldTick = (qps: number) =>
@@ -1307,6 +1351,7 @@ class SingleLoadRunner {
 
     try {
       while (!this.stopRequested) {
+        if (this.deps.db.storage.busy) { await new Promise(r=>setTimeout(r,4)); continue; }
         if (pools.length === 0) {
           break;
         }
@@ -1428,8 +1473,9 @@ class SingleLoadRunner {
                 try {
                   const ack = await client.submit(submission);
                   if (ack.result === 0) {
-                    if (config.enableReportTracking) {
-                      this.deps.db.receipts.write([submissionTargets(client, ack, submission, scCategory)], runRecord.id);
+                    if (config.enableReportTracking && config.executionMode!=='performance') {
+                      const storage=this.deps.db.storage;
+                      storage.track(storage.enqueue([submissionTargets(client,ack,submission,scCategory)],runRecord.id),runRecord.id);
                     }
                     metrics.recordSubmitSuccess(
                       pool.config.id,
@@ -1508,11 +1554,11 @@ class SingleLoadRunner {
         const st = collectPoolRuntimeState(p);
         metrics.updateChannelPoolState(p.config.id, st.activeConns, 0, st.totalCap, st.httpStats);
       }
-      this.finalizeRun(runRecord, metrics, rateLimiter.getTargetQps(performance.now() - startMs));
+      await this.finalizeRun(runRecord, metrics, rateLimiter.getTargetQps(performance.now() - startMs));
     } catch (err) {
       clearInterval(snapshotTimer);
       stopProbe();
-      this.finalizeRun(runRecord, metrics, 0, err instanceof Error ? err.message : String(err));
+      await this.finalizeRun(runRecord, metrics, 0, err instanceof Error ? err.message : String(err));
       console.error('[LoadRunner] Run error:', err);
     } finally {
       stopProbe();
@@ -1553,6 +1599,7 @@ class SingleLoadRunner {
 }
 
 export class LoadRunner {
+  workerLoad(){return Array.from(this.runners.values()).flatMap(r=>r.workerLoad());}
   private readonly deps: LoadRunnerDeps;
   private readonly runners = new Map<string, SingleLoadRunner>();
   private readonly channelLocks = new Map<string, string>();
@@ -1743,7 +1790,7 @@ export class LoadRunner {
     client.onReport = (rpt) => {
       reportMap.set(rpt.msgId, { event: rpt, receivedAtMs: performance.now() });
     };
-    observeReceipts(client, event => this.deps.db.receipts.write([event]));
+    persistClient(client,this.deps.db.storage);
 
     const segmentResults: SingleSendSegmentResult[] = [];
     const useUnsplit = isSmsHttp(channel.protocol) ||
@@ -1925,7 +1972,7 @@ export class LoadRunner {
     client.onReport = (rpt) => {
       reportMap.set(rpt.msgId, { event: rpt, receivedAtMs: performance.now() });
     };
-    observeReceipts(client, event => this.deps.db.receipts.write([event]));
+    persistClient(client,this.deps.db.storage);
 
     const cases: ConformanceCaseResult[] = [];
     try {

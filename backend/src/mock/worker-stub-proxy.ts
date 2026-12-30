@@ -33,6 +33,7 @@ interface WorkerOutboundMsg {
 }
 
 export interface WorkerStubProxyOptions {
+  dbPath?: string;
   initialConfig: MockGatewayConfig;
   accounts: StubAccount[];
   rules: StubRule[];
@@ -82,6 +83,7 @@ export class WorkerStubProxy {
         execArgv: [],
         workerData: {
           __workerEntry: workerUrl.href,
+          dbPath:options.dbPath,
           config: this.latestConfig,
           accounts: options.accounts,
           rules: options.rules,
@@ -90,6 +92,7 @@ export class WorkerStubProxy {
     } else {
       this.worker = new Worker(workerUrl, {
         workerData: {
+          dbPath:options.dbPath,
           config: this.latestConfig,
           accounts: options.accounts,
           rules: options.rules,
@@ -208,6 +211,7 @@ export class WorkerStubProxy {
     });
   }
 
+  workerLoad(){return this.worker.performance.eventLoopUtilization().utilization;}
   getConfig(): MockGatewayConfig {
     return { ...this.latestConfig };
   }

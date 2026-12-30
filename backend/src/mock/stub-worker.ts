@@ -14,6 +14,7 @@ import { SmppMockServer } from '../protocols/smpp/mock-server.js';
 import { StubEngine } from './stub-engine.js';
 
 interface WorkerInitData {
+  dbPath?:string;
   config: MockGatewayConfig;
   accounts: StubAccount[];
   rules: StubRule[];
@@ -108,6 +109,7 @@ function createServer(cfg: MockGatewayConfig) {
   }
   if (cfg.protocol === 'http_gw' || cfg.protocol === 'http_plain' || cfg.protocol === 'http_techown') {
     return new HttpGwMockServer({
+      dbPath:init.dbPath,
       initialConfig: cfg,
       stubEngine,
       onInboxItem: handler.onInboxItem,

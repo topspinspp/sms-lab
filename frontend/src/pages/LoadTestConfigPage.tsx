@@ -175,6 +175,7 @@ export interface LoadTestDraftState {
   probeEnabled?: boolean;
   probeIntervalSec?: number;
   probeContent?: string;
+  executionMode?:LoadTestConfig['executionMode'];
   enableReportTracking: boolean;
   drainTimeoutSec: number;
   normalizeCrlf: boolean;
@@ -278,6 +279,7 @@ export function LoadTestConfigPage({
   const [probeEnabled, setProbeEnabled] = useState(draft?.probeEnabled ?? false);
   const [probeIntervalSec, setProbeIntervalSec] = useState(draft?.probeIntervalSec ?? 5);
   const [probeContent, setProbeContent] = useState(draft?.probeContent ?? '');
+  const [executionMode,setMode]=useState<NonNullable<LoadTestConfig['executionMode']>>(draft?.executionMode ?? 'standard');
   const [enableReportTracking, setEnableReportTracking] = useState(
     draft?.enableReportTracking ?? true
   );
@@ -368,6 +370,7 @@ export function LoadTestConfigPage({
       probeEnabled,
       probeIntervalSec,
       probeContent,
+      executionMode,
       enableReportTracking,
       drainTimeoutSec,
       normalizeCrlf,
@@ -418,6 +421,7 @@ export function LoadTestConfigPage({
     probeEnabled,
     probeIntervalSec,
     probeContent,
+    executionMode,
     enableReportTracking,
     drainTimeoutSec,
     normalizeCrlf,
@@ -483,6 +487,7 @@ export function LoadTestConfigPage({
     } else {
       setProbeEnabled(false);
     }
+    setMode(cfg.executionMode ?? 'standard');
     setEnableReportTracking(cfg.enableReportTracking);
     setDrainTimeoutSec(cfg.drainTimeoutSec);
     setNormalizeCrlf(cfg.normalizeCrlf);
@@ -829,6 +834,8 @@ export function LoadTestConfigPage({
           }
         : undefined,
       scenarios,
+      acceptReducedRetention:executionMode==='performance',
+      executionMode,
       enableReportTracking,
       drainTimeoutSec,
       normalizeCrlf,
@@ -930,7 +937,8 @@ export function LoadTestConfigPage({
     const targets = cfg.channelIds.map((id) => channels.find((ch) => ch.id === id)!);
     const expected = targets.map((ch) => dispatchTarget(ch, mocks));
     const start = () => submitRun(cfg, expected);
-    if (expected.some((target) => !target.local)) {
+    const external = expected.some((target) => !target.local);
+    if (external || cfg.executionMode==='performance') {
       const unit = cfg.rateLimitUnit === 'sms' ? '条' : cfg.rateLimitUnit === 'pdu' ? 'PDU' : '条逻辑短信';
       const peak = cfg.loadMode === 'stages' ? Math.max(...(cfg.stages ?? []).flatMap((s) => [s.startQps, s.endQps])) :
         cfg.loadMode === 'step' ? cfg.stepMaxQps : cfg.loadMode === 'burst' ? cfg.burstPeakQps : cfg.targetQps;
@@ -939,8 +947,8 @@ export function LoadTestConfigPage({
       const list = targets.map((ch, i) => (expected[i].local ? '本机' : '外部') +
         ' · ' + ch.name + '（' + ch.host + ':' + ch.port + '）').join('\n');
       confirm({
-        title: '确认外部通道压测',
-        detail: list + '\n总峰值 ' + peak.toLocaleString() + ' ' + unit + '/秒，' + volume +
+        title: external ? '确认外部通道压测' : '确认极限性能模式',
+        detail: (cfg.executionMode==='performance' ? '不保留逐条提交关联，无法保证跨重启去重、补记与精确计费。波形每 5 秒采样。\n' : '') + list + '\n总峰值 ' + peak.toLocaleString() + ' ' + unit + '/秒，' + volume +
           '。批量和分片可能影响实际发送量，请核对目标与号码范围。',
         accept: '确认启动压测',
         run: start,
@@ -1890,6 +1898,24 @@ export function LoadTestConfigPage({
 
             {/* High-Speed Client Packet Capture & Multi-Core Worker Engine */}
             <div id="load-engine" tabIndex={-1} className="rounded-[8px] bg-bench/80 p-3.5 space-y-3 text-xs">
+              <label className="flex flex-wrap items-center gap-3 font-medium text-ink">
+                运行模式
+                <select aria-label="运行模式" className="work-input h-9 min-w-0" value={executionMode}
+                  onChange={e=>{
+                    const mode=e.target.value as typeof executionMode;
+                    setMode(mode);
+                    setPacketCaptureMode(mode==='verification'?'all':mode==='performance'?'off':'sample');
+                    if(mode==='verification') setEnableReportTracking(true);
+                  }}>
+                  <option value="standard">标准压测</option>
+                  <option value="performance">极限性能</option>
+                  <option value="verification">完整业务验证</option>
+                </select>
+              </label>
+              <p className={executionMode==='performance'?'text-warn':'text-ink-2'}>
+                {executionMode==='performance'?'关闭抓包，波形每 5 秒采样。仅统计运行期报告，不保留逐条提交关联，无法保证补记和精确计费。':
+                  executionMode==='verification'?'强制开启抓包和回执追踪。可靠推送须在对应挡板实例单独启用。':'保留当前追踪和抓包设置，启用回执追踪后登记逐条提交。'}
+              </p>
               <div className="grid grid-cols-1 gap-3 lg:grid-cols-[1.35fr_1fr]">
                 <div>
                   <div className="mb-1.5 flex items-center justify-between">
@@ -1907,7 +1933,7 @@ export function LoadTestConfigPage({
                   <div className="grid h-9 grid-cols-3 rounded-[6px] border border-line bg-well p-0.5 text-xs">
                     <button
                       type="button"
-                      onClick={() => setPacketCaptureMode('all')}
+                      disabled={executionMode!=='standard'} onClick={() => setPacketCaptureMode('all')}
                       className={`rounded-[4px] font-medium transition-colors ${
                         packetCaptureMode === 'all'
                           ? 'bg-panel text-ink shadow-xs'
@@ -1918,7 +1944,7 @@ export function LoadTestConfigPage({
                     </button>
                     <button
                       type="button"
-                      onClick={() => setPacketCaptureMode('sample')}
+                      disabled={executionMode!=='standard'} onClick={() => setPacketCaptureMode('sample')}
                       className={`rounded-[4px] font-medium transition-colors ${
                         packetCaptureMode === 'sample'
                           ? 'bg-panel text-brand shadow-xs'
@@ -1929,7 +1955,7 @@ export function LoadTestConfigPage({
                     </button>
                     <button
                       type="button"
-                      onClick={() => setPacketCaptureMode('off')}
+                      disabled={executionMode!=='standard'} onClick={() => setPacketCaptureMode('off')}
                       className={`rounded-[4px] font-medium transition-colors ${
                         packetCaptureMode === 'off'
                           ? 'bg-brand text-white shadow-xs'
@@ -2018,7 +2044,7 @@ export function LoadTestConfigPage({
                 <label className="flex cursor-pointer items-center gap-2">
                   <input
                     type="checkbox"
-                    checked={enableReportTracking}
+                    disabled={executionMode==='verification'} checked={enableReportTracking}
                     onChange={(e) => setEnableReportTracking(e.target.checked)}
                     className="accent-brand"
                   />

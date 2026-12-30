@@ -286,7 +286,10 @@ test('v1.6.0 migrations preserve first state and cost, separate prior conflicts,
     db.receipts.write([report('DELIVRD'),report('DELIVRD')]);
     db.close();
     const legacy = new DatabaseSync(file);
-    legacy.exec(`DROP TRIGGER dr_remove_changes;
+    legacy.exec(`DROP TRIGGER dr_total_delete;
+      DROP TABLE receipt_totals;
+      DROP INDEX dr_pending;
+      DROP TRIGGER dr_remove_changes;
       DROP TABLE receipt_changes;
       ALTER TABLE delivery_receipts DROP COLUMN corrections;
       ALTER TABLE delivery_receipts DROP COLUMN latestTime;

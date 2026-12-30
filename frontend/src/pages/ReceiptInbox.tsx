@@ -58,6 +58,7 @@ export function ReceiptInbox({ runs, initialRun, reload, openRun }: {
 }) {
   const [draft, setDraft] = useState({ ...empty, runId: initialRun });
   const [query, setQuery] = useState({ ...draft, offset: 0 });
+  const [pages,setPages]=useState<{beforeAt:string;beforeId:number}[]>([]);
   const [page, setPage] = useState<ReceiptPage>();
   const [error, setError] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -77,6 +78,8 @@ export function ReceiptInbox({ runs, initialRun, reload, openRun }: {
     const request = async () => {
       setBusy(true);
       const params = new URLSearchParams({ limit: String(size) });
+      const before=pages[query.offset/size-1];
+      if(before){params.set('beforeAt',before.beforeAt);params.set('beforeId',String(before.beforeId));}
       for (const [k, v] of Object.entries(query)) if (String(v).trim()) params.set(k, String(v).trim());
       try {
         const data = await api.listReceipts(params);
@@ -93,7 +96,7 @@ export function ReceiptInbox({ runs, initialRun, reload, openRun }: {
     };
     void request();
     return () => { cancelled = true; clearTimeout(timer); };
-  }, [query, version, auto]);
+  }, [query, version, auto,pages]);
 
   function review(row: ReceiptItem, approve: boolean) {
     const eventId = row.pendingId;
@@ -156,7 +159,7 @@ export function ReceiptInbox({ runs, initialRun, reload, openRun }: {
       <div className="grid gap-3 sm:grid-cols-2">
         <label className="min-w-0">历史任务<select className={input} value={importRun}
           onChange={e => {setImportRun(e.target.value); setChannel('');}}>
-          <option value="">请选择任务</option>{runs.filter(r => r.finishedAt && r.config.enableReportTracking).map(r =>
+          <option value="">请选择任务</option>{runs.filter(r => r.finishedAt && r.config.enableReportTracking && r.config.executionMode!=='performance').map(r =>
             <option key={r.id} value={r.id}>{runLabel(r)}</option>)}
         </select></label>
         <label className="min-w-0">原提交通道<select className={input} value={channel} onChange={e => setChannel(e.target.value)}>
@@ -239,7 +242,11 @@ export function ReceiptInbox({ runs, initialRun, reload, openRun }: {
       <div className="flex flex-wrap items-center justify-end gap-3">
         <button className={button} disabled={!query.offset || busy} onClick={() => setQuery({ ...query, offset: query.offset-size })}>上一页</button>
         <span>第 {query.offset / size + 1} 页 / 共 {Math.max(1, Math.ceil(page.total / size))} 页</span>
-        <button className={button} disabled={query.offset + size >= page.total || busy} onClick={() => setQuery({ ...query, offset: query.offset+size })}>下一页</button>
+        <button className={button} disabled={query.offset + size >= page.total || busy} onClick={() => {
+          const last=page.items.at(-1);
+          if(last) setPages([...pages.slice(0,query.offset/size),{beforeAt:last.lastAt,beforeId:last.receiptId}]);
+          setQuery({ ...query, offset: query.offset+size });
+        }}>下一页</button>
       </div>
     </>}
   </section>;

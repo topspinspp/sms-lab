@@ -90,6 +90,8 @@ describe('Plain and Techown HTTP submit, push and pull', () => {
         assert.equal(edited.status, 400);
       }
       const c = createSmsClient({ ...channel(protocol), httpCallbackHost: '0.0.0.0', httpCallbackPort: port(protocol) + 10 });
+      const stored:string[]=[];
+      c.persistReports=async batch=>{stored.push(...batch.map(r=>r.msgId));};
       try {
         await c.connect();
         const res = await fetch(push(protocol) + '?' + new URLSearchParams(protocol === 'http_plain'
@@ -97,6 +99,7 @@ describe('Plain and Techown HTTP submit, push and pull', () => {
           : { op: 'dr', sa: phone, id: '0000123', su: 'DELIVRD', di: '1' }));
         assert.equal(res.status, 200);
         assert.equal(await res.text(), '0');
+        assert.deepEqual(stored,['0000123']);
       } finally { await c.disconnect(); }
     }
   });

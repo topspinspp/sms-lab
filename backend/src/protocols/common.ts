@@ -160,6 +160,7 @@ export interface ISmsClient {
   getSocketStats?(): ClientSocketStats;
   cork?(): void;
   uncork?(): void;
+  persistReports?: (batch: DeliveryReportEvent[]) => Promise<void>;
   onReceipt?: (event: DeliveryReportEvent) => void;
   onReport?: (event: DeliveryReportEvent) => void;
   onDeliver?: (event: MoDeliverEvent) => void;

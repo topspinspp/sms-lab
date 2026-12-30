@@ -11,6 +11,7 @@ import {
   type StubSessionInfo,
   type UdhMode,
 } from '@sms-lab/shared';
+import { PushJournal, type PushItem } from '../http-sms/journal.js';
 import { SmsOutbox } from '../http-sms/outbox.js';
 import { moRow, parseRequest, readSubmission, reportRow, submitReply, timestamp,
   type EventRow, type Reply, type Submission } from '../http-sms/codec.js';
@@ -40,6 +41,7 @@ interface AccountCounter {
 }
 
 export interface HttpGwMockServerOptions {
+  dbPath?: string;
   initialConfig: MockGatewayConfig;
   stubEngine: StubEngine;
   onInboxItem: (item: MockInboxItem) => void;
@@ -77,7 +79,23 @@ export class HttpGwMockServer {
     }));
   });
 
+  private journal?:PushJournal;
+  private readonly dbPath?: string;
+  private reliable() {
+    if (!this.config.httpReliablePush) return;
+    if(!this.dbPath || this.dbPath===':memory:') throw Error('可靠推送需要文件数据库');
+    return this.journal ??=new PushJournal(this.dbPath,()=>this.config,this.outbox,(ok,op,account,ms)=>{
+      if(!ok) this.recordErrorCode(op==='mo'?'MO_PUSH_FAILED':'DR_PUSH_FAILED',account);
+      else if(op==='dr'){
+        this.config.totalReportsSent++;
+        this.getOrCreateAccCounter(account).reportsSent++;
+        this.reportRespTracker.recordDirect(ms);
+      }
+    });
+  }
+
   constructor(options: HttpGwMockServerOptions) {
+    this.dbPath=options.dbPath;
     this.stubEngine = options.stubEngine;
     this.config = {
       ...options.initialConfig,
@@ -201,6 +219,7 @@ export class HttpGwMockServer {
 
   updateConfig(patch: Partial<MockGatewayConfig>): MockGatewayConfig {
     this.config = { ...this.config, ...patch };
+    if(this.config.running && isSmsHttp(this.config.protocol) && this.config.httpReliablePush) this.reliable();
     return this.getConfig();
   }
 
@@ -289,6 +308,7 @@ export class HttpGwMockServer {
 
   async start(): Promise<void> {
     if (this.server) return;
+    if(this.config.httpReliablePush && (!this.dbPath || this.dbPath===':memory:')) throw Error('可靠推送需要文件数据库');
     await new Promise<void>((resolve, reject) => {
       const srv = http.createServer((req, res) => this.handleHttpRequest(req, res));
       srv.on('connection', (sock) => {
@@ -312,6 +332,9 @@ export class HttpGwMockServer {
         });
         this.server = srv;
         this.config.running = true;
+        if(isSmsHttp(this.config.protocol) && this.config.httpReliablePush) {
+          try { this.reliable(); } catch(e) {srv.close(); this.server=null;this.config.running=false;reject(e);return;}
+        }
         this.config.lastError = undefined;
         this.tpsTimer = setInterval(() => {
           this.config.inboundSubmitTps = Math.max(0, this.config.totalReceived - this.prevReceived);
@@ -339,6 +362,8 @@ export class HttpGwMockServer {
     this.config.inboundSubmitTps = 0;
     this.config.outboundReportTps = 0;
     this.wheel.clear();
+    this.journal?.close();
+    this.journal=undefined;
     this.outbox.clear();
     this.reportRespTracker.reset();
     this.sessions.clear();
@@ -445,6 +470,8 @@ export class HttpGwMockServer {
       const now = timestamp();
       row = { ...row, id: this.smsId(now), ...(protocol === 'http_techown' && { sd: now }) };
     }
+    const durable=this.reliable();
+    if(durable) { durable.save([{account,row,delay:0}]); return true; }
     return this.outbox.enqueue(account, row, url, {
       protocol, method: this.config.httpSmsPushMethod, batchSize: this.config.httpPlainBatchSize,
       user: this.config.httpPlainPushUser, password: this.config.httpPlainPushPassword,
@@ -477,14 +504,15 @@ export class HttpGwMockServer {
         cmd: HTTP_GW_CMD.SEND_RESP, commandName: protocol.toUpperCase() + '_SUBMIT_RESP',
         seq: this.msgSeq++, statusCode: 200, body: typeof reply === 'string' ? { reply } : reply,
       }));
-      this.reply(res, reply);
-      if (code) return;
+      if(code) return this.reply(res,reply);
+      const jobs:PushItem[]=[];
+      const accepted:MockInboxItem[]=[];
       const rawPayload = this.config.performanceMode ? null : Buffer.from(s.content, 'utf16le').swap16();
       ids.forEach((id, i) => {
         if (!id) return;
         const phone = s.phones[i];
         if (rawPayload) {
-          this.onInboxItem(buildMockInboxItem({
+          accepted.push(buildMockInboxItem({
             protocol, phone, spId: s.ext, msgId: id, msgFmt: 8, tpUdhi: 0,
             rawPayload, reassembler: this.reassembler,
           }));
@@ -499,6 +527,10 @@ export class HttpGwMockServer {
           this.recordErrorCode('REPORT_DROP', s.account);
           return;
         }
+        if(this.config.httpReliablePush){
+          jobs.push({account:s.account,row:reportRow(protocol,s,id,i,rpt.reportStat,time),delay:rpt.reportDelayMs});
+          return;
+        }
         const report = () => {
           if (rpt.reportAction === 'fail') this.recordErrorCode('RPT_' + rpt.reportStat, s.account);
           this.queueEvent(s.account, reportRow(protocol, s, id, i, rpt.reportStat, time), session);
@@ -506,6 +538,15 @@ export class HttpGwMockServer {
         if (rpt.reportDelayMs) this.wheel.schedule(report, rpt.reportDelayMs);
         else report();
       });
+      try {
+        if(jobs.length) this.reliable()!.save(jobs);
+      } catch {
+        this.recordErrorCode('OUTBOX_WRITE_FAILED',s.account);
+        this.reply(res,{success:false,error:'推送任务写入失败'},503);
+        return;
+      }
+      this.reply(res,reply);
+      for(const item of accepted) this.onInboxItem(item);
     };
     if (decision.submitDelayMs) this.wheel.schedule(send, decision.submitDelayMs);
     else send();
@@ -605,7 +646,11 @@ export class HttpGwMockServer {
       }
 
       if (sms?.pull) {
-        const data = this.outbox.pull(sms);
+        let data:EventRow[];
+        try {
+          data=this.outbox.pull(sms);
+          if(!data.length) data=this.reliable()?.pull(sms) ?? [];
+        } catch {return this.reply(res,{success:false,error:'取件失败'},503);}
         for (const row of data) if (row.op === 'dr') this.sentReport(session);
         return this.reply(res, { success: true, data });
       }

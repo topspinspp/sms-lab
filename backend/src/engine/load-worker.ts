@@ -1,3 +1,4 @@
+import { SmsHttpClient } from '../protocols/http-sms/client.js';
 import { observeReceipts, submissionTargets, type ReceiptEvent } from './receipt-events.js';
 import { parentPort, workerData } from 'node:worker_threads';
 import {
@@ -187,12 +188,26 @@ async function main() {
   const { workerId, config, channelShards, workerChannelWeights, scenarios } = init;
   const receipts: ReceiptEvent[] = [];
   const seenReceipts = new Set<string>();
+  let outstanding = 0;
+  let bufferedRows = 0;
+  let batchTimer: NodeJS.Timeout | undefined;
   const flushReceipts = () => {
-    if (receipts.length) port.postMessage({ type: 'receipts', receipts: receipts.splice(0) });
+    clearTimeout(batchTimer);
+    batchTimer = undefined;
+    if (!receipts.length) return;
+    outstanding++;
+    bufferedRows = 0;
+    port.postMessage({ type: 'receipts', receipts: receipts.splice(0) });
   };
   const emitReceipt = (event: ReceiptEvent) => {
+    // One batch submit may represent up to 1,000 recipients. Bound the IPC
+    // batch in the same units used by the storage queue.
+    const rows = event.type === 'targets' ? Math.max(1, event.targets.length) : 1;
+    if (bufferedRows + rows > 256) flushReceipts();
     receipts.push(event);
-    if (receipts.length >= 256) flushReceipts();
+    bufferedRows += rows;
+    if (bufferedRows >= 256) flushReceipts();
+    else batchTimer ??= setTimeout(flushReceipts, 8);
   };
   const messages = createMessageSource(config, scenarios, init.cursors);
 
@@ -463,7 +478,8 @@ async function main() {
             }
           };
         }
-        observeReceipts(client, emitReceipt, seenReceipts);
+        if(client instanceof SmsHttpClient) client.sendOnly=true;
+        else if(config.executionMode!=='performance') observeReceipts(client, emitReceipt, seenReceipts);
         clients.push(client);
         pendingConnects.push(client);
       };
@@ -510,7 +526,12 @@ async function main() {
     startResolve = resolve;
   });
 
-  port.on('message', (msg: { type: string; qps?: number; channelId?: string }) => {
+  port.on('message', (msg: { type: string; qps?: number; channelId?: string; report?:import('../protocols/common.js').DeliveryReportEvent }) => {
+    if(msg.type==='committed'){outstanding--;return;}
+    if(msg.type==='httpReport' && msg.report){
+      pools.find(p=>p.config.id===msg.report!.channelId)?.clients[0]?.onReport?.(msg.report);
+      return;
+    }
     if (msg.type === 'start') {
       startResolve?.();
     } else if (msg.type === 'stop') {
@@ -551,7 +572,7 @@ async function main() {
       const inFlight = p ? p.clients.reduce((acc, c) => acc + c.getInFlight(), 0) : 0;
       const windowCap = p ? p.clients.reduce((acc, c) => acc + c.getWindowSize(), 0) : 0;
       let httpStats: ClientSocketStats | undefined;
-      if (p?.config.protocol === 'http_v3') {
+      if (p && (p.config.protocol === 'http_v3' || p.config.protocol==='http_plain' || p.config.protocol==='http_techown')) {
         let a = 0;
         let f = 0;
         let q = 0;
@@ -701,7 +722,7 @@ async function main() {
       }
 
       const currentQps = rateLimiter.getTargetQps(elapsed);
-      if (inFlightDispatchPromises.size >= totalCap * 3) {
+      if (outstanding >= 4 || inFlightDispatchPromises.size >= totalCap * 3) {
         await yieldTick(currentQps);
         continue;
       }
@@ -799,7 +820,10 @@ async function main() {
                 const ack = await client.submit(submission);
                 const catAfter = scCategory ? getCatDelta(scCategory) : undefined;
                 if (ack.result === 0) {
-                  if (config.enableReportTracking) emitReceipt(submissionTargets(client, ack, submission, scCategory));
+                  if (config.enableReportTracking && (config.executionMode!=='performance' || client instanceof SmsHttpClient)) {
+                    emitReceipt(submissionTargets(client, ack, submission, scCategory));
+                    if(client instanceof SmsHttpClient && receipts.length===1) setImmediate(flushReceipts);
+                  }
                   consecutiveFailures = 0;
                   dPduSuccess++;
                   dRespCount++;
@@ -867,6 +891,7 @@ async function main() {
     port.postMessage({ type: 'draining', workerId });
     await Promise.allSettled(Array.from(inFlightDispatchPromises));
 
+    flushReceipts();
     const drainMs = Math.max(0, (config.drainTimeoutSec ?? 3) * 1000);
     if (drainMs > 0 && config.enableReportTracking) {
       const drainStart = Date.now();

@@ -1,3 +1,4 @@
+import { SystemMonitor } from './api/system.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -89,6 +90,7 @@ export function installDaemonSignalGuard(
 }
 
 export async function createSmsLabApp(options: SmsLabAppOptions = {}) {
+  if ((process.env.SMS_LAB_DB_DRIVER || 'sqlite') !== 'sqlite') throw Error('此版本仅支持 sqlite 驱动');
   const db = new SmsLabDatabase(options.dbPath);
   const recovered = db.recoverInterruptedRuns();
   if (recovered > 0) {
@@ -96,6 +98,8 @@ export async function createSmsLabApp(options: SmsLabAppOptions = {}) {
       `[SMS-Lab] Marked ${recovered} load test run(s) interrupted by a previous shutdown as failed.`
     );
   }
+  const storage = db.storage;
+  const monitor = new SystemMonitor(db);
   const packetCapture = new PacketCaptureBuffer(500);
 
   const app = express();
@@ -178,6 +182,7 @@ export async function createSmsLabApp(options: SmsLabAppOptions = {}) {
   app.use(
     '/api',
     createApiRouter({
+      monitor,
       db,
       mockManager,
       packetCapture,
@@ -210,7 +215,7 @@ export async function createSmsLabApp(options: SmsLabAppOptions = {}) {
       }
     }
     res.setHeader('Content-Type', 'text/plain; version=0.0.4; charset=utf-8');
-    res.send(formatPrometheusMetrics({ mockManager, loadRunner }));
+    res.send(formatPrometheusMetrics({ mockManager, loadRunner })+monitor.prometheus());
   });
 
   // Serve built frontend in production or when frontend/dist exists
@@ -256,6 +261,8 @@ export async function createSmsLabApp(options: SmsLabAppOptions = {}) {
   } catch (err) {
     await mockManager.stopAll().catch(() => {});
     wsHub.close();
+    monitor.close();
+    await db.drainStorage();
     db.close();
     throw err;
   }
@@ -263,7 +270,15 @@ export async function createSmsLabApp(options: SmsLabAppOptions = {}) {
   const address = server.address();
   const actualPort = typeof address === 'object' && address ? address.port : port;
 
+  const maintain = () => {
+    const wave=Number(process.env.SMS_LAB_WAVE_DAYS),trace=Number(process.env.SMS_LAB_TRACE_DAYS);
+    if(wave || trace) storage.track(storage.adapter.call('compactHistory',wave,trace));
+  };
+  const maintenance=setInterval(maintain,3600000);
+  maintenance.unref();
+  maintain();
   const shutdown = async () => {
+    clearInterval(maintenance);
     await loadRunner.stopRun().catch(() => {});
     await httpV3CallbackReceiver.stop().catch(() => {});
     await channelPool.shutdown().catch(() => {});
@@ -272,6 +287,8 @@ export async function createSmsLabApp(options: SmsLabAppOptions = {}) {
     server.closeIdleConnections?.();
     server.closeAllConnections?.();
     await new Promise<void>((resolve) => server.close(() => resolve()));
+    monitor.close();
+    await db.drainStorage();
     db.close();
   };
 

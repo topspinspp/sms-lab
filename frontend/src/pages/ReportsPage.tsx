@@ -727,11 +727,13 @@ export function ReportsPage({
               <span>重复 {summary?.totalReportsDuplicate ?? 0}</span>
               <span>冲突 {summary?.totalReportConflicts ?? 0}</span>
               <span>已修正 {summary?.totalReportCorrections ?? 0}</span>
-              <span>计费 {summary?.totalBilledCost ?? 0}</span>
+              <span>{detail.run.config.executionMode==='performance'?'运行期计费估算':'计费'} {summary?.totalBilledCost ?? 0}</span>
               <span className="text-brand">迟到补记 {summary?.lateReports ?? 0}</span>
+              {detail.run.config.executionMode==='performance' ?
+                <span className="text-warn">极限性能模式未保留提交索引，无法补记历史回执。</span> :
               <button className="ml-auto font-medium text-brand" onClick={() => {
                 setReceiptRun(detail.run.id); setReportDomain('receipts');
-              }}>查看任务回执 →</button>
+              }}>查看任务回执 →</button>}
               {!!(summary?.lateReports || summary?.totalReportCorrections) && <p className="w-full">汇总已更新，原始时序、延迟和失败样本保留运行期记录。</p>}
             </div>
             {/* Theme-aware Scope Chart Replay */}

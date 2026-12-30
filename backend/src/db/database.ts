@@ -1,3 +1,6 @@
+import { initJournal, retryPush, controlPush, pushOverview } from '../protocols/http-sms/journal.js';
+import { deflateRawSync, inflateRawSync } from 'node:zlib';
+import { SqliteAdapter, StoragePipeline } from './storage.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { ReceiptStore } from './receipts.js';
@@ -31,12 +34,24 @@ import {
   type TestRunStatus,
 } from '@sms-lab/shared';
 
+const decodeSnapshot = (v: string | Uint8Array): MetricsSnapshot =>
+  JSON.parse(typeof v === 'string' ? v : inflateRawSync(v).toString('utf8'));
+
 export class SmsLabDatabase {
+  private pipeline?: StoragePipeline;
+  get storage() { return this.pipeline ??= new StoragePipeline(new SqliteAdapter(this)); }
+  async drainStorage() { await this.pipeline?.close(); }
+  saveTick(id:string,snapshot:MetricsSnapshot,tracked:boolean,persist:boolean) {
+    if(tracked) this.receipts.reconcile(snapshot);
+    if(persist) this.appendRunSnapshot(id,snapshot);
+    return snapshot;
+  }
+
   private readonly db: DatabaseSync;
   readonly receipts: ReceiptStore;
-  private readonly dbFilePath: string;
+  readonly dbFilePath: string;
 
-  constructor(dbFilePath?: string) {
+  constructor(dbFilePath?: string, role?: 'reader'|'writer') {
     const targetPath =
       dbFilePath ??
       process.env.SMS_LAB_DB_PATH ??
@@ -47,12 +62,26 @@ export class SmsLabDatabase {
       fs.mkdirSync(path.dirname(targetPath), { recursive: true });
     }
 
-    this.db = new DatabaseSync(targetPath);
+    this.db = new DatabaseSync(targetPath,{readOnly:role==='reader'});
+    if(role) {
+      this.db.exec('PRAGMA busy_timeout=5000');
+      if(role==='writer') this.db.exec('PRAGMA synchronous=FULL');
+      this.receipts = new ReceiptStore(this.db,true);
+      return;
+    }
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;');
     this.initSchema();
+    initJournal(this.db);
     this.receipts = new ReceiptStore(this.db);
     this.seedDefaults();
   }
+
+  hasPushJobs(instanceId:string) {
+    return !!this.db.prepare('SELECT 1 FROM sms_push_jobs WHERE instance=? LIMIT 1').get(instanceId);
+  }
+  pushOverview(){return pushOverview(this.db);}
+  controlPush(op:'dr'|'mo',paused:boolean,tps:number){return controlPush(this.db,op,paused,tps);}
+  retryPush(ids:number[]){return retryPush(this.db,ids);}
 
   private initSchema(): void {
     this.db.exec(`
@@ -711,7 +740,8 @@ export class SmsLabDatabase {
     status: TestRunStatus,
     summary?: MetricsSnapshot,
     finishedAt?: string,
-    failedSamples?: FailedSample[]
+    failedSamples?: FailedSample[],
+    prune = true
   ): void {
     this.db
       .prepare(
@@ -725,7 +755,7 @@ export class SmsLabDatabase {
         id
       );
 
-    if (status === 'completed' || status === 'stopped' || status === 'failed') {
+    if (prune && (status === 'completed' || status === 'stopped' || status === 'failed')) {
       const envMax = Number(process.env.SMS_LAB_MAX_RUNS);
       const maxRuns = Number.isFinite(envMax) && envMax >= 1 ? Math.floor(envMax) : 200;
       this.pruneOldTestRuns(maxRuns);
@@ -749,11 +779,15 @@ export class SmsLabDatabase {
 
     if (staleRows.length === 0) return 0;
 
+    let removed=0;
     const delSnaps = this.db.prepare('DELETE FROM run_snapshots WHERE run_id = ?');
     const delRun = this.db.prepare('DELETE FROM test_runs WHERE id = ?');
     this.db.exec('BEGIN IMMEDIATE;');
     try {
+      const review=this.db.prepare('SELECT 1 FROM delivery_receipts WHERE runId=? AND pendingId IS NOT NULL AND hits>0 LIMIT 1');
       for (const row of staleRows) {
+        if(review.get(row.id)) continue;
+        removed++;
         delSnaps.run(row.id);
         delRun.run(row.id);
       }
@@ -771,7 +805,7 @@ export class SmsLabDatabase {
     } catch {
       // Ignore checkpoint error on :memory: databases
     }
-    return staleRows.length;
+    return removed;
   }
 
   appendAuditLog(entry: {
@@ -824,12 +858,50 @@ export class SmsLabDatabase {
     }));
   }
 
+  markStorageFailure(id:string,snap:MetricsSnapshot,at:string) {
+    this.db.prepare("UPDATE test_runs SET status='failed',summary_json=?,finished_at=? WHERE id=? AND status IN ('running','draining')")
+      .run(JSON.stringify(snap),at,id);
+  }
+  finishRun(run: TestRunRecord) {
+    const snap = run.summary!;
+    snap.runId=run.id;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      if (run.config.enableReportTracking && run.config.executionMode !== 'performance') {
+        this.receipts.reconcile(snap,true);
+      }
+      this.appendRunSnapshot(run.id,snap);
+      this.updateTestRun(run.id,run.status,snap,run.finishedAt,run.failedSamples,false);
+      this.db.exec('COMMIT');
+    } catch(e) { this.db.exec('ROLLBACK'); throw e; }
+    const max = Number(process.env.SMS_LAB_MAX_RUNS);
+    try { this.pruneOldTestRuns(Number.isFinite(max) && max>=1 ? Math.floor(max) : 200); }
+    catch (err) { console.error('历史清理失败',err); }
+    return snap;
+  }
+
+  // Optional age tiers. Keep terminal samples and the receipt ledger even when
+  // compacting old traces, so resends cannot create new billing entries.
+  compactHistory(waveDays:number,traceDays:number,now=Date.now()) {
+    const cutoff=(days:number)=>new Date(now-days*86400000).toISOString();
+    const valid=(v:number)=>Number.isInteger(v)&&v>=1&&v<=3650;
+    const wave=valid(waveDays)?this.db.prepare(`DELETE FROM run_snapshots WHERE id IN (
+      SELECT a.id FROM run_snapshots a JOIN test_runs r ON r.id=a.run_id
+      WHERE r.finished_at<? AND EXISTS (SELECT 1 FROM run_snapshots b WHERE b.run_id=a.run_id
+      AND b.elapsed_ms>a.elapsed_ms AND b.elapsed_ms<(a.elapsed_ms/60000+1)*60000) LIMIT 2000)`).run(cutoff(waveDays)).changes:0;
+    const trace=valid(traceDays)?this.db.prepare(`DELETE FROM receipt_changes WHERE eventId IN (
+      SELECT c.eventId FROM receipt_changes c JOIN delivery_receipts d USING(channelId,protocol,messageId,phone)
+      JOIN test_runs r ON r.id=d.runId WHERE r.finished_at<? AND d.lastAt<?
+      AND d.pendingId IS NULL AND c.action='duplicate' LIMIT 2000)`).run(cutoff(traceDays),cutoff(traceDays)).changes:0;
+    return {wave:Number(wave),trace:Number(trace)};
+  }
+
   appendRunSnapshot(runId: string, snapshot: MetricsSnapshot): void {
     this.db
       .prepare(
         `INSERT INTO run_snapshots (run_id, elapsed_ms, snapshot_json) VALUES (?, ?, ?)`
       )
-      .run(runId, Math.round(snapshot.elapsedMs), JSON.stringify(snapshot));
+      .run(runId, Math.round(snapshot.elapsedMs), deflateRawSync(JSON.stringify(snapshot),{level:1}));
   }
 
   /**
@@ -855,7 +927,8 @@ export class SmsLabDatabase {
       let summaryJson: string | null = null;
       if (last) {
         try {
-          const snap = JSON.parse(last.snapshot_json) as MetricsSnapshot;
+          const snap = decodeSnapshot(last.snapshot_json);
+          if(snap.channelMetrics && snap.errorCodes) this.receipts.reconcile(snap,true);
           snap.status = 'failed';
           summaryJson = JSON.stringify(snap);
         } catch {
@@ -929,7 +1002,7 @@ export class SmsLabDatabase {
         startedAt: String(row.started_at),
         finishedAt: row.finished_at ? String(row.finished_at) : undefined,
       },
-      snapshots: snapRows.map((s) => JSON.parse(s.snapshot_json) as MetricsSnapshot),
+      snapshots: snapRows.map((s) => decodeSnapshot(s.snapshot_json)),
     };
   }
 
@@ -2013,6 +2086,6 @@ export class SmsLabDatabase {
   }
 
   close(): void {
-    this.db.close();
+    if(this.db.isOpen) this.db.close();
   }
 }

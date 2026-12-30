@@ -362,6 +362,7 @@ export class MockManager {
     const handler = this.createHandler(cfg.protocol, cfg.name);
     if (this.stubWorkers) {
       return new WorkerStubProxy({
+        dbPath:this.db?.dbFilePath,
         initialConfig: cfg,
         accounts: this.stubEngine.getAccounts(),
         rules: this.stubEngine.getRulesWithHits(),
@@ -401,6 +402,7 @@ export class MockManager {
     }
     if (cfg.protocol === 'http_gw' || cfg.protocol === 'http_plain' || cfg.protocol === 'http_techown') {
       return new HttpGwMockServer({
+        dbPath:this.db?.dbFilePath,
         initialConfig: cfg,
         stubEngine: this.stubEngine,
         onInboxItem: handler.onInboxItem,
@@ -649,6 +651,7 @@ export class MockManager {
           patch[key] !== undefined && patch[key] !== (prev[key] ?? ''))) {
       throw Error('推送地址已修改，请重新填写或清除 Plain 推送密码');
     }
+    if(patch.httpReliablePush && (!this.db || this.db.dbFilePath===':memory:')) throw Error('可靠推送需要文件数据库');
     const updated = srv.updateConfig(patch);
     if ((portChanged || hostChanged) && prev.running) {
       await srv.stop();
@@ -684,6 +687,7 @@ export class MockManager {
     sgipCallbackHost?: string;
     sgipCallbackPort?: number;
     sgipCallbackPoolSize?: number;
+    httpReliablePush?:boolean;
     httpSmsPushMethod?: MockGatewayConfig['httpSmsPushMethod'];
     httpPlainBatchSize?: number;
     httpPlainPushUser?: string;
@@ -700,6 +704,7 @@ export class MockManager {
         throw new Error(`端口 ${input.port} 已被挡板「${ec.name}」占用`);
       }
     }
+    if(input.httpReliablePush && (!this.db || this.db.dbFilePath===':memory:')) throw Error('可靠推送需要文件数据库');
     const id = input.id ?? `stub-${crypto.randomBytes(4).toString('hex')}`;
     if (this.servers.has(id)) {
       throw new Error(`挡板实例 ID "${id}" 已存在`);
@@ -729,6 +734,7 @@ export class MockManager {
       sgipCallbackHost: input.sgipCallbackHost ?? (input.protocol === 'sgip12' ? 'auto' : undefined),
       sgipCallbackPort: input.sgipCallbackPort ?? (input.protocol === 'sgip12' ? 8802 : undefined),
       sgipCallbackPoolSize: input.sgipCallbackPoolSize,
+      httpReliablePush:input.httpReliablePush,
       httpSmsPushMethod: input.httpSmsPushMethod,
       httpPlainBatchSize: input.httpPlainBatchSize,
       httpPlainPushUser: input.httpPlainPushUser,
@@ -770,7 +776,13 @@ export class MockManager {
     if (srv.getConfig().isBuiltin) {
       throw new Error('内置协议挡板不可删除，可点击「停止网关」禁用');
     }
+    if(this.db?.hasPushJobs(id)) throw Error('仍有可靠推送或待拉取任务，处理完毕后再删除挡板');
+    const running=srv.getConfig().running;
     await srv.stop();
+    if(this.db?.hasPushJobs(id)) {
+      if(running) await srv.start();
+      throw Error('停止前收到新任务，请处理后重试');
+    }
     if (srv instanceof WorkerStubProxy) {
       await srv.dispose();
     }
@@ -930,6 +942,11 @@ export class MockManager {
         }
       }
     }
+  }
+
+  workerLoad(){
+    return Array.from(this.servers.values()).flatMap(s=>s instanceof WorkerStubProxy ?
+      [{name:s.getConfig().name,util:s.workerLoad()}]:[]);
   }
 
   getStatuses(): MockGatewayConfig[] {
@@ -2110,7 +2127,7 @@ export class MockManager {
     return this.getMoBatchStatus();
   }
 
-  recordMoMessage(event: MoDeliverEvent): void {
+  recordMoMessage(event: MoDeliverEvent): void | Promise<void> {
     const parsedUdh = event.tpUdhi === 1 ? parseUdh(event.rawPayload) : null;
     let item: MoMessageItem;
     if (parsedUdh && parsedUdh.total > 1) {
@@ -2153,10 +2170,17 @@ export class MockManager {
         receivedAt: new Date().toISOString(),
       };
     }
-    this.moInbox.unshift(item);
-    if (this.moInbox.length > this.maxInbox) {
-      this.moInbox.length = this.maxInbox;
+    const publish=()=>{
+      this.moInbox.unshift(item);
+      if(this.moInbox.length>this.maxInbox) this.moInbox.length=this.maxInbox;
+    };
+    if(this.db && (event.protocol==='http_plain' || event.protocol==='http_techown')){
+      return this.db.storage.adapter.call('upsertStubMoBatch',[{...item,direction:'client_recv'}]).then(()=>{
+        publish();
+        this.onMoMessage?.(item);
+      });
     }
+    publish();
     if (this.db) {
       this.pendingMoWrites.set(item.id, {
         ...item,

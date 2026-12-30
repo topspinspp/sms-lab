@@ -99,6 +99,7 @@ interface MockDraft {
   reportFailPct: number; // 0..100
   maxTps: number;
   sgipCallbackPoolSize: number;
+  httpReliablePush:boolean;
   httpSmsPushMethod: 'g' | 'p' | 'gp';
   httpPlainBatchSize: number;
   httpPlainPushUser: string;
@@ -129,6 +130,7 @@ function buildDraftFromMock(m: MockGatewayConfig): MockDraft {
     reportFailPct: Math.round((m.reportFailRate ?? 0) * 100),
     maxTps: m.maxTps ?? 0,
     sgipCallbackPoolSize: m.sgipCallbackPoolSize ?? 1,
+    httpReliablePush:m.httpReliablePush ?? false,
     httpSmsPushMethod: m.httpSmsPushMethod ?? 'g',
     httpPlainBatchSize: m.httpPlainBatchSize ?? 0,
     httpPlainPushUser: m.httpPlainPushUser ?? '',
@@ -452,7 +454,7 @@ export function MockGatewayPage({
             ? {
                 httpReportCallbackUrl: d.httpReportCallbackUrl.trim(),
                 httpMoCallbackUrl: d.httpMoCallbackUrl.trim(),
-                ...(isSmsHttp(m.protocol) && { httpSmsPushMethod: d.httpSmsPushMethod }),
+                ...(isSmsHttp(m.protocol) && { httpReliablePush:d.httpReliablePush, httpSmsPushMethod: d.httpSmsPushMethod }),
                 ...(m.protocol === 'http_plain' && {
                   httpPlainBatchSize: d.httpPlainBatchSize,
                   httpPlainPushUser: d.httpPlainPushUser,
@@ -2234,8 +2236,13 @@ export function MockGatewayPage({
                       </div>
                       <p className="break-words leading-relaxed text-ink-2">
                         {m.protocol === 'http_plain' ? '拉取 /plain/rpt.php、/plain/mo.php' : '混合拉取 /techown/mo.php'}。
-                        地址留空时按账号排队待取。接收端应返回 HTTP 200 和纯文本 0。失败时保留供拉取。
+                        地址留空时按账号排队待取。接收端应返回 HTTP 200 和纯文本 0。普通模式失败后可拉取。
                       </p>
+                      <label className="flex items-start gap-2 text-xs leading-5">
+                        <input type="checkbox" className="mt-1" checked={d.httpReliablePush}
+                          onChange={e=>patchDraft(m,{httpReliablePush:e.target.checked})}/>
+                        可靠推送（文件数据库） · 状态及上行持久化，失败最多尝试 5 次。关闭后暂停已有任务，可在系统性能页重推失败项。
+                      </label>
                       <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                         <label className="min-w-0 space-y-1">
                           <span>{m.protocol === 'http_plain' ? '单条状态报告推送方式' : '状态和上行推送方式'}</span>

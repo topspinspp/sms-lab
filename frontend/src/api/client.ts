@@ -63,7 +63,7 @@ export function setStoredAuthToken(token: string): void {
   }
 }
 
-async function request<T>(url: string, init?: RequestInit): Promise<T> {
+export async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const token = getStoredAuthToken();
   const authHeaders: Record<string, string> = token
     ? { Authorization: `Bearer ${token}` }
