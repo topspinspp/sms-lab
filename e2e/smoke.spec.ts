@@ -4,14 +4,15 @@ const NAV_TABS = [
   { label: '监控大盘', assertText: /实时协议示波器|最近一次压测(波形快照|摘要)/ },
   { label: '压测编排', assertText: '选择压测目标通道' },
   { label: '场景实验室', assertText: '140 字节 PDU 分片刻度尺' },
-  { label: '运营商挡板', assertText: '上行短信 (MO) 反向推送模拟' },
+  { label: '运营商挡板', assertText: '运营商挡板服务工作台' },
   { label: '通道管理', assertText: '运营商通道管理' },
   { label: '抓包审计', assertText: '通道筛选' },
   { label: '历史报告', assertText: /历史压测记录/ },
+  { label: '回执中心', assertText: '状态报告收件箱' },
 ];
 
 test.describe.serial('SMS-Lab Full-Stack UI E2E Smoke Suite', () => {
-  test('1. Shell telemetry, 3-state theme switcher & 7-tab navigation', async ({ page }) => {
+  test('1. Shell telemetry, 3-state theme switcher & 8-tab navigation', async ({ page }) => {
     const pageErrors: string[] = [];
     page.on('pageerror', (err) => pageErrors.push(err.message));
 
@@ -79,7 +80,7 @@ test.describe.serial('SMS-Lab Full-Stack UI E2E Smoke Suite', () => {
     await page.getByRole('menuitemradio', { name: /浅色工作台/ }).click();
     await expect(html).toHaveAttribute('data-theme', 'light');
 
-    // Navigate through all 7 tabs
+    // Navigate through all 8 tabs
     const nav = page.locator('nav[aria-label="主导航"]');
     for (const tab of NAV_TABS) {
       await nav.getByRole('button', { name: tab.label, exact: true }).click();
@@ -265,6 +266,7 @@ test.describe.serial('SMS-Lab Full-Stack UI E2E Smoke Suite', () => {
     page.on('pageerror', (err) => pageErrors.push(err.message));
 
     await page.goto('/#mock');
+    await page.getByRole('button', {name: '短信收发'}).click();
     await expect(page.getByRole('heading', { name: '上行短信 (MO) 反向推送模拟' })).toBeVisible();
 
     // MT inbox should hold messages from Scenario Lab + Load Test
@@ -359,9 +361,10 @@ test.describe.serial('SMS-Lab Full-Stack UI E2E Smoke Suite', () => {
     await expect(accRow).toHaveCount(0);
 
     // Return to instances tab & verify StubMonitorPanel (Global + Per-Carrier scopes)
-    await page.getByRole('button', { name: /挡板实例与收件箱/ }).click();
+    await page.getByRole('button', { name: '短信收发' }).click();
     await expect(page.getByRole('heading', { name: '上行短信 (MO) 反向推送模拟' })).toBeVisible();
 
+    await page.getByRole('button', { name: '实时监控' }).click();
     const monitor = page.locator('section[aria-label="运营商挡板监控面板"]');
     await expect(monitor).toBeVisible();
     await expect(monitor.getByText('三网运营商挡板总吞吐示波器')).toBeVisible();

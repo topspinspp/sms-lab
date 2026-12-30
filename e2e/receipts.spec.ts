@@ -23,7 +23,7 @@ test('idle HTTP receipts can be queried without a running task on a narrow scree
     await page.setViewportSize({ width: 375, height: 780 });
     await page.goto('/#reports');
     await page.getByRole('button', { name: '状态报告收件箱' }).click();
-    await page.getByLabel('回执分类').selectOption('unmatched');
+    await page.getByRole('group', { name: '回执分类' }).getByRole('button', { name: '未匹配' }).click();
     await page.getByLabel('消息 ID', { exact: true }).fill(fields.MsgId);
     await page.getByRole('button', { name: '查询回执' }).click();
     const row = page.getByRole('article').filter({ hasText: fields.MsgId });
@@ -81,7 +81,7 @@ test('manual Techown decisions persist, require confirmation and reject outdated
     await page.setViewportSize({width:375,height:780});
     await page.goto('/#reports');
     await page.getByRole('button',{name:'状态报告收件箱'}).click();
-    await page.getByLabel('回执分类').selectOption('pending');
+    await page.getByRole('group', { name: '回执分类' }).getByRole('button', { name: '待确认' }).click();
     await page.getByRole('button',{name:'查询回执'}).click();
     const row = page.getByRole('article').filter({hasText:msg});
     await expect(row).toContainText('待确认 DELIVRD');
@@ -100,7 +100,7 @@ test('manual Techown decisions persist, require confirmation and reject outdated
     await row.getByRole('button',{name:'保留当前状态'}).click();
     await page.getByRole('button',{name:'确认保留',exact:true}).click();
     await expect(row).toHaveCount(0);
-    await page.getByLabel('回执分类').selectOption('corrected');
+    await page.getByRole('group', { name: '回执分类' }).getByRole('button', { name: '已修正' }).click();
     await page.getByRole('button',{name:'查询回执'}).click();
     await row.getByRole('button',{name:'查看轨迹'}).click();
     await expect(row.getByText('已确认覆盖')).toBeVisible();

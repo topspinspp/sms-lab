@@ -218,6 +218,7 @@ test('MT confirmation cannot be reused to clear MO and refresh failures are repo
     return route.continue();
   });
   await page.goto('/#mock');
+  await page.getByRole('button', { name: '短信收发' }).click();
   await page.getByRole('button', { name: '清空收件箱' }).click();
   await cancelAction(page, '清空下行收件箱', '所有协议');
   await page.getByRole('button', { name: /上行 MO 记录/ }).click();

@@ -133,6 +133,10 @@ export function PacketInspectorPage({
     });
   };
 
+  const hasFilters = protoFilter !== 'all' || dirFilter !== 'all' || selectedChannelIds.length > 0 || !!cmdSearch;
+  const resetFilters = () => {
+    setProtoFilter('all'); setDirFilter('all'); setSelectedChannelIds([]); setCmdSearch('');
+  };
   const activePacket =
     visiblePackets.find((p) => p.id === selectedId) ?? visiblePackets[0] ?? null;
 
@@ -171,6 +175,7 @@ export function PacketInspectorPage({
           </div>
 
           <input
+            type="search" aria-label="搜索报文"
             value={cmdSearch}
             onChange={(e) => setCmdSearch(e.target.value)}
             placeholder="全链路追踪：手机号 / MsgID / Sequence / 命令 / Hex (↑/↓切帧)"
@@ -221,6 +226,7 @@ export function PacketInspectorPage({
               {' · 匹配 '}{filtered.length} / 缓存 {packets.length}
               {filtered.length > visiblePackets.length && '（仅显示最新 200 帧）'}
             </span>
+            {hasFilters && <button type="button" className="h-8 px-1 text-xs font-medium text-brand" onClick={resetFilters}>重置筛选</button>}
             <button disabled={!visiblePackets.length} onClick={exportSnapshot}
               className="h-8 rounded-md border border-line-strong bg-panel px-2 text-xs text-brand disabled:opacity-50">
               导出当前快照
@@ -371,7 +377,7 @@ export function PacketInspectorPage({
       >
         {/* Left Packet Stream */}
         {!expandedScope && (
-          <section className="flex h-[calc(100vh-256px)] min-h-[520px] max-h-[760px] flex-col overflow-hidden rounded-[12px] border border-line bg-panel shadow-panel">
+          <section className="packet-stream flex min-w-0 flex-col overflow-hidden rounded-[12px] border border-line bg-panel shadow-panel">
             <div ref={stream} role="region" aria-label="抓包列表" title="聚焦列表后，使用上下方向键切换报文" tabIndex={0}
               className="flex-1 overflow-auto scroll-pt-12 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand"
               onKeyDown={e => {
@@ -383,7 +389,7 @@ export function PacketInspectorPage({
                 setSelectedId(visiblePackets[next].id);
                 e.currentTarget.querySelectorAll('tbody tr')[next]?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
               }}>
-              <table className="w-full text-left text-[13px]">
+              <table className="packet-table w-full text-left text-[13px]">
                 <thead className="sticky top-0 z-10 border-b border-line bg-bench text-xs text-ink-2">
                   <tr>
                     <th className="whitespace-nowrap py-2 pl-3 pr-2 font-medium">时间</th>
@@ -399,7 +405,7 @@ export function PacketInspectorPage({
                   {visiblePackets.length === 0 ? (
                     <tr>
                       <td colSpan={7} className="py-14 text-center text-xs text-ink-3">
-                        暂无匹配报文，请调整上方通道 / 协议筛选或执行一次「发送并核验」
+                        {hasFilters ? '暂无匹配报文，请调整筛选条件或重置筛选' : '暂无匹配报文，在场景实验室执行一次「发送并核验」后查看报文'}
                       </td>
                     </tr>
                   ) : (
@@ -469,7 +475,7 @@ export function PacketInspectorPage({
         )}
 
         {/* Right Height-Matched Dark Scope Inspector */}
-        <section className="h-[calc(100vh-256px)] min-h-[520px] max-h-[760px] overflow-hidden">
+        <section className="packet-detail min-w-0 overflow-hidden">
           <PacketInspectorPanel
             packet={activePacket}
             expanded={expandedScope}

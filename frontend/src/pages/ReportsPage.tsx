@@ -120,10 +120,14 @@ function buildCompareRows(a: TestRunRecord, b: TestRunRecord): CompareRow[] {
 }
 
 export function ReportsPage({
+  receipts,
+  onNavigate,
   onRerunConfig,
   hasDraft,
   onDeleted,
 }: {
+  receipts: boolean;
+  onNavigate: (page: 'reports' | 'receipts' | 'loadtest') => void;
   hasDraft: boolean;
   onDeleted: (id: string, next: TestRunRecord | null) => void;
   onRerunConfig?: (cfg: LoadTestConfig) => void;
@@ -131,8 +135,22 @@ export function ReportsPage({
   const { pushToast } = useToast();
   const confirm = useConfirmAction();
   const download = useDownload();
-  const [reportDomain, setReportDomain] = useState<'loadtest' | 'stub' | 'receipts'>('loadtest');
+  const [historyTab, setHistoryTab] = useState<'loadtest' | 'stub'>('loadtest');
+  const reportDomain = receipts ? 'receipts' : historyTab;
+  const [search, setSearch] = useState('');
+  const setReportDomain = (view: 'loadtest' | 'stub' | 'receipts') => {
+    if (view === 'receipts') {
+      setHistoryTab('loadtest');
+      onNavigate('receipts');
+    } else {
+      setHistoryTab(view);
+      if (receipts) onNavigate('reports');
+    }
+  };
   const [receiptRun, setReceiptRun] = useState('');
+  useEffect(() => {
+    if (!receipts) setReceiptRun('');
+  }, [receipts]);
   const [runs, setRuns] = useState<TestRunRecord[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [compareIds, setCompareIds] = useState<string[]>([]);
@@ -171,7 +189,7 @@ export function ReportsPage({
     setReplayWindowSec(0);
     setDetailError(false);
     setDetail(null);
-    if (!selectedId) return;
+    if (!selectedId || reportDomain !== 'loadtest') return;
     let cancelled = false;
     api
       .getRunDetail(selectedId)
@@ -187,7 +205,7 @@ export function ReportsPage({
     return () => {
       cancelled = true;
     };
-  }, [selectedId, reload]);
+  }, [selectedId, reload, reportDomain]);
 
   useEffect(() => {
     if (detail && openFromKeyboard.current) {
@@ -261,6 +279,8 @@ export function ReportsPage({
   const useClockAxis =
     chartData.length > 0 && chartData[chartData.length - 1].elapsedSec >= 120;
 
+  const query = search.trim().toLowerCase();
+  const visibleRuns = runs.filter(r => [r.id, r.name].some(value => value.toLowerCase().includes(query)));
   const summary = detail?.run.summary;
   const errorEntries = Object.entries(summary?.errorCodes ?? {}).sort(
     (a, b) => b[1] - a[1]
@@ -268,7 +288,7 @@ export function ReportsPage({
 
   return (
     <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-[12px] border border-line bg-panel px-5 py-3 shadow-panel">
+      {!receipts && <div className="flex flex-wrap items-center justify-between gap-3 rounded-[12px] border border-line bg-panel px-4 py-3 shadow-panel">
         <div className="flex max-w-full flex-wrap items-center gap-1 rounded-[6px] border border-line bg-well p-0.5 text-xs">
           <button
             type="button"
@@ -294,8 +314,7 @@ export function ReportsPage({
             <Archive className="h-3.5 w-3.5" />
             <span>挡板数据留存与追溯</span>
           </button>
-          <button type="button" aria-pressed={reportDomain === 'receipts'}
-            className={'rounded px-3 py-1.5 font-medium ' + (reportDomain === 'receipts' ? 'bg-panel text-ink shadow-xs' : 'text-ink-2 hover:text-ink')}
+          <button type="button" className="rounded px-3 py-1.5 font-medium text-brand hover:bg-panel"
             onClick={() => { setReceiptRun(''); setReportDomain('receipts'); }}>
             状态报告收件箱
           </button>
@@ -303,21 +322,20 @@ export function ReportsPage({
         <span className="text-xs text-ink-3">
           {reportDomain === 'loadtest'
             ? '回放历史压测曲线、对比双报告指标、导出 JSON/CSV/HTML 报告'
-            : reportDomain === 'receipts' ? '独立于报文抓包，按消息 ID 和接收号码去重'
             : '查询 SQLite 持久留存的挡板归档快照、MT/MO 短信明细与客户会话审计事件'}
         </span>
-      </div>
+      </div>}
 
       {reportDomain === 'receipts' ? (
         <ReceiptInbox runs={runs} initialRun={receiptRun} reload={loadRuns} openRun={id => {
-          setSelectedId(id); setReportDomain('loadtest'); void loadRuns();
+          setSearch(''); setCompareIds([]); setSelectedId(id); setReportDomain('loadtest'); void loadRuns();
         }} />
       ) : reportDomain === 'stub' ? (
         <StubTraceabilityPanel />
       ) : (
         <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-[332px_minmax(0,1fr)]">
       {/* Left Sticky Master List */}
-      <aside className="flex flex-col overflow-hidden rounded-[12px] border border-line bg-panel shadow-panel lg:sticky lg:top-20 lg:max-h-[calc(100vh-104px)]">
+      <aside className="flex max-h-[48dvh] min-h-44 flex-col overflow-hidden rounded-[12px] border border-line bg-panel shadow-panel lg:sticky lg:top-20 lg:max-h-[calc(100vh-104px)]">
         <div className="flex shrink-0 items-center justify-between border-b border-line px-4 py-3.5">
           <div className="flex items-center gap-2">
             <h1 className="text-sm font-semibold text-ink">
@@ -338,13 +356,19 @@ export function ReportsPage({
           </button>
         </div>
 
+        {runs.length > 0 && <div className="border-b border-line px-3 py-2">
+          <input className="work-input w-full" type="search" aria-label="筛选历史任务" placeholder="搜索任务名称或 ID"
+            value={search} onChange={e => setSearch(e.target.value)} />
+        </div>}
         <div className="flex-1 divide-y divide-line overflow-y-auto">
           {runs.length === 0 ? (
             <div className="px-4 py-12 text-center text-xs text-ink-3">
               暂无历史压测报告
             </div>
           ) : (
-            runs.map((r) => {
+            !visibleRuns.length ? <p className="p-4 text-xs text-ink-2">没有匹配的任务
+              <button className="ml-2 text-brand" onClick={() => setSearch('')}>清除筛选</button>
+            </p> : visibleRuns.map((r) => {
               const active = selectedId === r.id && comparePair.length < 2;
               const checkedCompare = compareIds.includes(r.id);
               const inProgress = r.status === 'running' || r.status === 'draining';
@@ -573,10 +597,11 @@ export function ReportsPage({
         ) : selectedId && !detail ? (
           <p role="status" className="p-6 text-sm text-ink-2">正在加载报告详情…</p>
         ) : !detail ? (
-          <div className="flex min-h-[420px] flex-col items-center justify-center rounded-[10px] border border-line bg-panel p-8 text-center shadow-panel">
-            <p className="text-sm font-medium text-ink">未选中压测报告</p>
+          <div className="flex min-h-[260px] flex-col items-center justify-center rounded-[10px] border border-line bg-panel p-8 text-center shadow-panel">
+            <p className="text-sm font-medium text-ink">{runs.length ? '未选中压测报告' : '完成首次压测后，可在这里查看结果'}</p>
             <p className="mt-1 text-xs text-ink-3">
-              从左侧列表选择任意历史任务即可回放波形并导出报告，勾选任意两项可并排对比
+              {runs.length ? '选择任务回放波形或导出报告，勾选两项可并排对比' :
+                <button className="mt-2 rounded-md bg-brand px-4 py-2 text-white" onClick={() => onNavigate('loadtest')}>前往压测编排</button>}
             </p>
           </div>
         ) : (

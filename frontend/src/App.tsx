@@ -43,10 +43,12 @@ const VALID_TABS: NavTab[] = [
   'channels',
   'packets',
   'reports',
+  'receipts',
 ];
 
-function getInitialTab(): NavTab {
-  const hash = window.location.hash.replace('#', '') as NavTab;
+function currentTab(route: string): NavTab {
+  if (route.startsWith('#mock/')) return 'mock';
+  const hash = route.slice(1) as NavTab;
   return VALID_TABS.includes(hash) ? hash : 'dashboard';
 }
 
@@ -126,7 +128,8 @@ function Workspace() {
   const refreshFailed = useCallback((label: string) => {
     pushToast('error', label + '刷新失败，当前数据可能已过期，请刷新页面重试');
   }, [pushToast]);
-  const [activeTab, setActiveTabState] = useState<NavTab>(getInitialTab);
+  const [route, setRoute] = useState(() => window.location.hash);
+  const activeTab = currentTab(route);
   const [themePref, setThemePref] = useState<ThemePreference>(getInitialThemePref);
   const [accentPref, setAccentPref] = useState<AccentPreference>(getInitialAccentPref);
   const [envBanner, setEnvBanner] = useState<{ mode: EnvBannerPreference; label: string }>(
@@ -176,7 +179,7 @@ function Workspace() {
   pausedRef.current = packetsPaused;
 
   const setActiveTab = useCallback((tab: NavTab) => {
-    setActiveTabState(tab);
+    setRoute(`#${tab}`);
     if (window.location.hash !== `#${tab}`) {
       window.history.pushState(null, '', `#${tab}`);
     }
@@ -185,7 +188,7 @@ function Workspace() {
 
   useEffect(() => {
     const onHashChange = () => {
-      setActiveTabState(getInitialTab());
+      setRoute(window.location.hash);
       window.scrollTo({ top: 0, left: 0, behavior: 'instant' as ScrollBehavior });
     };
     window.addEventListener('hashchange', onHashChange);
@@ -618,6 +621,7 @@ function Workspace() {
         )}
         {activeTab === 'mock' && (
           <MockGatewayPage
+            section={route.split('/')[1]}
             mocks={mocks}
             stubTelemetry={stubTelemetry}
             telemetryUnavailable={stubTelemetryError && !stubTelemetry}
@@ -663,8 +667,10 @@ function Workspace() {
             onClear={() => setPackets([])}
           />
         )}
-        {activeTab === 'reports' && (
+        {(activeTab === 'reports' || activeTab === 'receipts') && (
           <ReportsPage
+            receipts={activeTab === 'receipts'}
+            onNavigate={setActiveTab}
             hasDraft={!!loadTestDraftRef.current}
             onDeleted={(id, next) => {
               if (latestHistoryRun?.id !== id) return;

@@ -1,3 +1,4 @@
+import { SectionLinks } from '../components/SectionLinks.tsx';
 import { isSmsHttp, SMS_HTTP, isLocalMock, type MockGatewayConfig } from '@sms-lab/shared';
 import { integerInRange, isHost, isHttpUrl, isHttpPushUrl } from '@sms-lab/shared';
 import { SecretInput } from '../components/SecretField.tsx';
@@ -21,7 +22,7 @@ import {
 import { api } from '../api/client.ts';
 import { CloseEditDialog, EditDialog } from '../components/EditDialog.tsx';
 import { HttpV3WorkbenchModal } from '../components/HttpV3WorkbenchModal.tsx';
-import { ProtocolBadge } from '../components/StatusBadge.tsx';
+import { PROTOCOL_META, ProtocolBadge } from '../components/StatusBadge.tsx';
 import { useToast } from '../components/Toast.tsx';
 
 function smsPushHint(bindHost: string | undefined, port: number, path: string) {
@@ -40,6 +41,8 @@ function smsPushHint(bindHost: string | undefined, port: number, path: string) {
 }
 
 const SAMPLE_CREDENTIALS = { account: '100001', password: 'mock-secret' };
+const policyNames = { latest: '最新状态', first: '首次状态', success: '成功优先', manual: '手动确认' };
+
 const EMPTY_FORM: Partial<ChannelConfig> = {
   name: '',
   protocol: 'cmpp2',
@@ -204,6 +207,7 @@ export function ChannelsPage({
         pushToast('success', `已新增通道「${form.name}」`);
       }
       if (editingId) invalidateTest(editingId);
+      clearFilters();
       setDraft(null);
       onRefresh();
     } catch (err) {
@@ -328,6 +332,17 @@ export function ChannelsPage({
     }
   };
 
+  const [search, setSearch] = useState('');
+  const [protocol, setProtocol] = useState('');
+  const [scope, setScope] = useState('');
+  const [policy, setPolicy] = useState('');
+  const clearFilters = () => { setSearch(''); setScope(''); setProtocol(''); setPolicy(''); };
+  const visibleChannels = channels.filter(ch =>
+    (!protocol || ch.protocol === protocol) &&
+    (!scope || (scope === 'enabled' ? ch.enabled !== false : ch.enabled === false)) &&
+    (!policy || (ch.receiptPolicy ?? 'latest') === policy) &&
+    [ch.id, ch.name, ch.host + ':' + ch.port, ch.account].join(' ').toLowerCase().includes(search.trim().toLowerCase())
+  );
   const enabledCount = channels.filter((c) => c.enabled !== false).length;
   const totalPersistentOnline = Object.values(poolStatuses).reduce(
     (sum, s) => sum + (s.connectedConnections || 0),
@@ -422,6 +437,26 @@ export function ChannelsPage({
 
       {/* Structured Channel Ledger Table */}
       <section className="overflow-hidden rounded-[12px] border border-line bg-panel shadow-panel">
+        <div className="ledger-filters">
+          <input className="work-input" type="search" aria-label="搜索通道" value={search}
+            onChange={e => setSearch(e.target.value)} placeholder="搜索通道名称、ID、网关或账号" />
+          <select className="work-input" aria-label="按协议筛选通道" value={protocol} onChange={e => setProtocol(e.target.value)}>
+            <option value="">全部协议</option>
+            {[...new Set(channels.map(ch => ch.protocol))].map(id =>
+              <option key={id} value={id}>{PROTOCOL_META[id].label}</option>)}
+          </select>
+          <select className="work-input" aria-label="按启停筛选通道" value={scope} onChange={e => setScope(e.target.value)}>
+            <option value="">全部状态</option><option value="enabled">已启用</option><option value="disabled">已停用</option>
+          </select>
+          <select className="work-input" aria-label="按回执策略筛选通道" value={policy} onChange={e => setPolicy(e.target.value)}>
+            <option value="">全部回执策略</option>
+            {Object.entries(policyNames).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+          </select>
+          <div className="flex items-center justify-between gap-3 text-xs">
+            <button className="text-brand disabled:text-ink-3" disabled={!search && !scope && !protocol && !policy} onClick={clearFilters}>重置</button>
+            <span role="status">{visibleChannels.length} / {channels.length} 条</span>
+          </div>
+        </div>
         <div className="overflow-x-auto">
           <table className="channel-table w-full text-left text-[13px]">
             <thead>
@@ -436,7 +471,7 @@ export function ChannelsPage({
               </tr>
             </thead>
             <tbody className="divide-y divide-line">
-              {channels.map((ch) => {
+              {visibleChannels.map((ch) => {
                 const result = testResults[ch.id];
                 const testRes = result?.revision === ch.updatedAt ? result : null;
                 const isEnabled = ch.enabled !== false;
@@ -454,10 +489,11 @@ export function ChannelsPage({
                   >
                     <td className="whitespace-nowrap py-3 pl-4 pr-3">
                       <ProtocolBadge protocol={ch.protocol} showCarrier />
+                      <div className="mt-1 text-xs text-ink-2">回执 · {policyNames[ch.receiptPolicy ?? 'latest']}</div>
                     </td>
                     <td className="px-3 py-3">
-                      <div className="flex items-center gap-2">
-                        <span className="font-medium text-ink">{ch.name}</span>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="break-all font-medium text-ink">{ch.name}</span>
                         {!isEnabled && (
                           <span className="shrink-0 rounded-[4px] bg-well px-1.5 py-0.5 text-xs font-medium text-ink-3">
                             已停用
@@ -652,6 +688,9 @@ export function ChannelsPage({
               })}
             </tbody>
           </table>
+          {!visibleChannels.length && <div className="p-6 text-center text-sm text-ink-2">
+            {channels.length ? <>没有匹配的通道 <button className="text-brand" onClick={clearFilters}>清除筛选</button></> : '暂无通道'}
+          </div>}
         </div>
       </section>
 
@@ -666,7 +705,7 @@ export function ChannelsPage({
           dirty={dirty}
           busy={draft.saving}
         >
-          <div className="flex h-full w-full max-w-xl flex-col border-l border-line bg-panel shadow-2xl">
+          <div className="flex h-full w-full max-w-2xl flex-col border-l border-line bg-panel shadow-2xl">
             <div className="flex items-center justify-between border-b border-line bg-bench px-5 py-4">
               <div>
                 <h2 className="text-base font-semibold text-ink">
@@ -685,10 +724,16 @@ export function ChannelsPage({
               </CloseEditDialog>
             </div>
 
+            <SectionLinks label="通道编辑分区" items={[
+              ['channel-endpoint', '基本信息'], ['channel-receipt-policy', '回执策略'],
+              ['channel-credentials', '鉴权信息'],
+              (!!isHttpProto || form.protocol === 'sgip12' || form.protocol === 'smpp34') && ['channel-options', '协议参数'],
+              !isHttpProto && ['channel-heartbeat', '长连接'],
+            ]} />
             <fieldset onChangeCapture={() => setValidation(undefined)} disabled={draft.saving} className="min-w-0 flex-1 space-y-5 overflow-y-auto p-5 text-xs">
               {/* Section 1: Endpoint & Concurrency */}
               <div className="space-y-3">
-                <div className="border-b border-line pb-1.5 text-xs font-semibold text-ink">
+                <div id="channel-endpoint" tabIndex={-1} className="border-b border-line pb-1.5 text-xs font-semibold text-ink">
                   基础端点与并发
                 </div>
                 <div>
@@ -858,7 +903,7 @@ export function ChannelsPage({
 
               {/* Section 2: Credentials & Routing */}
               <div className="space-y-3">
-                <div className="border-b border-line pb-1.5 text-xs font-semibold text-ink">
+                <div id="channel-credentials" tabIndex={-1} className="border-b border-line pb-1.5 text-xs font-semibold text-ink">
                   鉴权与扩展码
                 </div>
                 {!editingId && (
@@ -969,7 +1014,7 @@ export function ChannelsPage({
                 form.protocol === 'sgip12' ||
                 form.protocol === 'smpp34') && (
                 <div className="space-y-3">
-                  <div className="border-b border-line pb-1.5 text-xs font-semibold text-ink">
+                  <div id="channel-options" tabIndex={-1} className="border-b border-line pb-1.5 text-xs font-semibold text-ink">
                     协议专属参数
                   </div>
                   <div className="grid grid-cols-2 gap-3">
@@ -1380,7 +1425,7 @@ export function ChannelsPage({
               {/* Section 4: TCP Persistent Keep-Alive (Hidden for Stateless HTTP Protocols) */}
               {!isHttpProto && (
                 <div className="space-y-3">
-                  <div className="border-b border-line pb-1.5 text-xs font-semibold text-ink">
+                  <div id="channel-heartbeat" tabIndex={-1} className="border-b border-line pb-1.5 text-xs font-semibold text-ink">
                     长连接心跳与保活策略
                   </div>
                   <div className="grid grid-cols-2 gap-3">

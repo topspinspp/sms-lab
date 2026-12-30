@@ -1,10 +1,10 @@
 import { expect, test, type Locator, type Page } from '@playwright/test';
 
-const labels = ['监控大盘', '压测编排', '场景实验室', '运营商挡板', '通道管理', '抓包审计', '历史报告'];
-const paths = ['dashboard', 'loadtest', 'lab', 'mock', 'channels', 'packets', 'reports'];
+const labels = ['监控大盘', '压测编排', '场景实验室', '运营商挡板', '通道管理', '抓包审计', '历史报告', '回执中心'];
+const paths = ['dashboard', 'loadtest', 'lab', 'mock', 'channels', 'packets', 'reports', 'receipts'];
 const sizes = [
-  [1440, 900], [1366, 768], [1280, 720], [1024, 768], [768, 1024],
-  [768, 390], [390, 844], [375, 812], [360, 800],
+  [1920, 1080], [1440, 900], [1366, 768], [1280, 720], [1024, 768], [768, 1024],
+  [768, 390], [390, 844], [375, 812], [360, 800], [320, 700],
 ];
 
 function button(scope: Page | Locator, name: string | RegExp) {
@@ -59,7 +59,7 @@ for (const [width, height] of sizes) {
       const path = paths[i];
       if (await compact.isVisible()) await compact.click();
       const nav = header.getByRole('navigation');
-      await expect(nav.getByRole('button')).toHaveCount(7);
+      await expect(nav.getByRole('button')).toHaveCount(8);
       const link = button(nav, labels[i]);
       await checkWidth(link, labels[i] + ' navigation');
       await link.click();
@@ -84,16 +84,20 @@ for (const [width, height] of sizes) {
         await page.keyboard.press('Escape');
         await expect(page.getByRole('dialog')).toBeHidden();
       } else if (path === 'mock') {
-        for (const label of ['上行推送 ↓', '收件箱 ↓']) {
-          await button(main, label).click();
-          const target = main.locator('section:focus');
-          await expect(target).toBeInViewport();
-          await button(target, '返回顶部 ↑').click();
-          await expect(button(main, label)).toBeInViewport();
+        await checkWidth(button(main, '新增挡板端口'), 'add stub');
+        for (const label of ['实时监控', /挡板实例/, '短信收发']) {
+          const item = button(main, label);
+          await checkWidth(item, 'stub ' + label);
+          await item.click();
+          await expect(item).toHaveAttribute('aria-pressed', 'true');
         }
+        await checkWidth(button(main, '推送上行 MO'), 'MO');
+        await checkWidth(button(main, /下行收件箱 MT/), 'inbox');
         await button(main, /响应规则引擎/).click();
         await main.locator('#mock-ruleForm-name').fill('草稿');
         await button(main, /SP 鉴权账号/).click();
+        const remove = main.locator('button[title="删除 SP 账号"]').first();
+        if (await remove.isVisible()) await checkWidth(remove, 'SP actions');
         await button(main, /响应规则引擎/).click();
         await expect(main.locator('#mock-ruleForm-name')).toHaveValue('草稿');
       } else if (path === 'channels') {
@@ -112,6 +116,10 @@ for (const [width, height] of sizes) {
         }
         await button(main, '暂停刷新').click();
         await button(main, '恢复抓取').click();
+      } else if (path === 'receipts') {
+        await checkWidth(button(main, '查询回执'), 'query');
+        await button(main, '待确认').click();
+        await expect(button(main, '待确认')).toHaveAttribute('aria-pressed', 'true');
       } else {
         await main.getByTitle('刷新列表').click();
         await expect(main.getByText(/历史压测记录/)).toBeVisible();

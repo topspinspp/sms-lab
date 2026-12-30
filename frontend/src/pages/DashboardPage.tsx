@@ -513,12 +513,12 @@ export function DashboardPage({
           {/* Left Waveform Display */}
           <div className="min-w-0 p-4">
             {chartData.length === 0 ? (
-              <div className="flex h-[276px] flex-col items-center justify-center rounded-[8px] border border-dashed border-scope-line bg-scope-canvas px-6 text-center">
+              <div className="scope-standby flex min-h-44 h-full flex-col items-center justify-center rounded-[8px] border border-dashed border-scope-line bg-scope-canvas px-6 text-center">
                 <p className="text-sm font-semibold text-scope-ink">
-                  尚无实时采样波形
+                  {activeRun ? '正在等待首个采样点' : '尚无实时采样波形'}
                 </p>
                 <p className="mt-1.5 max-w-sm text-xs leading-relaxed text-scope-ink-3">
-                  可启动「一键 10 秒体验压测」观察实时曲线，或前往「压测编排」自定义施压策略。
+                  {activeRun ? '采样开始后将显示发送、响应和回执速率。' : '可启动「一键 10 秒体验压测」观察实时曲线，或前往「压测编排」自定义施压策略。'}
                 </p>
                 <div className="mt-4 flex flex-wrap items-center justify-center gap-5 text-xs text-scope-ink-3">
                   <span className="flex items-center gap-1.5">
@@ -802,7 +802,7 @@ export function DashboardPage({
             </span>
           </div>
           <div className="mt-1.5 text-2xl font-bold tracking-tight text-ok tabular-nums">
-            {s?.submitSuccessRate ?? 100}%
+            {s && s.totalPduSent > 0 ? `${s.submitSuccessRate}%` : '—'}
           </div>
           <div className="mt-2.5 flex items-center justify-between text-xs text-ink-2 tabular-nums">
             <span>成功 {(s?.totalPduSuccess ?? 0).toLocaleString()}</span>
@@ -820,7 +820,7 @@ export function DashboardPage({
           </div>
           <div className="mt-1.5 flex items-baseline gap-1.5 tabular-nums">
             <span className="text-2xl font-bold tracking-tight text-ink">
-              {s?.submitLatency.p95 ?? 0}
+              {s?.totalPduSent ? s.submitLatency.p95 : '—'}
             </span>
             <span className="text-xs text-ink-3">ms</span>
           </div>
@@ -839,7 +839,7 @@ export function DashboardPage({
             </span>
           </div>
           <div className="mt-1.5 text-2xl font-bold tracking-tight text-brand tabular-nums">
-            {s?.reportDeliveryRate ?? 100}%
+            {s && s.totalReportsReceived > 0 ? `${s.reportDeliveryRate}%` : '—'}
           </div>
           <div className="mt-2.5 flex items-center justify-between text-xs text-ink-2 tabular-nums">
             <span>已收 {(s?.totalReportsReceived ?? 0).toLocaleString()}</span>
@@ -880,11 +880,11 @@ export function DashboardPage({
       </section>
 
       {/* Deep Performance Analytics (Throughput, Success/Failure & Latency Distribution) */}
-      <PerformanceAnalysisPanel
+      {(s || activeRun || windowedSeries.length > 0) && <PerformanceAnalysisPanel
         snapshot={s ?? null}
         snapshots={windowedSeries}
         live={Boolean(activeRun)}
-      />
+      />}
 
       {/* HTTP V3 Dual-Side Live Connection Monitor Strip */}
       {showHttpV3Strip && (
@@ -974,7 +974,7 @@ export function DashboardPage({
       )}
 
       {/* Bottom Asymmetric Split */}
-      <div className="grid grid-cols-1 items-stretch gap-5 xl:grid-cols-[1.85fr_1fr]">
+      <div className="grid grid-cols-1 items-stretch gap-5 xl:grid-cols-[minmax(0,1.85fr)_minmax(0,1fr)]">
         <section className="flex flex-col overflow-hidden rounded-[10px] border border-line bg-panel shadow-panel">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-2.5">
             <div className="flex flex-wrap items-center gap-3">

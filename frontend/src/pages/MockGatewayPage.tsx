@@ -2,7 +2,7 @@ import { SMS_HTTP, isSmsHttp, integerInRange, inRange, isHost, isHttpUrl, isHttp
 import { ImportText, SecretInput, SecretText } from '../components/SecretField.tsx';
 import { useConfirmAction } from '../components/ConfirmAction.tsx';
 import { useDraftState } from '../components/WorkspaceDrafts.tsx';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import type {
   MoBatchJobStatus,
   MoMessageItem,
@@ -18,6 +18,7 @@ import type {
   StubTelemetrySnapshot,
 } from '@sms-lab/shared';
 import {
+  Activity,
   Archive,
   Bell,
   BookOpen,
@@ -148,7 +149,11 @@ function buildDraftFromMock(m: MockGatewayConfig): MockDraft {
   };
 }
 
+const sections = ['overview', 'instances', 'messages', 'rules', 'accounts', 'alerts', 'history'] as const;
+type MockSection = typeof sections[number];
+
 export function MockGatewayPage({
+  section,
   mocks,
   stubTelemetry = null,
   telemetryUnavailable = false,
@@ -156,6 +161,7 @@ export function MockGatewayPage({
   moInbox,
   onRefresh,
 }: {
+  section?: string;
   mocks: MockGatewayConfig[];
   stubTelemetry?: StubTelemetrySnapshot | null;
   telemetryUnavailable?: boolean;
@@ -164,13 +170,6 @@ export function MockGatewayPage({
   onRefresh: () => void;
 }) {
   const { pushToast } = useToast();
-  const uplink = useRef<HTMLElement>(null);
-  const inboxSection = useRef<HTMLElement>(null);
-  const top = useRef<HTMLElement>(null);
-  function jump(section: HTMLElement | null) {
-    section?.focus({ preventScroll: true });
-    section?.scrollIntoView({ block: 'start' });
-  }
   const confirm = useConfirmAction();
   const downloadAuthenticated = useDownload();
   const [drafts, setDrafts] = useState<Record<string, MockDraft>>({});
@@ -178,7 +177,11 @@ export function MockGatewayPage({
   const [expandedSessionsId, setExpandedSessionsId] = useState<string | null>(null);
   const [filterProto, setFilterProto] = useDraftState<string>('mock.filter', 'all');
   const [inboxTab, setInboxTab] = useDraftState<'mt' | 'mo'>('mock.inboxTab', 'mt');
-  const [workspaceTab, setWorkspaceTab] = useState<'instances' | 'rules' | 'accounts' | 'alerts' | 'history'>('instances');
+  const workspaceTab = sections.find(name => name === section) ?? 'overview';
+  const setWorkspaceTab = (id: MockSection) => {
+    window.location.hash = id === 'overview' ? 'mock' : 'mock/' + id;
+  };
+  const [instanceSearch, setInstanceSearch] = useState('');
   const [expandedAdvId, setExpandedAdvId] = useDraftState<string | null>('mock.advanced', null);
   const [savingId, setSavingId] = useState<string | null>(null);
 
@@ -521,6 +524,8 @@ export function MockGatewayPage({
       });
       pushToast('success', `已创建并启动挡板端口 :${newInstForm.port}`);
       setNewInstanceOpen(false);
+      setInstanceSearch('');
+      setWorkspaceTab('instances');
       onRefresh();
     } catch (err) {
       pushToast('error', err instanceof Error ? err.message : String(err));
@@ -917,6 +922,9 @@ export function MockGatewayPage({
     }
   };
 
+  const shownMocks = mocks.filter(m =>
+    [m.name, m.protocol, PROTOCOL_META[m.protocol].label, m.port].join(' ').toLowerCase().includes(instanceSearch.trim().toLowerCase())
+  );
   const filteredInbox =
     filterProto === 'all' ? inbox : inbox.filter((i) => i.protocol === filterProto);
   const filteredMoInbox =
@@ -925,24 +933,18 @@ export function MockGatewayPage({
   return (
     <div className="space-y-6">
       {/* Carrier Stub Service Header + Clean Separated Sub-Navigation & Utility Bar */}
-      <section ref={top} tabIndex={-1} className="scroll-mt-24 overflow-hidden rounded-[12px] border border-line bg-panel shadow-panel">
+      <section className="scroll-mt-24 overflow-hidden rounded-[12px] border border-line bg-panel shadow-panel">
         {/* Top Row: Title + Bind Host + Primary CTA */}
         <div className="flex flex-wrap items-center justify-between gap-4 border-b border-line px-5 py-4">
           <div className="min-w-0">
             <h1 className="text-base font-semibold text-ink">
               运营商挡板服务工作台
             </h1>
-            {workspaceTab === 'instances' && (
-              <div className="flex gap-4 text-xs font-medium text-brand">
-                <button className="py-2" onClick={() => jump(uplink.current)}>上行推送 ↓</button>
-                <button className="py-2" onClick={() => jump(inboxSection.current)}>收件箱 ↓</button>
-              </div>
-            )}
             <p className="mt-0.5 text-xs text-ink-3">
-              多协议运营商挡板默认以 0.0.0.0 对外监听运行，可直接对接外部压测客户端或本平台压测引擎
+              {mocks.filter(m => m.running).length} / {mocks.length} 个实例运行中 · {allLocal ? '仅本机可连接' : allPublic ? '允许外部客户端连接' : '各实例监听范围不同'}
             </p>
           </div>
-          <div className="flex shrink-0 flex-wrap items-center gap-2 text-xs">
+          <div className="flex max-w-full flex-wrap items-center gap-2 text-xs">
             <div className="inline-flex h-8 items-center divide-x divide-line overflow-hidden rounded-[6px] border border-line-strong bg-bench">
               <span
                 className={`inline-flex h-full items-center gap-1.5 px-2.5 font-medium ${
@@ -987,69 +989,24 @@ export function MockGatewayPage({
 
         {/* Bottom Row: Sub-workbench Tabs on Left + Secondary Utilities on Right */}
         <div className="flex flex-wrap items-center justify-between gap-3 bg-bench/50 px-5 py-2.5 text-xs">
-          <div className="flex flex-wrap items-center gap-1 rounded-[6px] border border-line bg-well p-0.5">
-            <button
-              type="button"
-              onClick={() => setWorkspaceTab('instances')}
-              className={`inline-flex items-center gap-1.5 rounded-[4px] px-3 py-1.5 font-medium transition-colors ${
-                workspaceTab === 'instances'
-                  ? 'bg-panel text-ink shadow-xs'
-                  : 'text-ink-2 hover:text-ink'
-              }`}
-            >
-              <Power className="h-3.5 w-3.5" />
-              <span>挡板实例与收件箱 ({mocks.length})</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setWorkspaceTab('rules')}
-              className={`inline-flex items-center gap-1.5 rounded-[4px] px-3 py-1.5 font-medium transition-colors ${
-                workspaceTab === 'rules'
-                  ? 'bg-panel text-ink shadow-xs'
-                  : 'text-ink-2 hover:text-ink'
-              }`}
-            >
-              <SlidersHorizontal className="h-3.5 w-3.5" />
-              <span>响应规则引擎 ({rules.length})</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setWorkspaceTab('accounts')}
-              className={`inline-flex items-center gap-1.5 rounded-[4px] px-3 py-1.5 font-medium transition-colors ${
-                workspaceTab === 'accounts'
-                  ? 'bg-panel text-ink shadow-xs'
-                  : 'text-ink-2 hover:text-ink'
-              }`}
-            >
-              <KeyRound className="h-3.5 w-3.5" />
-              <span>SP 鉴权账号 ({accounts.length})</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setWorkspaceTab('alerts')}
-              className={`inline-flex items-center gap-1.5 rounded-[4px] px-3 py-1.5 font-medium transition-colors ${
-                workspaceTab === 'alerts'
-                  ? 'bg-panel text-ink shadow-xs'
-                  : 'text-ink-2 hover:text-ink'
-              }`}
-            >
-              <Bell className="h-3.5 w-3.5" />
-              <span>异常告警 {alertCfg.enabled ? '(ON)' : ''}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setWorkspaceTab('history')}
-              className={`inline-flex items-center gap-1.5 rounded-[4px] px-3 py-1.5 font-medium transition-colors ${
-                workspaceTab === 'history'
-                  ? 'bg-panel text-ink shadow-xs'
-                  : 'text-ink-2 hover:text-ink'
-              }`}
-            >
-              <Archive className="h-3.5 w-3.5" />
-              <span>数据留存与追溯</span>
-            </button>
+          <div role="group" aria-label="挡板功能" className="workspace-switch">
+            {([
+              ['overview', '实时监控', Activity],
+              ['instances', '挡板实例 (' + mocks.length + ')', Power],
+              ['messages', '短信收发', Inbox],
+              ['rules', '响应规则引擎 (' + rules.length + ')', SlidersHorizontal],
+              ['accounts', 'SP 鉴权账号 (' + accounts.length + ')', KeyRound],
+              ['alerts', alertCfg.enabled ? '异常告警 (ON)' : '异常告警', Bell],
+              ['history', '数据留存与追溯', Archive],
+            ] as const).map(([id, label, Icon]) => (
+              <button key={id} type="button" aria-pressed={workspaceTab === id}
+                onClick={() => setWorkspaceTab(id)}>
+                <Icon className="h-4 w-4 shrink-0" />{label}
+              </button>
+            ))}
           </div>
 
+          {(workspaceTab === 'overview' || workspaceTab === 'instances') &&
           <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
@@ -1106,7 +1063,7 @@ export function MockGatewayPage({
                 <span>外部接入指南</span>
               </button>
             </div>
-          </div>
+          </div>}
         </div>
       </section>
 
@@ -1546,7 +1503,7 @@ export function MockGatewayPage({
 
           {/* Rules Table */}
           <div className="overflow-x-auto rounded-[8px] border border-line">
-            <table className="w-full text-left text-xs">
+            <table className="stub-ledger w-full text-left text-xs">
               <thead className="border-b border-line bg-bench text-ink-2">
                 <tr>
                   <th className="py-2.5 pl-4 pr-2 font-medium">优先级</th>
@@ -1562,18 +1519,18 @@ export function MockGatewayPage({
                 {rules.length === 0 ? (
                   <tr>
                     <td colSpan={7} className="py-10 text-center text-ink-3">
-                      暂无自定义挡板规则，当前全部请求走上方各网关默认延迟与概率参数
+                      暂无自定义挡板规则，当前请求使用「挡板实例」中配置的延迟和概率参数
                     </td>
                   </tr>
                 ) : (
                   rules.map((r) => (
                     <tr key={r.id} className="hover:bg-hover">
-                      <td className="py-2.5 pl-4 pr-2 font-mono text-ink-2 tabular-nums">
+                      <td data-label="优先级" className="py-2.5 pl-4 pr-2 font-mono text-ink-2 tabular-nums">
                         #{r.priority}
                       </td>
-                      <td className="px-2 py-2.5 font-medium text-ink">{r.name}</td>
-                      <td className="px-2 py-2.5 font-mono text-ink-2">{r.instanceId}</td>
-                      <td className="px-2 py-2.5 font-mono text-[11px] text-ink-2">
+                      <td data-label="规则名称" className="px-2 py-2.5 font-medium text-ink">{r.name}</td>
+                      <td data-label="作用域" className="px-2 py-2.5 font-mono text-ink-2">{r.instanceId}</td>
+                      <td data-label="匹配条件" className="px-2 py-2.5 font-mono text-[11px] text-ink-2">
                         {[
                           r.phonePattern ? `手机=${r.phonePattern}` : '',
                           r.contentKeyword ? `关键词="${r.contentKeyword}"` : '',
@@ -1582,7 +1539,7 @@ export function MockGatewayPage({
                           .filter(Boolean)
                           .join(' · ') || '全流量匹配'}
                       </td>
-                      <td className="px-2 py-2.5 font-mono text-[11px]">
+                      <td data-label="响应动作" className="px-2 py-2.5 font-mono text-[11px]">
                         <span
                           className={
                             r.submitAction === 'accept'
@@ -1609,10 +1566,10 @@ export function MockGatewayPage({
                           {r.reportAction === 'fail' ? `(${r.reportStat ?? 'UNDELIV'})` : ''}
                         </span>
                       </td>
-                      <td className="px-2 py-2.5 font-mono font-semibold text-brand tabular-nums">
+                      <td data-label="命中次数" className="px-2 py-2.5 font-mono font-semibold text-brand tabular-nums">
                         {r.hitCount ?? 0}
                       </td>
-                      <td className="py-2.5 pl-2 pr-4 text-right">
+                      <td data-label="状态 / 操作" className="py-2.5 pl-2 pr-4 text-right">
                         <div className="inline-flex items-center gap-2">
                           <button
                             type="button"
@@ -1829,7 +1786,7 @@ export function MockGatewayPage({
           </fieldset>
 
           <div className="overflow-x-auto rounded-[8px] border border-line">
-            <table className="w-full text-left text-xs">
+            <table className="stub-ledger w-full text-left text-xs">
               <thead className="border-b border-line bg-bench text-ink-2">
                 <tr>
                   <th className="py-2.5 pl-4 pr-2 font-medium">SP 账号</th>
@@ -1845,34 +1802,34 @@ export function MockGatewayPage({
               <tbody className="divide-y divide-line">
                 {accounts.length === 0 ? (
                   <tr>
-                    <td colSpan={7} className="py-10 text-center text-ink-3">
+                    <td colSpan={8} className="py-10 text-center text-ink-3">
                       暂无 SP 账号，请添加后在挡板卡片开启「严格鉴权」校验外部接入方身份
                     </td>
                   </tr>
                 ) : (
                   accounts.map((a) => (
                     <tr key={a.id} className="hover:bg-hover">
-                      <td className="py-2.5 pl-4 pr-2 font-mono font-semibold text-ink">
+                      <td data-label="SP 账号" className="py-2.5 pl-4 pr-2 font-mono font-semibold text-ink">
                         {a.account}
                       </td>
-                      <td className="px-2 py-2.5 font-mono text-ink-2">{a.instanceId}</td>
-                      <td className="px-2 py-2.5 font-mono text-ink-2"><SecretText label={a.account + ' 的密钥'} value={a.password} /></td>
-                      <td className="px-2 py-2.5 font-mono text-ink-2 tabular-nums">
+                      <td data-label="作用域" className="px-2 py-2.5 font-mono text-ink-2">{a.instanceId}</td>
+                      <td data-label="密钥" className="px-2 py-2.5 font-mono text-ink-2"><SecretText label={a.account + ' 的密钥'} value={a.password} /></td>
+                      <td data-label="最大连接" className="px-2 py-2.5 font-mono text-ink-2 tabular-nums">
                         {a.maxConnections > 0 ? a.maxConnections : '不限'}
                       </td>
-                      <td className="px-2 py-2.5 font-mono text-ink-2 tabular-nums">
+                      <td data-label="TPS / 日配额" className="px-2 py-2.5 font-mono text-ink-2 tabular-nums">
                         {a.maxTps && a.maxTps > 0 ? `${a.maxTps}/s` : '不限'} /{' '}
                         {a.dailyQuota && a.dailyQuota > 0 ? a.dailyQuota : '不限'}
                       </td>
-                      <td className="px-2 py-2.5 font-mono text-ink-2">
+                      <td data-label="IP 白名单" className="px-2 py-2.5 font-mono text-ink-2">
                         {a.allowedIps.length > 0 ? a.allowedIps.join(', ') : '全部 IP'}
                       </td>
-                      <td className="px-2 py-2.5 font-mono text-ink-2">
+                      <td data-label="SGIP 回调路由" className="px-2 py-2.5 font-mono text-ink-2">
                         {a.sgipCallbackHost || a.sgipCallbackPort
                           ? `${a.sgipCallbackHost || 'default'}:${a.sgipCallbackPort || 'default'}`
                           : '-'}
                       </td>
-                      <td className="py-2.5 pl-2 pr-4 text-right">
+                      <td data-label="状态 / 操作" className="py-2.5 pl-2 pr-4 text-right">
                         <div className="inline-flex items-center gap-2">
                           <button
                             type="button"
@@ -1909,8 +1866,7 @@ export function MockGatewayPage({
         </section>
       )}
 
-      {workspaceTab === 'instances' && (
-        <>
+      {workspaceTab === 'overview' && (
           <StubMonitorPanel
             telemetry={stubTelemetry}
             telemetryUnavailable={telemetryUnavailable}
@@ -1919,16 +1875,27 @@ export function MockGatewayPage({
             accountsCount={accounts.filter((a) => a.enabled).length}
           />
 
-          {/* Carrier Simulator / Stub Rack Matrix */}
+      )}
+
+      {workspaceTab === 'instances' && (
+        <>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <h2 className="text-sm font-semibold">实例配置</h2>
+            <input type="search" aria-label="筛选挡板实例" placeholder="搜索实例、协议或端口" className="work-input w-full sm:w-72"
+              value={instanceSearch} onChange={e => setInstanceSearch(e.target.value)} />
+          </div>
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-            {mocks.map((m, idx) => {
+            {!shownMocks.length && <p className="text-sm text-ink-2">没有匹配的挡板实例
+              <button type="button" className="ml-2 text-brand" onClick={() => setInstanceSearch('')}>清除筛选</button>
+            </p>}
+            {shownMocks.map((m, idx) => {
               const id = m.id ?? m.protocol;
               const d = drafts[id] ?? buildDraftFromMock(m);
               const meta = PROTOCOL_META[m.protocol];
               const isStrict = m.authMode === 'strict';
               const isPerf = Boolean(m.performanceMode);
               const sessionsOpen = expandedSessionsId === id;
-              const isFullWidthLast = mocks.length % 2 === 1 && idx === mocks.length - 1;
+              const isFullWidthLast = shownMocks.length % 2 === 1 && idx === shownMocks.length - 1;
 
               return (
                 <section
@@ -2582,9 +2549,12 @@ export function MockGatewayPage({
             })}
           </div>
 
-      {/* MO Uplink Simulator */}
-      <section ref={uplink} tabIndex={-1} className="scroll-mt-24 rounded-[10px] border border-line bg-panel p-4 shadow-panel space-y-3">
-        <button className="float-right mx-3 my-1 text-xs text-brand" onClick={() => jump(top.current)}>返回顶部 ↑</button>
+        </>
+      )}
+
+      {workspaceTab === 'messages' && (
+        <>
+      <section className="scroll-mt-24 rounded-[10px] border border-line bg-panel p-4 shadow-panel space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h2 className="text-sm font-semibold text-ink">上行短信 (MO) 反向推送模拟</h2>
@@ -2759,11 +2729,10 @@ export function MockGatewayPage({
       </section>
 
       {/* Mock Inbox (MT + MO Tabs) */}
-      <section ref={inboxSection} tabIndex={-1} className="scroll-mt-24 rounded-[10px] border border-line bg-panel shadow-panel">
-        <button className="float-right mx-3 my-1 text-xs text-brand" onClick={() => jump(top.current)}>返回顶部 ↑</button>
+      <section className="scroll-mt-24 rounded-[10px] border border-line bg-panel shadow-panel">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-4 py-3">
           <div className="flex flex-wrap items-center gap-3">
-            <div className="flex items-center rounded-[6px] border border-line bg-well p-0.5 text-xs">
+            <div className="flex flex-wrap items-center rounded-[6px] border border-line bg-well p-0.5 text-xs">
               <button
                 type="button"
                 onClick={() => setInboxTab('mt')}

@@ -6,6 +6,7 @@ import {
   ChevronDown,
   Contrast,
   FileBarChart2,
+  Inbox,
   FlaskConical,
   Menu,
   Monitor,
@@ -30,7 +31,8 @@ export type NavTab =
   | 'mock'
   | 'channels'
   | 'packets'
-  | 'reports';
+  | 'reports'
+  | 'receipts';
 
 export type ThemePreference =
   | 'light'
@@ -190,6 +192,7 @@ const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: typeof Activity }> = [
   { id: 'channels', label: '通道管理', icon: Network },
   { id: 'packets', label: '抓包审计', icon: SearchCode },
   { id: 'reports', label: '历史报告', icon: FileBarChart2 },
+  { id: 'receipts', label: '回执中心', icon: Inbox },
 ];
 
 export function Layout({
@@ -229,6 +232,7 @@ export function Layout({
   useEffect(() => {
     if (!themeMenuOpen && !mobileNavOpen) return;
     const onPointerDown = (e: MouseEvent) => {
+      if (mobileNavOpen && e.target instanceof Element && !e.target.closest('header')) setMobileNavOpen(false);
       if (themeMenuOpen && themeMenuRef.current && !themeMenuRef.current.contains(e.target as Node)) {
         setThemeMenuOpen(false);
       }
@@ -278,9 +282,9 @@ export function Layout({
             style={{ backgroundColor: activeEnvMeta.barColor }}
           />
         )}
-        <div className="mx-auto flex h-14 max-w-[1440px] items-center justify-between gap-4 px-5 lg:px-6">
+        <div className="mx-auto flex h-14 max-w-[1680px] items-center justify-between gap-2 px-3 sm:px-5 lg:px-6">
           {/* Brand + Single-row Tab Navigation */}
-          <div className="flex min-w-0 items-center gap-5">
+          <div className="flex min-w-0 items-center gap-2 sm:gap-3">
             <div className="flex shrink-0 items-center gap-2.5">
               <button
                 onClick={() => onTabChange('dashboard')}
@@ -289,16 +293,16 @@ export function Layout({
                 <span className="flex h-7 w-7 items-center justify-center rounded-[7px] bg-brand font-mono text-[11px] font-bold tracking-tight text-white shadow-xs">
                   SL
                 </span>
-                <span className="hidden text-[15px] font-bold tracking-[-0.025em] text-ink md:inline">
+                <span className="hidden text-[15px] font-bold tracking-[-0.025em] text-ink brand-name md:inline">
                   SMS-Lab
                 </span>
-                <span className="hidden items-center rounded-[4px] border border-brand/30 bg-brand/10 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-brand 2xl:inline-flex">
+                <span className="hidden items-center rounded-[4px] border border-brand/30 bg-brand/10 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-brand min-[1600px]:inline-flex">
                   Ant Edition
                 </span>
               </button>
               {envBanner.mode !== 'none' && activeEnvText && (
                 <span
-                  className={`hidden items-center gap-1 rounded-[4px] border px-1.5 py-0.5 text-[11px] font-semibold xl:inline-flex ${activeEnvMeta.badgeCls}`}
+                  className={`hidden items-center gap-1 rounded-[4px] border px-1.5 py-0.5 text-[11px] font-semibold lg:inline-flex ${activeEnvMeta.badgeCls}`}
                 >
                   {envBanner.mode === 'prod' && <ShieldAlert className="h-3 w-3" />}
                   <span className="max-w-20 truncate" title={activeEnvText}>{activeEnvText}</span>
@@ -308,13 +312,13 @@ export function Layout({
 
             <span className="hidden h-4 w-px bg-line md:block" />
 
-            {/* Mobile Compact Page Switcher Trigger (< 1280px) */}
+            {/* Mobile Compact Page Switcher Trigger (< 1024px) */}
             <button
               type="button"
-              onClick={() => setMobileNavOpen((v) => !v)}
+              onClick={() => { setThemeMenuOpen(false); setMobileNavOpen((v) => !v); }}
               aria-label="打开导航菜单"
               aria-expanded={mobileNavOpen}
-              className="inline-flex h-8 items-center gap-1.5 rounded-[6px] border border-line bg-bench px-2.5 text-xs font-semibold text-ink transition-colors hover:border-line-strong xl:hidden"
+              className="inline-flex h-8 items-center gap-1.5 rounded-[6px] border border-line bg-bench px-2.5 text-xs font-semibold text-ink transition-colors hover:border-line-strong lg:hidden"
             >
               {mobileNavOpen ? <X className="h-3.5 w-3.5 text-brand" /> : <Menu className="h-3.5 w-3.5 text-brand" />}
               <span>{activeNavMeta.label}</span>
@@ -322,7 +326,7 @@ export function Layout({
 
             <nav
               aria-label="主导航"
-              className="no-scrollbar hidden items-center gap-0.5 overflow-x-auto xl:flex"
+              className="workspace-nav hidden items-center gap-0.5 lg:flex"
             >
               {NAV_ITEMS.map((item, idx) => {
                 const Icon = item.icon;
@@ -333,8 +337,8 @@ export function Layout({
                     aria-current={active ? 'page' : undefined}
                     onClick={() => onTabChange(item.id)}
                     title={`${item.label} (Alt+${idx + 1})`}
-                    className={`relative flex h-14 shrink-0 items-center gap-1.5 px-2 2xl:px-2.5 text-[13px] whitespace-nowrap transition-colors duration-150 focus:outline-none focus-visible:bg-well ${
-                      active ? 'font-semibold text-ink' : 'font-medium text-ink-2 hover:text-ink'
+                    className={`relative flex h-14 shrink-0 items-center gap-1.5 px-2 min-[1450px]:px-2.5 text-[13px] whitespace-nowrap transition-colors duration-150 focus:outline-none focus-visible:bg-well ${
+                      active ? 'font-semibold text-brand' : 'font-medium text-ink-2 hover:text-ink'
                     }`}
                   >
                     <Icon
@@ -363,13 +367,17 @@ export function Layout({
             {isLoadRunning && (
               <button
                 onClick={() => onTabChange('dashboard')}
-                className="hidden h-8 items-center gap-1.5 rounded-[6px] border border-ok/35 bg-ok/10 px-2.5 text-xs font-medium text-ok transition-colors hover:bg-ok/15 md:inline-flex xl:hidden"
+                className="hidden h-8 items-center gap-1.5 rounded-[6px] border border-ok/35 bg-ok/10 px-2.5 text-xs font-medium text-ok transition-colors hover:bg-ok/15 md:inline-flex lg:hidden"
               >
                 <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-ok" />
                 <span>压测运行中</span>
               </button>
             )}
 
+            {envBanner.mode !== 'none' && (
+              <span className={`max-w-[16vw] truncate rounded border px-1 py-0.5 text-[11px] font-semibold lg:hidden ${activeEnvMeta.badgeCls}`}
+                title={activeEnvText}>{envBanner.mode === 'prod' ? '生产' : activeEnvText}</span>
+            )}
             {/* Unified Telemetry Strip: Carrier Stubs + Realtime Stream */}
             <div className="inline-flex h-8 items-center divide-x divide-line overflow-hidden rounded-[6px] border border-line bg-bench text-xs">
               <button
@@ -382,8 +390,8 @@ export function Layout({
                   .join('\n')}
                 className="hidden h-full items-center gap-2 px-2.5 text-ink-2 transition-colors hover:bg-panel hover:text-ink sm:inline-flex"
               >
-                <div className="flex items-center gap-1">
-                  {mocks.map((m) => {
+                <div className="hidden items-center gap-1 min-[1536px]:flex">
+                  {mocks.slice(0, 8).map((m) => {
                     const meta = PROTOCOL_META[m.protocol];
                     return (
                       <span
@@ -397,7 +405,7 @@ export function Layout({
                   })}
                 </div>
                 <span className="font-medium tabular-nums">
-                  挡板 {mocks.filter((m) => m.running).length}/{mocks.length || 4}
+                  挡板 {mocks.filter((m) => m.running).length}/{mocks.length}
                 </span>
                 {(() => {
                   const totalStubConns = mocks.reduce(
@@ -405,7 +413,7 @@ export function Layout({
                     0
                   );
                   return totalStubConns > 0 ? (
-                    <span className="rounded bg-brand/12 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-brand tabular-nums">
+                    <span className="hidden min-[1480px]:inline rounded bg-brand/12 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-brand tabular-nums">
                       {totalStubConns} 连接
                     </span>
                   ) : null;
@@ -457,7 +465,7 @@ export function Layout({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setThemeMenuOpen((v) => !v)}
+                  onClick={() => { setMobileNavOpen(false); setThemeMenuOpen((v) => !v); }}
                   aria-label="选择主题风格"
                   aria-expanded={themeMenuOpen}
                   title="打开主题风格、强调色与环境标识设置"
@@ -481,7 +489,7 @@ export function Layout({
                       </span>
                       <span className="font-normal text-ink-3">{activeThemeMeta.label}</span>
                     </div>
-                    <div className="grid grid-cols-2 gap-1.5">
+                    <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
                       {THEME_OPTIONS.map((opt) => {
                         const selected = themePref === opt.id;
                         return (
@@ -610,7 +618,7 @@ export function Layout({
                   {/* Keyboard Shortcuts Hint */}
                   <div className="flex items-center justify-between border-t border-line pt-2 text-[11px] text-ink-3">
                     <span>快捷操作</span>
-                    <span className="font-mono">Alt+1~7 切页 · Esc 关弹窗</span>
+                    <span className="font-mono">Alt+1~8 切页 · Esc 关弹窗</span>
                   </div>
                 </div>
               )}
@@ -618,9 +626,9 @@ export function Layout({
           </div>
         </div>
 
-        {/* Mobile Expandable 7-Page Navigation Panel */}
+        {/* Mobile Expandable Navigation Panel */}
         {mobileNavOpen && (
-          <div role="navigation" aria-label="折叠导航" className="max-h-[calc(100dvh-72px)] overflow-y-auto overscroll-contain border-t border-line bg-panel px-4 py-3 shadow-lg xl:hidden">
+          <div role="navigation" aria-label="折叠导航" className="max-h-[calc(100dvh-72px)] overflow-y-auto overscroll-contain border-t border-line bg-panel px-4 py-3 shadow-lg lg:hidden">
             <div className="grid grid-cols-2 gap-1.5">
               {NAV_ITEMS.map((item) => {
                 const Icon = item.icon;
@@ -650,7 +658,7 @@ export function Layout({
         )}
       </header>
 
-      <main className="mx-auto w-full max-w-[1440px] flex-1 px-5 py-6 lg:px-6">
+      <main id="workspace" data-page={activeTab} className="mx-auto w-full max-w-[1680px] flex-1 px-3 py-4 sm:px-5 lg:px-6 lg:py-5">
         {children}
       </main>
     </div>

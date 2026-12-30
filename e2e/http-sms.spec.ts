@@ -60,6 +60,7 @@ test('Plain push credentials stay masked and the batch and method settings persi
   try {
     await page.setViewportSize({ width: 390, height: 850 });
     await page.goto('/#mock');
+    await page.getByRole('button', { name: /挡板实例/ }).click();
     const panel = page.locator('section').filter({ has: page.getByLabel('单条状态报告推送方式') }).last();
     const target = panel.getByLabel('状态报告推送地址', { exact: true });
     await target.fill('http://0.0.0.0:18090/plain/callback');
@@ -78,6 +79,7 @@ test('Plain push credentials stay masked and the batch and method settings persi
     expect(result).toMatchObject({ httpSmsPushMethod: 'p', httpPlainBatchSize: 20, httpPlainPushPasswordSet: true });
     expect(result.httpPlainPushPassword).toBeUndefined();
     await expect(password).toHaveValue('');
+    await expect(page).toHaveURL(/#mock\/instances$/);
     await page.reload();
     await expect(panel.getByLabel('单条状态报告推送方式')).toHaveValue('p');
     await expect(panel.getByLabel(/批量回执条数/)).toHaveValue('20');

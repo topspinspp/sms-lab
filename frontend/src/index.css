@@ -1,6 +1,8 @@
 @import "tailwindcss";
 
 @theme inline {
+  --text-xs: max(12px, 0.8rem);
+  --text-sm: max(13px, 0.92rem);
   --color-bench: var(--bg-bench);
   --color-panel: var(--bg-panel);
   --color-well: var(--bg-well);
@@ -535,6 +537,145 @@
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
   }
+}
+
+/* Navigation and common controls */
+.workspace-nav > button[aria-current] {
+  background: linear-gradient(transparent, color-mix(in srgb, var(--accent-brand) 8%, transparent));
+}
+.workspace-nav > button:is(:nth-child(4), :nth-child(6)) {
+  margin-left: .6rem;
+}
+.workspace-nav > button:is(:nth-child(4), :nth-child(6))::before {
+  position: absolute;
+  left: -.35rem;
+  height: 1.1rem;
+  content: "";
+  border-left: 1px solid var(--border-line);
+}
+#workspace :is(h1,h2,h3) { overflow-wrap: anywhere; }
+#workspace :is(input,textarea,select,button,[tabindex]):focus-visible,
+.section-links button:focus-visible, .work-input:focus {
+  outline: 2px solid var(--accent-brand);
+  outline-offset: 2px;
+}
+.work-input {
+  min-width: 0;
+  min-height: 2.4rem;
+  padding: .4rem .75rem;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--bg-panel);
+  color: var(--ink-1);
+  font-size: max(12px, .85rem);
+}
+.ledger-filters {
+  display: grid;
+  grid-template-columns: minmax(16rem,1fr) repeat(3,minmax(8rem,11rem)) auto;
+  align-items: center;
+  gap: .7rem;
+  padding: .9rem 1rem;
+  border-bottom: 1px solid var(--border-line);
+}
+.workspace-switch, .section-links {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .35rem;
+  color: var(--ink-2);
+  font-size: max(12px, .86rem);
+}
+.workspace-switch button, .section-links button {
+  min-height: 2.25rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: .4rem;
+  padding: .35rem .72rem;
+  border: 1px solid transparent;
+  border-radius: .45rem;
+  font-weight: 500;
+}
+.workspace-switch button:hover, .section-links button:hover { background: var(--bg-hover); color: var(--accent-brand); }
+.workspace-switch button[aria-pressed="true"] {
+  color: var(--accent-brand);
+  background: color-mix(in srgb, var(--accent-brand) 9%, var(--bg-panel));
+  border-color: color-mix(in srgb, var(--accent-brand) 28%, transparent);
+  font-weight: 600;
+}
+.section-links {
+  padding: .4rem;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-line);
+  border-radius: 10px;
+}
+.section-links button { flex: auto; }
+#workspace[data-page="loadtest"] .section-links button:last-child { color: var(--accent-brand); }
+[role="dialog"] .section-links, dialog .section-links { border-radius: 0; border-inline: 0; }
+#workspace[data-page="loadtest"] .section-links { position: sticky; top: 4.4rem; z-index: 10; box-shadow: var(--shadow-panel); }
+#workspace[data-page="loadtest"] [tabindex="-1"] { scroll-margin-top: 9rem; }
+.scope-standby {
+  background-image: radial-gradient(color-mix(in srgb,var(--scope-axis) 19%,transparent) .8px, transparent .9px);
+  background-size: 16px 16px;
+}
+/* Charts resize on the next observer tick when the window narrows. */
+#workspace .recharts-responsive-container { overflow: clip; }
+.packet-stream, .packet-detail { height: clamp(340px, calc(100dvh - 224px), 1050px); }
+.channel-table td:nth-child(2), .channel-table td:nth-child(3) { overflow-wrap: anywhere; white-space: normal; }
+@media (min-width: 1024px) and (max-width: 1179px) {
+  .brand-name { display: none; }
+}
+@media (min-width: 1024px) and (max-width: 1279px) {
+  .workspace-nav button svg { display: none; }
+  .workspace-nav button { padding-inline: .4rem; }
+}
+@media (min-width: 1280px) and (max-width: 1449px) {
+  .workspace-nav button { padding-inline: .48rem; gap: .32rem; }
+}
+@media (max-width: 1023px) {
+  .ledger-filters { grid-template-columns: repeat(2, minmax(0,1fr)); }
+  .ledger-filters input { grid-column: 1 / -1; }
+  .stub-ledger, .stub-ledger tbody { display: block; }
+  .stub-ledger thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
+  .stub-ledger tr { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr)); padding: .9rem; gap: .55rem 1rem; }
+  .stub-ledger td[data-label] {
+    display: grid;
+    grid-template-columns: 6rem minmax(0, 1fr);
+    gap: .5rem;
+    align-items: center;
+    padding: 0;
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+  .stub-ledger td[data-label]::before { content: attr(data-label); text-align: left; font-family: system-ui, sans-serif; color: var(--ink-3); }
+  .stub-ledger td:last-child { grid-column: 1 / -1; }
+  .stub-ledger td:last-child > div { flex-wrap: wrap; justify-content: start; }
+  .packet-stream { height: clamp(200px, 39dvh, 460px); }
+  .packet-detail { height: clamp(320px, 56dvh, 600px); }
+}
+@media (max-width: 767px), (max-height: 540px) {
+  #workspace[data-page="loadtest"] .section-links { position: static; }
+  #workspace[data-page="loadtest"] [tabindex="-1"] { scroll-margin-top: 5rem; }
+}
+@media (max-width: 639px) {
+  #workspace .section-links { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); }
+  .workspace-switch button, .section-links button { min-height: 2.55rem; padding-inline: .4rem; }
+  .workspace-switch { gap: .15rem; }
+  [role="dialog"] .section-links { gap: .1rem; }
+  [role="dialog"] .section-links button { padding-inline: .2rem; }
+  #workspace[data-page="receipts"] .workspace-switch { display: grid; grid-template-columns: repeat(3, 1fr); }
+  #workspace[data-page="receipts"] .workspace-switch button { min-height: 2.25rem; }
+  .workspace-switch svg { display: none; }
+  .ledger-filters { padding: .75rem; }
+  .channel-table tr td:first-child { display: flex; align-items: center; gap: .6rem; }
+  .channel-table tr td:last-child button { min-height: 2.35rem; min-width: 2.35rem; }
+  .channel-table tr td:nth-child(2) { font-size: 1rem; }
+  .packet-table, .packet-table tbody { display: block; }
+  .packet-table thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
+  .packet-table tr { display: flex; flex-wrap: wrap; gap: .35rem .6rem; padding: .65rem; align-items: center; }
+  .packet-table td { max-width: 100%; padding: 0; }
+  .packet-table td:nth-child(5) { white-space: normal; overflow-wrap: anywhere; }
+  .packet-table td:last-child { width: 100%; }
 }
 
 /* Keep each channel's identity, handshake and actions together on narrow screens. */

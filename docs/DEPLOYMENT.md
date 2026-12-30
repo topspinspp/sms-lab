@@ -1,14 +1,21 @@
-# SMS-Lab 部署文档 (`v1.7.0`)
+# SMS-Lab 部署文档 (`v1.8.0`)
 
 本文档说明如何在 **离线发布包**、**Windows 服务器**、**Linux (systemd / RHEL 7/8/9)**、**Nginx 反向代理** 以及 **Docker 容器** 环境中构建与部署 SMS-Lab（包含 **全功能多核并行压测模式** 与 **纯运营商挡板 / 多核 Worker 隔离模式**），并给出对接真实三大运营商网关时的网络与防火墙配置规范。
 
-> 若您正在从 `v1.0.0` ~ `v1.6.0` 升级至 `v1.7.0`，请先阅读 [升级指南 (UPGRADE.md)](UPGRADE.md)。
+> 若您正在从 `v1.0.0` ~ `v1.7.0` 升级至 `v1.8.0`，请先阅读 [升级指南 (UPGRADE.md)](UPGRADE.md)。
 
 ---
 
+## v1.8.0 界面部署与验收
+
+- v1.7.0 升级到本版沿用原数据卷、通道、鉴权、回调端口及覆盖策略，无新增环境变量或数据库迁移。部署前保存表单草稿，按[升级指南](UPGRADE.md)停压并备份。安装到独立目录，整包切换，避免新旧前端和服务端混用。
+- 管理端使用站点根路径。浏览器处理 `/#receipts` 和 `/#mock/instances` 等片段，服务器收到的是对 `/` 的请求。无需为片段新增代理或端口。保留 `/assets/`、`/api/` 和 `/ws` 的访问与鉴权规则，勿将管理页面暴露到短信回调端口。
+- 使用反向代理或 CDN 时，确保入口 HTML 每次重新验证，带内容摘要的 JS 和 CSS 可长期缓存。先部署静态资源再切换入口，切换期间保留上一版资源，避免打开中的页面引用失效。遇到白屏先查资源状态码和 MIME 类型。
+- 验收完整模式时，确认 /api/health 返回 1.8.0。登录后应有八个入口，按 Alt+8 检查回执中心。直接访问 `/#mock/messages` 并刷新，应留在「短信收发」。测试窄屏菜单、通道筛选和压测分区定位。现网检查使用只读操作，发信验证放在隔离通道。
+
 ## 回执策略上线检查
 
-1. 暂停上游重推并排空活动任务。停服备份整个数据目录，确认新实例挂载原 SQLite 所在的可写目录。只启动一个实例迁移该库。新版本在 delivery_receipts 补齐 corrections、pendingId、latestTime，并自动创建 receipt_changes 及索引。首次报告保存在主表，后续重推时再写入轨迹。无需另建数据库或运行迁移脚本。
+1. 暂停上游重推并排空活动任务。停服备份整个数据目录，确认新实例挂载原 SQLite 所在的可写目录。只启动一个实例迁移该库。从 v1.6.0 或更早版本跨级升级时，系统在 delivery_receipts 补齐 corrections、pendingId、latestTime，并自动创建 receipt_changes 及索引。首次报告保存在主表，后续重推时再写入轨迹。无需另建数据库或运行迁移脚本。
 2. 管理端启用访问控制。反向代理需允许同源管理界面读取 `GET /api/receipts/{receiptId}/history`、提交 `POST /api/receipts/{receiptId}/resolve`，保留认证头和 JSON 请求体。仅向网关开放所需回调路径，勿将管理 API 发布到回调端口。检查匿名管理请求被拒绝。
 3. 逐通道核准默认的「最新状态为准」与时间排序，需保持旧行为的选「首次状态为准」。先用隔离测试通道验证失败、成功、相同成功三次推送，默认策略下最终送达 1、冲突 1、修正 1、重复 1，计费与首次一致。再验证人工确认及过期操作拦截。通过后逐通道恢复推送。
 
@@ -37,7 +44,7 @@
 |---|---|---|
 | 内网 Linux 服务器 | TAR.GZ 离线包，单机脚本或 systemd | Node.js、运行账号、数据目录写权限、开放范围 |
 | Windows 单机 | ZIP 离线包，PowerShell 或批处理 | Node.js、空闲端口、数据库路径和校验值 |
-| 源码或容器 | Git 标签 `v1.7.0` | 使用对应锁文件，容器将 `/app/backend/data` 挂到持久卷 |
+| 源码或容器 | Git 标签 `v1.8.0` | 使用对应锁文件，容器将 `/app/backend/data` 挂到持久卷 |
 | 已有服务 | [升级与回滚](UPGRADE.md) | 先做一致性备份，不覆盖运行目录 |
 
 封版环境为 Node.js 24.3.0。先执行 `node -v` 和 `node -e "require('node:sqlite')"`。SQLite 实验性提示不等同于加载失败。离线包已含前端及运行依赖，解压后直接启动，勿在其中执行 `npm ci`。本次离线验收在 Windows 完成，其他环境需执行第 9 节。
@@ -114,7 +121,7 @@
 ```bash
 npm ci
 npx playwright install chromium
-# 全量构建、后端和浏览器测试、双包解压启动检查。生成 release/sms-lab-ant-edition-v1.7.0.tar.gz、.zip 及 SHA256SUMS.txt
+# 全量构建、后端和浏览器测试、双包解压启动检查。生成 release/sms-lab-ant-edition-v1.8.0.tar.gz、.zip 及 SHA256SUMS.txt
 npm run release
 ```
 
@@ -124,11 +131,11 @@ Linux 交互终端中，默认以独立后台进程启动并记录 PID 与日志
 
 ```bash
 # 1. 校验压缩包 SHA-256
-grep -F '  sms-lab-ant-edition-v1.7.0.tar.gz' SHA256SUMS.txt | sha256sum -c - || exit 1
+grep -F '  sms-lab-ant-edition-v1.8.0.tar.gz' SHA256SUMS.txt | sha256sum -c - || exit 1
 
 # 2. 解压至部署目录并授予脚本可执行权限
-tar -xzf sms-lab-ant-edition-v1.7.0.tar.gz -C /opt
-cd /opt/sms-lab-ant-edition-v1.7.0
+tar -xzf sms-lab-ant-edition-v1.8.0.tar.gz -C /opt
+cd /opt/sms-lab-ant-edition-v1.8.0
 chmod +x start.sh start-high-perf.sh stop.sh restart.sh status.sh install-service.sh
 
 # 3. 在服务账号可写目录中启动。此示例仅对本机开放内置挡板
@@ -149,7 +156,7 @@ tail -n 50 logs/sms-lab.log
 在包含 ZIP 和校验清单的目录打开 PowerShell，使用已注入口令的服务环境。首次安装在独立目录下操作，升级时参阅升级手册。
 
 ```powershell
-$pkg = 'sms-lab-ant-edition-v1.7.0'
+$pkg = 'sms-lab-ant-edition-v1.8.0'
 $zip = "$pkg.zip"
 $entry = Get-Content -LiteralPath .\SHA256SUMS.txt | Where-Object { $_.EndsWith("  $zip") }
 if (-not $entry -or (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne ($entry -split '\s+')[0]) { throw '校验失败' }
@@ -350,7 +357,7 @@ node backend/dist/index.js --stub-only --stub-workers
 ```bash
 # 1. 健康探针与版本核验
 curl -s http://127.0.0.1:3100/api/health
-# 预期返回: {"ok":true,"version":"1.7.0","mode":"full",...,"mockGateways":[{"id":"mock-cmpp2","protocol":"cmpp2","running":true,"host":"0.0.0.0","port":7890},...]}
+# 预期返回: {"ok":true,"version":"1.8.0","mode":"full",...,"mockGateways":[{"id":"mock-cmpp2","protocol":"cmpp2","running":true,"host":"0.0.0.0","port":7890},...]}
 
 # 2. 使用与服务端相同的管理口令，在受控终端检查接口
 curl -fsS -H "Authorization: Bearer $SMS_LAB_AUTH_TOKEN" http://127.0.0.1:3100/api/stub/telemetry | head -c 240

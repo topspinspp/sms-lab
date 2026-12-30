@@ -187,7 +187,7 @@ test.describe.serial('P2: Advanced UI Interactions, Safety Guards & Regression S
     expect(pageErrors).toEqual([]);
   });
 
-  test('4. Zero console/page errors and no horizontal overflow across all 7 tabs in both Light & Dark themes', async ({
+  test('4. Zero console/page errors and no horizontal overflow across all 8 tabs in both Light & Dark themes', async ({
     page,
   }) => {
     const pageErrors: string[] = [];
@@ -207,6 +207,7 @@ test.describe.serial('P2: Advanced UI Interactions, Safety Guards & Regression S
       '通道管理',
       '抓包审计',
       '历史报告',
+      '回执中心',
     ];
 
     for (const themePass of ['light', 'dark', 'black'] as const) {

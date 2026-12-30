@@ -346,8 +346,11 @@ export function ScenarioLabPage({
     }
   };
 
-  const filteredTemplates =
-    category === 'all' ? templates : templates.filter((t) => t.category === category);
+  const [templateSearch, setTemplateSearch] = useState('');
+  const filteredTemplates = templates.filter(t =>
+    (category === 'all' || t.category === category) &&
+    [t.name, t.description].join(' ').toLowerCase().includes(templateSearch.trim().toLowerCase())
+  );
 
   const quickTemplates = QUICK_PRESET_IDS.map((id) =>
     templates.find((t) => t.id === id)
@@ -394,6 +397,7 @@ export function ScenarioLabPage({
             </button>
             <button
               type="button"
+              aria-expanded={presetsExpanded}
               onClick={() => setPresetsExpanded((v) => !v)}
               className="inline-flex h-8 items-center gap-1 rounded-[6px] border border-line-strong bg-panel px-3 text-xs font-medium text-ink-2 transition-colors hover:bg-bench hover:text-ink"
             >
@@ -411,6 +415,7 @@ export function ScenarioLabPage({
 
         {presetsExpanded && (
           <div className="mt-3 space-y-2.5 border-t border-line pt-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap gap-1 rounded-[6px] border border-line bg-well p-0.5 text-xs w-fit">
               {CATEGORY_TABS.map((tab) => (
                 <button
@@ -426,7 +431,13 @@ export function ScenarioLabPage({
                 </button>
               ))}
             </div>
-            <div className="flex flex-wrap gap-1.5">
+            <input type="search" aria-label="搜索场景模板" className="work-input w-full sm:w-64" placeholder="搜索场景名称或说明"
+              value={templateSearch} onChange={e => setTemplateSearch(e.target.value)} />
+            </div>
+            <div className="flex max-h-52 flex-wrap gap-1.5 overflow-y-auto">
+              {!filteredTemplates.length && <p className="py-2 text-xs text-ink-2">没有匹配的场景
+                <button className="ml-2 text-brand" onClick={() => { setCategory('all'); setTemplateSearch(''); }}>显示全部场景</button>
+              </p>}
               {filteredTemplates.map((tpl) => {
                 const isSelected = activePresetId === tpl.id;
                 return (
@@ -450,11 +461,11 @@ export function ScenarioLabPage({
       </section>
 
       {/* Dual Workbench */}
-      <div className="grid grid-cols-1 items-start gap-5 xl:grid-cols-[480px_minmax(0,1fr)]">
+      <div className="grid grid-cols-1 items-start gap-5 lg:grid-cols-[minmax(365px,36%)_minmax(0,1fr)]">
         {/* Left Bench */}
         <div className="space-y-4">
           <section className="rounded-[12px] border border-line bg-panel p-5 shadow-panel space-y-4">
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="text-sm font-semibold text-ink">短信正文与编码策略</h2>
               {preview && (
                 <div className="flex items-center gap-3 text-xs text-ink-2 tabular-nums">

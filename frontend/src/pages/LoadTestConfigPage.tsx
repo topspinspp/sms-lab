@@ -1,3 +1,4 @@
+import { SectionLinks } from '../components/SectionLinks.tsx';
 import { dispatchTarget, isLocalMock, type MockGatewayConfig } from '@sms-lab/shared';
 import { SecretInput } from '../components/SecretField.tsx';
 import { useConfirmAction } from '../components/ConfirmAction.tsx';
@@ -303,6 +304,7 @@ export function LoadTestConfigPage({
   const [autoThrottleOnBreach, setAutoThrottleOnBreach] = useState(draft?.autoThrottleOnBreach ?? false);
   const [maxPendingReports, setMaxPendingReports] = useState(draft?.maxPendingReports ?? 50000);
   const [customMixedScenarios, setCustomMixedScenarios] = useState<ScenarioWeight[] | null>(draft?.customMixedScenarios ?? null);
+  const [showSchemes, setShowSchemes] = useState(() => window.innerWidth >= 1024);
   const [schemeUse5Stage, setSchemeUse5Stage] = useState(draft?.schemeUse5Stage ?? false);
   const [webhookUrl, setWebhookUrl] = useState(draft?.webhookUrl ?? '');
 
@@ -964,9 +966,13 @@ export function LoadTestConfigPage({
   };
 
   return (
-    <div onChangeCapture={() => setError(null)} className="grid grid-cols-1 items-start gap-6 lg:grid-cols-[minmax(0,1fr)_328px]">
+    <div onChangeCapture={() => setError(null)} className="grid grid-cols-1 items-start gap-4 xl:gap-6 lg:grid-cols-[minmax(0,1fr)_300px] xl:grid-cols-[minmax(0,1fr)_328px]">
       {/* Left Main 3-Step Configuration */}
       <div className="min-w-0 space-y-5">
+        <SectionLinks label="编排分区" items={[
+          ['load-plans', '压测方案'], ['load-targets', '目标通道'], ['load-params', '施压参数'],
+          ['load-engine', '抓包与引擎'], ['load-matrix', '场景权重'], ['load-launch', '预估与启动'],
+        ]} />
         {onRestore && (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-line bg-panel px-4 py-2 text-xs">
             载入前的压测编排已暂存
@@ -980,10 +986,10 @@ export function LoadTestConfigPage({
         )}
 
         {/* Unified Plans & HTTP V3 Scheme Presets Container */}
-        <section className="overflow-hidden rounded-[12px] border border-line bg-panel shadow-panel">
+        <section id="load-plans" tabIndex={-1} className="overflow-hidden rounded-[12px] border border-line bg-panel shadow-panel">
           {/* Row 1: Saved Plans Bar */}
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-5 py-3">
-            <div className="flex flex-wrap items-center gap-2.5 text-xs">
+            <div className="flex w-full min-w-0 flex-wrap items-center gap-2.5 text-xs sm:w-auto">
               <span className="font-semibold text-ink">压测方案模板</span>
               <select
                 aria-label="选择已存方案"
@@ -1000,7 +1006,7 @@ export function LoadTestConfigPage({
                     pushToast('info', `已加载方案「${found.name}」`);
                   }
                 }}
-                className="h-8 min-w-[190px] rounded-[6px] border border-line-strong bg-bench px-2.5 text-xs text-ink focus:border-brand focus:bg-panel focus:outline-none"
+                className="h-8 min-w-0 max-w-full sm:w-64 rounded-[6px] border border-line-strong bg-bench px-2.5 text-xs text-ink focus:border-brand focus:bg-panel focus:outline-none"
               >
                 <option value="">-- 选择已存方案 ({plans.length}) --</option>
                 {plans.map((p) => (
@@ -1028,13 +1034,13 @@ export function LoadTestConfigPage({
               )}
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex w-full items-center gap-2 sm:w-auto">
               <input
                 disabled={savingPlan}
                 aria-label="方案名称" value={planNameInput}
                 onChange={(e) => setPlanNameInput(e.target.value)}
                 placeholder="方案名称（默认同任务名）"
-                className="h-8 w-44 rounded-[6px] border border-line-strong bg-bench px-2.5 text-xs text-ink focus:border-brand focus:bg-panel focus:outline-none"
+                className="h-8 min-w-0 flex-1 rounded-[6px] border border-line-strong bg-bench px-2.5 text-xs text-ink focus:border-brand focus:bg-panel focus:outline-none sm:w-44 sm:flex-none"
               />
               <button
                 type="button"
@@ -1051,7 +1057,9 @@ export function LoadTestConfigPage({
           {/* Row 2: HTTP V3 Mixed Load Test Scheme Presets (Balanced 4-Col Grid) */}
           <div className="space-y-3 bg-bench/45 px-5 py-3.5 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-semibold text-ink">
+              <button type="button" aria-expanded={showSchemes} aria-controls="scheme-presets"
+                onClick={() => setShowSchemes(open => !open)}
+                className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-left font-semibold text-ink">
                 <span className="inline-flex items-center gap-1.5">
                   <Sparkles className="h-3.5 w-3.5 text-[#0891B2]" />
                   <span>HTTP V3 混合压测一键预设</span>
@@ -1059,7 +1067,8 @@ export function LoadTestConfigPage({
                 <span className="whitespace-nowrap font-normal text-ink-3">
                   20,000 条/s · 批500 / 通10 / 验1
                 </span>
-              </div>
+                <span className="font-medium text-brand">{showSchemes ? '收起预设' : '展开预设'}</span>
+              </button>
               <div className="flex flex-wrap items-center gap-3">
                 <label className="inline-flex cursor-pointer items-center gap-1.5 text-ink-2 hover:text-ink">
                   <input
@@ -1082,7 +1091,7 @@ export function LoadTestConfigPage({
               </div>
             </div>
 
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-4">
+            <div id="scheme-presets" className={showSchemes ? 'grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-4' : 'hidden'}>
               {(
                 [
                   { id: 1, title: '场景一 · 纯批量', meta: '100% 批量 · 40 req/s' },
@@ -1138,7 +1147,7 @@ export function LoadTestConfigPage({
         </section>
 
         {/* Step 1: Channels (Structured Hairline List — Zero Orphan Cards for Any Channel Count) */}
-        <section className="min-w-0 overflow-hidden rounded-[12px] border border-line bg-panel shadow-panel">
+        <section id="load-targets" tabIndex={-1} className="min-w-0 overflow-hidden rounded-[12px] border border-line bg-panel shadow-panel">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-5 py-3.5">
             <div className="flex items-center gap-2.5">
               <span className="flex h-5 w-5 items-center justify-center rounded-[5px] bg-ink text-[11px] font-semibold text-panel tabular-nums">
@@ -1181,7 +1190,7 @@ export function LoadTestConfigPage({
             </div>
           </div>
 
-          <div className="divide-y divide-line">
+          <div className="max-h-[min(45dvh,26rem)] divide-y divide-line overflow-y-auto">
             {channels.map((ch) => {
               const isEnabled = ch.enabled !== false;
               const checked = isEnabled && selectedChannels.includes(ch.id);
@@ -1212,7 +1221,7 @@ export function LoadTestConfigPage({
                     />
                     <div className="flex min-w-0 flex-1 flex-wrap items-center justify-between gap-x-4 gap-y-1">
                       <div className="flex min-w-0 items-center gap-2">
-                        <span className="truncate text-[13px] font-medium text-ink">
+                        <span className="break-all text-[13px] font-medium text-ink">
                           {ch.name}
                         </span>
                         {isEnabled && !isLocalMock(ch, mocks) && (
@@ -1267,7 +1276,7 @@ export function LoadTestConfigPage({
         </section>
 
         {/* Step 2: Load Mode & Protocol Options */}
-        <section className="min-w-0 overflow-hidden rounded-[12px] border border-line bg-panel shadow-panel">
+        <section id="load-params" tabIndex={-1} className="min-w-0 overflow-hidden rounded-[12px] border border-line bg-panel shadow-panel">
           <div className="flex items-center justify-between border-b border-line px-5 py-3.5">
             <div className="flex items-center gap-2.5">
               <span className="flex h-5 w-5 items-center justify-center rounded-[4px] bg-ink font-mono text-[11px] font-semibold text-panel">
@@ -1880,7 +1889,7 @@ export function LoadTestConfigPage({
             )}
 
             {/* High-Speed Client Packet Capture & Multi-Core Worker Engine */}
-            <div className="rounded-[8px] bg-bench/80 p-3.5 space-y-3 text-xs">
+            <div id="load-engine" tabIndex={-1} className="rounded-[8px] bg-bench/80 p-3.5 space-y-3 text-xs">
               <div className="grid grid-cols-1 gap-3 lg:grid-cols-[1.35fr_1fr]">
                 <div>
                   <div className="mb-1.5 flex items-center justify-between">
@@ -2209,7 +2218,7 @@ export function LoadTestConfigPage({
         </section>
 
         {/* Step 3: Scenario Weight Matrix */}
-        <section className="min-w-0 overflow-hidden rounded-[10px] border border-line bg-panel shadow-panel">
+        <section id="load-matrix" tabIndex={-1} className="min-w-0 overflow-hidden rounded-[10px] border border-line bg-panel shadow-panel">
           {customMixedScenarios && (
             <div className="flex flex-wrap items-center justify-between gap-2 bg-brand/5 px-5 py-3 text-xs">
               <span>已使用上方的混合场景配置，普通模板权重暂不生效。</span>
@@ -2321,7 +2330,7 @@ export function LoadTestConfigPage({
       </div>
 
       {/* Right Sticky Launch & Telemetry Estimator Bay */}
-      <aside className="sticky top-20 rounded-[12px] border border-line bg-panel p-5 shadow-panel space-y-4">
+      <aside id="load-launch" tabIndex={-1} className="lg:sticky lg:top-20 lg:max-h-[calc(100dvh-88px)] lg:overflow-y-auto rounded-[12px] border border-line bg-panel p-5 shadow-panel space-y-4">
         <div className="flex items-center justify-between border-b border-line pb-3">
           <h2 className="text-sm font-semibold text-ink">发压预估与启动舱</h2>
           <span className="rounded-[5px] bg-brand/10 px-2 py-0.5 text-xs font-medium text-brand">
