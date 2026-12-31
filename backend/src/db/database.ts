@@ -37,7 +37,18 @@ import {
 const decodeSnapshot = (v: string | Uint8Array): MetricsSnapshot =>
   JSON.parse(typeof v === 'string' ? v : inflateRawSync(v).toString('utf8'));
 
+import {review} from '../studio/review.js'
 export class SmsLabDatabase {
+  studioReview(id:string,query='',diff=false,offset=0){return review(this.db,id,query,diff,offset)}
+  reportSnapshot(id:string){
+    this.db.exec('BEGIN')
+    try{
+      const detail=this.getTestRunDetail(id)
+      if(!detail)return
+      const audit=this.studioReview(id)
+      return {detail,audit}
+    }finally{this.db.exec('ROLLBACK')}
+  }
   private pipeline?: StoragePipeline;
   get storage() { return this.pipeline ??= new StoragePipeline(new SqliteAdapter(this)); }
   async drainStorage() { await this.pipeline?.close(); }
@@ -48,6 +59,8 @@ export class SmsLabDatabase {
   }
 
   private readonly db: DatabaseSync;
+  get studioConnection(){ return this.db; }
+  readonly shutdownHooks = new Set<()=>void>();
   readonly receipts: ReceiptStore;
   readonly dbFilePath: string;
 
@@ -476,6 +489,7 @@ export class SmsLabDatabase {
       smppSystemType?: string;
       receiptPolicy?: ChannelConfig['receiptPolicy'];
       receiptTimeOrder?: boolean;
+      wireProfile?: ChannelConfig['wireProfile'];
       httpTechownMoHex?: boolean;
       httpSendPath?: string;
       httpCallbackUrl?: string;
@@ -528,6 +542,7 @@ export class SmsLabDatabase {
       smppSystemType: extra.smppSystemType || undefined,
       receiptPolicy: extra.receiptPolicy ?? 'latest',
       receiptTimeOrder: extra.receiptTimeOrder ?? true,
+      wireProfile:extra.wireProfile,
       httpTechownMoHex: extra.httpTechownMoHex === true || undefined,
       httpSendPath: extra.httpSendPath || undefined,
       httpCallbackUrl: extra.httpCallbackUrl || undefined,
@@ -631,7 +646,8 @@ export class SmsLabDatabase {
           smppSystemType: ch.smppSystemType || undefined,
           receiptPolicy: ch.receiptPolicy ?? 'latest',
           receiptTimeOrder: ch.receiptTimeOrder ?? true,
-          httpTechownMoHex: ch.httpTechownMoHex || undefined,
+          wireProfile:ch.wireProfile,
+        httpTechownMoHex: ch.httpTechownMoHex || undefined,
           httpSendPath: ch.httpSendPath || undefined,
           httpCallbackUrl: ch.httpCallbackUrl || undefined,
           httpMoCallbackUrl: ch.httpMoCallbackUrl || undefined,
@@ -2094,6 +2110,8 @@ export class SmsLabDatabase {
   }
 
   close(): void {
+    for(const fn of this.shutdownHooks) fn();
+    this.shutdownHooks.clear();
     if(this.db.isOpen) this.db.close();
   }
 }

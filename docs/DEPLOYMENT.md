@@ -1,12 +1,41 @@
-# SMS-Lab 部署文档 (`v1.10.0`)
+# SMS-Lab 部署文档 (`v1.14.0`)
 
 本文档说明如何在 **离线发布包**、**Windows 服务器**、**Linux (systemd / RHEL 7/8/9)**、**Nginx 反向代理** 以及 **Docker 容器** 环境中构建与部署 SMS-Lab（包含 **全功能多核并行压测模式** 与 **纯运营商挡板 / 多核 Worker 隔离模式**），并给出对接真实三大运营商网关时的网络与防火墙配置规范。
 
-> 从 v1.9.0 或更早版本升级至 v1.10.0 时，请先阅读 [升级指南](UPGRADE.md)，并在隔离环境演练。
+> 从 v1.10.0 或更早版本升级至 v1.14.0 时，请先阅读 [升级指南](UPGRADE.md)，并在隔离环境演练。
 
 ---
 
-## v1.10.0 存储与进程部署
+## v1.14.0 交付工作台部署
+
+| 对象 | 部署与验收要求 |
+| --- | --- |
+| 完整服务 | 推荐 Node.js 24。使用同一构建的前端、后端、共享模块、生产依赖、`backend/assets`。不需要 Office、浏览器或 Python 生成报告。纯挡板模式不挂载工作台。 |
+| 数据与定稿 | 继续使用 SQLite。完整模式初始化 `lab_` 前缀表，保存项目、成员摘要、通道快照、任务编排、核验清单、监测数据和归档内容。服务账号需能写库及其目录。旧任务保留原统计，旧记录缺少的新采样不会回填。 |
+| 访问控制 | 在服务进程环境中配置 `SMS_LAB_AUTH_TOKEN` 再创建成员。未配置时管理接口沿用原无口令访问方式，不能签发项目成员。成员按通道集合授权，复用通道会共享历史。 |
+| 反向代理 | 保留 `Authorization`、`Content-Type` 与下载响应的 `Content-Disposition`。允许 `POST /api/studio/*`，禁止缓存工作台响应。请求体上限按 JSON 编码后 2 MiB 规划。代理的管理入口与业务回调分别控制。 |
+| 资源采集 | 可选。把离线包的 `scripts/report-resources.mjs` 复制到被测主机，使用独立采集口令和 Node.js 24。仅向管理服务出站上报，远程使用 HTTPS。无需开放被测主机入站端口。 |
+
+### 采集脚本
+
+先在「测试交付 → 项目权限」创建项目并签发采集口令。通过进程管理器的受控环境提供 `SMS_LAB_AGENT_TOKEN`，不要在命令历史里输入明文。下列地址与通道均为示例。
+
+```sh
+export SMS_LAB_ENDPOINT=https://lab.example.invalid
+export SMS_LAB_CHANNEL=ch-test
+export SMS_LAB_VOLUME=/var
+node scripts/report-resources.mjs
+```
+
+Windows 可在同一个 PowerShell 会话使用 `$env:SMS_LAB_ENDPOINT`、`$env:SMS_LAB_CHANNEL` 和 `$env:SMS_LAB_VOLUME`，然后执行相同的 Node 命令。脚本默认采样当前目录所在卷。等待两个采样周期，在「监测告警」核对主机使用率和通道。出现 401 或 403 时脚本会退出，请核对授权后再启动。
+
+### 离线交付验收
+
+1. 解压后检查 `backend/assets/LICENSE`、中文 WOFF 字库、`scripts/report-resources.mjs`、`docs/samples` 下的两份报告和本版图文手册。容器服务包含字库，采集脚本应部署在被测机。
+2. 启动完整服务，确认版本、原通道、历史任务和回执数量。管理员打开 `/#studio`，核对七个工作台标签。选择一份已完成任务，预览后分别下载 Word、PDF。验证中文、图表、报告编号及保密等级。
+3. 在隔离环境创建定稿，刷新后重新下载。用查看成员验证不能签发口令、操作编排或保存定稿。启用推送模式时分别核查状态和上行回调。操作细节见[工作台手册](DELIVERY-1.14.md)。
+
+## 存储与进程部署
 
 1. 推荐 Node.js 24。离线包应整包解压，保留 `backend/dist/db/storage-worker.js`、共享模块和前端资源。只复制主入口会导致数据库线程无法启动。启动前校验同目录 SHA256SUMS.txt。
 2. 生产使用本机可写的 SQLite 文件。服务账号需要对数据目录及 WAL、SHM 文件有读写权限。一个数据库只运行一个服务实例。容器挂载整个数据目录，避免多个副本同时消费推送任务。内存库仅适合临时测试。
@@ -19,10 +48,10 @@
 | `SMS_LAB_WAVE_DAYS` | 未设置 | 1～3650 天。已结束任务的旧波形按分钟降采样 |
 | `SMS_LAB_TRACE_DAYS` | 未设置 | 1～3650 天。清理符合条件的已关联重复轨迹，保留计数和冲突决策 |
 
-## v1.10.0 界面部署与验收
+## v1.14.0 界面部署与验收
 
 - 使用同一版本的前端、后端、共享模块和生产依赖。沿用原管理端口、业务回调端口和数据库路径。新增页面复用管理接口，无需开放新端口或增加中间件。
-- 初次启动会在原文件库增建 `push_overrides`、`push_attempts`、`push_dispatch` 和索引。运行账号需要对数据库及所在目录拥有读写权限。不要对存量回执重新导入。
+- 从 v1.9.0 或更早版本迁移时会在原文件库增建 `push_overrides`、`push_attempts`、`push_dispatch` 和索引。运行账号需要对数据库及所在目录拥有读写权限。不要对存量回执重新导入。
 - 反向代理需保留查询参数及原鉴权头。批量确认使用 `POST /api/receipts/resolve-batch`，推送控制和重推使用 `/api/system/push/` 下的 POST 接口。不要把这些管理接口映射为短信回调。
 - 接入管理台后逐项打开 `/#dashboard/channels`、`/#dashboard/failures`、`/#dashboard/performance`、`/#dashboard/push`。没有 Plain 或 Techown 实例时仅显示全局设置。确认任务筛选、回执分类和通知中心可读。
 
@@ -32,7 +61,7 @@
 - 从 v1.8.0 升级时保留原配置和数据目录。首次启动会建立回执汇总、部分索引及推送队列表。首次打开大库请预留磁盘与初始化时间，避免健康检查超时后循环重启。部署前保存表单草稿，按[升级指南](UPGRADE.md)停压并备份。安装到独立目录，整包切换，避免新旧前端和服务端混用。
 - 管理端使用站点根路径。浏览器处理 `/#receipts` 和 `/#mock/instances` 等片段，服务器收到的是对 `/` 的请求。无需为片段新增代理或端口。保留 `/assets/`、`/api/` 和 `/ws` 的访问与鉴权规则，勿将管理页面暴露到短信回调端口。
 - 使用反向代理或 CDN 时，确保入口 HTML 每次重新验证，带内容摘要的 JS 和 CSS 可长期缓存。先部署静态资源再切换入口，切换期间保留上一版资源，避免打开中的页面引用失效。遇到白屏先查资源状态码和 MIME 类型。
-- 验收完整模式时，确认 /api/health 返回 1.10.0。登录后应有八个入口，按 Alt+8 检查回执中心。直接访问 `/#mock/messages` 并刷新，应留在「短信收发」。测试窄屏菜单、通道筛选和压测分区定位。现网检查使用只读操作，发信验证放在隔离通道。
+- 验收完整模式时，确认 /api/health 返回 1.14.0。管理员登录后应有八个主导航入口及独立的测试交付入口，按 Alt+8 检查回执中心。直接访问 `/#mock/messages` 并刷新，应留在「短信收发」。测试窄屏菜单、通道筛选和压测分区定位。现网检查使用只读操作，发信验证放在隔离通道。
 
 ## 回执策略上线检查
 
@@ -65,7 +94,7 @@
 |---|---|---|
 | 内网 Linux 服务器 | TAR.GZ 离线包，单机脚本或 systemd | Node.js、运行账号、数据目录写权限、开放范围 |
 | Windows 单机 | ZIP 离线包，PowerShell 或批处理 | Node.js、空闲端口、数据库路径和校验值 |
-| 源码或容器 | Git 标签 `v1.10.0` | 使用对应锁文件，容器将 `/app/backend/data` 挂到持久卷 |
+| 源码或容器 | Git 标签 `v1.14.0` | 使用对应锁文件，容器将 `/app/backend/data` 挂到持久卷 |
 | 已有服务 | [升级与回滚](UPGRADE.md) | 先做一致性备份，不覆盖运行目录 |
 
 封版环境为 Node.js 24.3.0。先执行 `node -v` 和 `node -e "require('node:sqlite')"`。SQLite 实验性提示不等同于加载失败。离线包已含前端及运行依赖，解压后直接启动，勿在其中执行 `npm ci`。本次离线验收在 Windows 完成，其他环境需执行第 9 节。
@@ -142,7 +171,7 @@
 ```bash
 npm ci
 npx playwright install chromium
-# 全量构建、后端和浏览器测试、双包解压启动检查。生成 release/sms-lab-ant-edition-v1.10.0.tar.gz、.zip 及 SHA256SUMS.txt
+# 全量构建、后端和浏览器测试、双包解压启动检查。生成 release/sms-lab-ant-edition-v1.14.0.tar.gz、.zip 及 SHA256SUMS.txt
 npm run release
 ```
 
@@ -152,11 +181,11 @@ Linux 交互终端中，默认以独立后台进程启动并记录 PID 与日志
 
 ```bash
 # 1. 校验压缩包 SHA-256
-grep -F '  sms-lab-ant-edition-v1.10.0.tar.gz' SHA256SUMS.txt | sha256sum -c - || exit 1
+grep -F '  sms-lab-ant-edition-v1.14.0.tar.gz' SHA256SUMS.txt | sha256sum -c - || exit 1
 
 # 2. 解压至部署目录并授予脚本可执行权限
-tar -xzf sms-lab-ant-edition-v1.10.0.tar.gz -C /opt
-cd /opt/sms-lab-ant-edition-v1.10.0
+tar -xzf sms-lab-ant-edition-v1.14.0.tar.gz -C /opt
+cd /opt/sms-lab-ant-edition-v1.14.0
 chmod +x start.sh start-high-perf.sh stop.sh restart.sh status.sh install-service.sh
 
 # 3. 在服务账号可写目录中启动。此示例仅对本机开放内置挡板
@@ -177,7 +206,7 @@ tail -n 50 logs/sms-lab.log
 在包含 ZIP 和校验清单的目录打开 PowerShell，使用已注入口令的服务环境。首次安装在独立目录下操作，升级时参阅升级手册。
 
 ```powershell
-$pkg = 'sms-lab-ant-edition-v1.10.0'
+$pkg = 'sms-lab-ant-edition-v1.14.0'
 $zip = "$pkg.zip"
 $entry = Get-Content -LiteralPath .\SHA256SUMS.txt | Where-Object { $_.EndsWith("  $zip") }
 if (-not $entry -or (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne ($entry -split '\s+')[0]) { throw '校验失败' }
@@ -378,7 +407,7 @@ node backend/dist/index.js --stub-only --stub-workers
 ```bash
 # 1. 健康探针与版本核验
 curl -s http://127.0.0.1:3100/api/health
-# 预期返回: {"ok":true,"version":"1.10.0","mode":"full",...,"mockGateways":[{"id":"mock-cmpp2","protocol":"cmpp2","running":true,"host":"0.0.0.0","port":7890},...]}
+# 预期返回: {"ok":true,"version":"1.14.0","mode":"full",...,"mockGateways":[{"id":"mock-cmpp2","protocol":"cmpp2","running":true,"host":"0.0.0.0","port":7890},...]}
 
 # 2. 使用与服务端相同的管理口令，在受控终端检查接口
 curl -fsS -H "Authorization: Bearer $SMS_LAB_AUTH_TOKEN" http://127.0.0.1:3100/api/stub/telemetry | head -c 240

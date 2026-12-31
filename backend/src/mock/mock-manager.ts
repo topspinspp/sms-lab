@@ -687,6 +687,7 @@ export class MockManager {
     sgipCallbackHost?: string;
     sgipCallbackPort?: number;
     sgipCallbackPoolSize?: number;
+    wireProfile?:MockGatewayConfig['wireProfile'];
     httpReliablePush?:boolean;
     httpSmsPushMethod?: MockGatewayConfig['httpSmsPushMethod'];
     httpPlainBatchSize?: number;
@@ -734,6 +735,7 @@ export class MockManager {
       sgipCallbackHost: input.sgipCallbackHost ?? (input.protocol === 'sgip12' ? 'auto' : undefined),
       sgipCallbackPort: input.sgipCallbackPort ?? (input.protocol === 'sgip12' ? 8802 : undefined),
       sgipCallbackPoolSize: input.sgipCallbackPoolSize,
+      wireProfile:input.wireProfile,
       httpReliablePush:input.httpReliablePush,
       httpSmsPushMethod: input.httpSmsPushMethod,
       httpPlainBatchSize: input.httpPlainBatchSize,

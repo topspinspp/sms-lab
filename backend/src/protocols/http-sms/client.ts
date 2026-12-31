@@ -244,6 +244,7 @@ function agentFor(cfg: ChannelConfig, maxSockets: number) {
   return new Agent({ keepAlive: true, maxSockets });
 }
 
+import {timings} from '../../studio/network.js'
 function request(cfg: ChannelConfig, agent: http.Agent, path: string, fields?: Fields) {
   const json = path.endsWith('/SmsJson.php');
   const body = !fields ? '' : json ? JSON.stringify(fields) : new URLSearchParams(fields).toString();
@@ -266,6 +267,7 @@ function request(cfg: ChannelConfig, agent: http.Agent, path: string, fields?: F
       res.on('end', () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString() }));
     });
     req.on('error', reject);
+    timings(req,cfg.id);
     req.setTimeout(10000, () => req.destroy(Error('HTTP 请求超时')));
     req.end(body);
   });

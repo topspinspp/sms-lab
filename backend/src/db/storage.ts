@@ -7,7 +7,7 @@ import type { TestRunRecord } from '@sms-lab/shared';
 type Operations = Pick<ReceiptStore, 'list' | 'history' | 'resolve' | 'resolveBatch' | 'importTargets' | 'write'> &
   Pick<
     SmsLabDatabase,
-    | 'getTestRunDetail'
+    | 'getTestRunDetail' | 'reportSnapshot' | 'studioReview'
     | 'appendRunSnapshot'
     | 'saveTick'
     | 'finishRun'
@@ -137,7 +137,7 @@ export class SqliteAdapter implements StorageAdapter {
     this.writer = new Lane(db, false);
   }
   call<K extends Method>(method: K, ...args: Parameters<Operations[K]>) {
-    const lane = ['list', 'history', 'getTestRunDetail', 'listTestRuns', 'pushOverview'].includes(method)
+    const lane = ['list', 'history', 'getTestRunDetail', 'studioReview', 'reportSnapshot', 'listTestRuns', 'pushOverview'].includes(method)
       ? this.reader
       : this.writer;
     return lane.send({ method, args } as Command) as Promise<ReturnType<Operations[K]>>;

@@ -36,7 +36,9 @@ import { ReportsPage } from './pages/ReportsPage.tsx';
 import { PerformancePage } from './pages/PerformancePage.tsx';
 import { ScenarioLabPage } from './pages/ScenarioLabPage.tsx';
 
+import {Studio} from './pages/Studio'
 const VALID_TABS: NavTab[] = [
+  'studio',
   'dashboard',
   'loadtest',
   'lab',
@@ -137,7 +139,7 @@ function Workspace() {
     getInitialEnvBanner
   );
   const [wsConnected, setWsConnected] = useState(false);
-  const [authState, setAuthState] = useState<'checking' | 'locked' | 'unlocked'>('checking');
+  const [authState, setAuthState] = useState<'checking' | 'locked' | 'unlocked' | 'member'>('checking');
   const [authInput, setAuthInput] = useState('');
   const [authError, setAuthError] = useState('');
   const authLocked = authState === 'locked';
@@ -348,7 +350,7 @@ function Workspace() {
       try {
         const st = await api.authStatus();
         if (!cancelled) {
-          setAuthState(st.authRequired && !st.authenticated ? 'locked' : 'unlocked');
+          setAuthState(st.restricted?'member':st.authRequired && !st.authenticated ? 'locked' : 'unlocked');
         }
       } catch {
         if (!cancelled) {
@@ -373,7 +375,7 @@ function Workspace() {
       const st = await api.authStatus();
       if (st.authenticated) {
         setAuthInput('');
-        setAuthState('unlocked');
+        setAuthState(st.restricted?'member':'unlocked');
       } else {
         setStoredAuthToken('');
         setAuthError('口令无效，请核对服务端 SMS_LAB_AUTH_TOKEN 配置');
@@ -547,6 +549,7 @@ function Workspace() {
     };
   }, [refreshStatic, authState]);
 
+  if(authState==='member')return <main className="min-h-screen p-4 bg-bench text-ink"><Studio route={route} restricted/></main>
   const workspace = (
       <Layout
         activeTab={activeTab}
@@ -562,6 +565,7 @@ function Workspace() {
         mocks={mocks}
         isLoadRunning={activeRun !== null}
       >
+        {activeTab==='studio'&&authState==='unlocked'&&<Studio route={route} onRefresh={()=>void refreshStatic()}/>}
         {activeTab === 'dashboard' && <nav aria-label="监控视图" className="workspace-switch mb-3">
 {[['','运行概览'],['channels','通道监控'],['failures','失败分析'],['performance','系统性能'],['push','推送监控']].map(([id,name])=><button key={id} aria-pressed={(route.split('/')[1]||'')===id} onClick={()=>{window.location.hash='dashboard'+(id?'/'+id:'')}}>{name}</button>)}
       </nav>}

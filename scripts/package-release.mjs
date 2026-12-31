@@ -53,6 +53,8 @@ function main() {
   console.log(`[Package] Staging release ${releaseName}...`);
   fs.rmSync(stageDir, { recursive: true, force: true });
   ensureDir(stageDir);
+  ensureDir(path.join(stageDir, 'scripts'));
+  fs.copyFileSync(path.join(rootDir,'scripts/report-resources.mjs'),path.join(stageDir,'scripts/report-resources.mjs'));
 
   // 1. Copy compiled workspaces (excluding compiled test files from backend/dist)
   ensureDir(path.join(stageDir, 'shared'));
@@ -60,6 +62,7 @@ function main() {
   copyTreeFiltered(path.join(rootDir, 'shared/dist'), path.join(stageDir, 'shared/dist'));
 
   ensureDir(path.join(stageDir, 'backend'));
+  copyTreeFiltered(path.join(rootDir, 'backend/assets'), path.join(stageDir, 'backend/assets'));
   fs.copyFileSync(path.join(rootDir, 'backend/package.json'), path.join(stageDir, 'backend/package.json'));
   copyTreeFiltered(
     path.join(rootDir, 'backend/dist'),

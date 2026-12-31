@@ -1,6 +1,6 @@
 {
   "name": "@sms-lab/backend",
-  "version": "1.10.0",
+  "version": "1.14.0",
   "type": "module",
   "main": "dist/index.js",
   "scripts": {
@@ -11,14 +11,17 @@
   },
   "dependencies": {
     "@sms-lab/shared": "*",
+    "docx": "^9.5.1",
     "express": "^5.0.1",
     "iconv-lite": "^0.6.3",
+    "pdfkit": "^0.17.2",
     "ws": "^8.18.0",
     "zod": "^3.24.1"
   },
   "devDependencies": {
     "@types/express": "^5.0.0",
     "@types/node": "^22.13.0",
+    "@types/pdfkit": "^0.17.3",
     "@types/ws": "^8.5.14",
     "tsx": "^4.19.2"
   }

@@ -26,6 +26,7 @@ COPY frontend/package.json ./frontend/
 RUN npm ci --omit=dev --workspace=shared --workspace=backend --include-workspace-root=false && npm cache clean --force
 
 COPY --from=builder /app/shared/dist ./shared/dist
+COPY --from=builder /app/backend/assets ./backend/assets
 COPY --from=builder /app/backend/dist ./backend/dist
 RUN rm -rf ./backend/dist/__tests__
 COPY --from=builder /app/frontend/dist ./frontend/dist

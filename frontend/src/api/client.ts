@@ -137,7 +137,7 @@ export async function downloadAuthenticated(
 
 export const api = {
   authStatus: () =>
-    request<{ authRequired: boolean; authenticated: boolean }>('/api/auth/status'),
+    request<{ authRequired: boolean; authenticated: boolean;restricted?:boolean }>('/api/auth/status'),
   listAuditLogs: (limit = 100) =>
     request<AuditLogEntry[]>(`/api/audit-logs?limit=${limit}`),
   health: () =>

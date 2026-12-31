@@ -731,7 +731,8 @@ reset();focusRun(id);setCompareIds([]);setSelectedId(id);setReportDomain('loadte
                     <span>以此配置复压</span>
                   </button>
                 )}
-                <div className="inline-flex h-8 divide-x divide-line overflow-hidden rounded-[6px] border border-line-strong bg-bench">
+                {detail.run.finishedAt&&<a className="work-action text-brand" href={'#studio?run='+encodeURIComponent(detail.run.id)}>生成交付报告</a>}
+              <div className="inline-flex h-8 divide-x divide-line overflow-hidden rounded-[6px] border border-line-strong bg-bench">
                   {(['json', 'csv', 'html'] as const).map((fmt) => {
                     const exportUrl = api.getRunExportUrl(detail.run.id, fmt);
                     return (

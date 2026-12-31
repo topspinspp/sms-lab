@@ -58,3 +58,7 @@ jobs:
             release/sms-lab-*.tar.gz
             release/sms-lab-*.zip
             release/SHA256SUMS.txt
+            docs/samples/SMS-Lab-Techown-Sample.docx
+            docs/samples/SMS-Lab-Techown-Sample.pdf
+            docs/SMS-Lab-${{ github.ref_name }}-用户使用操作手册.docx
+            docs/SMS-Lab-${{ github.ref_name }}-用户使用操作手册.pdf

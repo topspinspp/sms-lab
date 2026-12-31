@@ -17,7 +17,10 @@ import {
 } from '../common.js';
 import { encodeHttpGwPacket, HTTP_GW_CMD } from './codec.js';
 
+import {timings} from '../../studio/network.js'
+import {translate,encodeForm} from '../../studio/wire.js'
 interface CallbackListeners {
+  profile?:ChannelConfig['wireProfile'];
   channelId: string;
   onReport?: (e: DeliveryReportEvent) => void;
   onDeliver?: (e: MoDeliverEvent) => void;
@@ -70,7 +73,7 @@ class SharedHttpCallbackServer {
         req.on('data', (c: Buffer) => chunks.push(c));
         req.on('end', () => {
           try {
-            const payload = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<
+            const raw = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<
               string,
               unknown
             >;
@@ -80,6 +83,8 @@ class SharedHttpCallbackServer {
               res.end();
               return;
             }
+            const payload=translate(raw,first.profile?.callback,true)
+            if(first.profile && (payload.type==='mo'?!payload.srcPhone:!payload.msgId||!payload.stat))throw Error('回调缺字段')
             if (payload.type === 'mo') {
               const evt: MoDeliverEvent = {
                 protocol: 'http_gw',
@@ -129,7 +134,7 @@ class SharedHttpCallbackServer {
               }
             }
             res.writeHead(200, { 'Content-Type': 'application/json' });
-            res.end('{"ok":true}');
+            res.end(first.profile?.ack??'{"ok":true}');
           } catch {
             res.writeHead(400);
             res.end('{"ok":false}');
@@ -214,7 +219,9 @@ export class HttpGwClient implements ISmsClient {
     bodyObj?: Record<string, unknown>
   ): Promise<{ statusCode: number; body: Record<string, unknown> }> {
     return new Promise((resolve, reject) => {
-      const payload = bodyObj ? JSON.stringify(bodyObj) : undefined;
+      const profile=reqPath==='/sms/auth'?undefined:this.config.wireProfile
+      const form=profile?.format==='form'
+      const payload = bodyObj ? (form?encodeForm:JSON.stringify)(translate(bodyObj,profile?.request)) : undefined;
       const isHttps = this.config.port === 443;
       const mod = isHttps ? https : http;
       const req = mod.request(
@@ -227,7 +234,7 @@ export class HttpGwClient implements ISmsClient {
           timeout: 10_000,
           headers: payload
             ? {
-                'Content-Type': 'application/json',
+                'Content-Type': form?'application/x-www-form-urlencoded':'application/json',
                 'Content-Length': Buffer.byteLength(payload),
               }
             : undefined,
@@ -247,6 +254,7 @@ export class HttpGwClient implements ISmsClient {
           });
         }
       );
+      timings(req,this.channelId)
       req.on('timeout', () => {
         req.destroy(new Error('HTTP GW request timeout'));
       });
@@ -263,6 +271,7 @@ export class HttpGwClient implements ISmsClient {
       await sharedCallback.retain();
       this.callbackUrl = sharedCallback.getUrl() + '?channel=' + encodeURIComponent(this.channelId);
       this.removeCb = sharedCallback.addListeners({
+        profile:this.config.wireProfile,
         channelId: this.channelId,
         onReport: (e) => this.onReport?.({ ...e, channelId: this.channelId }),
         onDeliver: (e) => this.onDeliver?.({ ...e, channelId: this.channelId }),
@@ -271,6 +280,7 @@ export class HttpGwClient implements ISmsClient {
       });
     }
 
+    if(this.config.wireProfile?.skipAuth){this.connected=true;return}
     const seq = this.seqGen.next();
     const authPayload = {
       account: this.config.account,
@@ -371,7 +381,9 @@ export class HttpGwClient implements ISmsClient {
     try {
       const res = await this.httpRequest('POST', sendPath, reqBody);
       const latencyMs = Number((performance.now() - t0).toFixed(2));
-      const code = res.body.code !== undefined ? Number(res.body.code) : res.statusCode >= 400 ? res.statusCode : 0;
+      const profile=this.config.wireProfile
+      if(profile)res.body=translate(res.body,profile.response,true)
+      const code = profile?(res.statusCode>=200&&res.statusCode<300&&res.body.code!=null&&String(res.body.code)===profile.success&&res.body.msgId?0:1):res.body.code !== undefined ? Number(res.body.code) : res.statusCode >= 400 ? res.statusCode : 0;
       const msgId = String(res.body.msgId ?? '');
       if (code === 0 && msgId && this.onReport) {
         const cb = this.onReport;

@@ -26,6 +26,7 @@ import {
 import { PROTOCOL_META } from './StatusBadge.tsx';
 
 export type NavTab =
+  | 'studio'
   | 'dashboard'
   | 'loadtest'
   | 'lab'
@@ -228,7 +229,7 @@ export function Layout({
   const [themeMenuOpen, setThemeMenuOpen] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const themeMenuRef = useRef<HTMLDivElement | null>(null);
-  const activeNavMeta = NAV_ITEMS.find((n) => n.id === activeTab) ?? NAV_ITEMS[0];
+  const activeNavMeta = activeTab==='studio'?{label:'测试交付'}:NAV_ITEMS.find((n) => n.id === activeTab) ?? NAV_ITEMS[0];
 
   useEffect(() => {
     if (!themeMenuOpen && !mobileNavOpen) return;
@@ -286,7 +287,7 @@ useEffect(()=>{
 const panel=useRef<HTMLDialogElement>(null);
 const [auditError,failed]=useState(false);
 const showLog=async()=>{panel.current?.showModal();failed(false);historyRows(undefined);try{historyRows((await api.listAuditLogs(30)).map(({id,action,createdAt})=>({id,action,createdAt})))}catch{failed(true)}};
-const link=(tab:string)=><a key={tab} className="work-action" href={'#'+tab} onClick={()=>toggle(false)}>{NAV_ITEMS.find(n=>n.id===tab)?.label}</a>;
+const link=(tab:string)=><a key={tab} className="work-action" href={'#'+tab} onClick={()=>toggle(false)}>{tab==='studio'?'测试交付':NAV_ITEMS.find(n=>n.id===tab)?.label}</a>;
 return (
 <div className="flex min-h-screen flex-col bg-bench text-ink transition-colors duration-150" onKeyDown={e=>{if(e.key==='Escape')toggle(false)}}>
       {/* Top Precision Instrument Bar (56px) */}
@@ -675,6 +676,7 @@ return (
       </header>
 
 <div className="utility-bar">
+        <a className="work-action text-brand" href="#studio">测试交付</a>
 <button className="work-action" aria-controls="quick-menu" aria-expanded={drawer} onClick={()=>toggle(!drawer)}>☰ 快捷导航</button>
 <div className="hidden items-center gap-1 sm:flex">{pinned.filter(t=>NAV_ITEMS.some(n=>n.id===t)).slice(0,4).map(link)}</div>
 <button className="work-action ml-auto" onClick={showLog}>通知中心 ({notices.length})</button>

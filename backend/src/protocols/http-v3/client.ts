@@ -1,3 +1,4 @@
+import {timings} from '../../studio/network.js'
 import crypto from 'node:crypto';
 import http from 'node:http';
 import https from 'node:https';
@@ -699,6 +700,7 @@ export class HttpV3Client implements ISmsClient {
           });
         }
       );
+      timings(req,this.channelId)
       req.on('socket', (sock) => {
         sock.setNoDelay(true);
         sock.setKeepAlive(true, 15_000);

@@ -60,6 +60,7 @@ const ChannelSchema = z.object({
   smppSystemType: z.string().max(16).optional(),
   receiptPolicy: z.enum(['latest','first','success','manual']).default('latest'),
   receiptTimeOrder: z.boolean().default(true),
+  wireProfile:profile.optional(),
   httpTechownMoHex: z.boolean().optional(),
   httpSendPath: z.string().max(200).optional(),
   httpCallbackUrl: z.string().max(500).optional(),
@@ -226,6 +227,8 @@ const PlanSchema = z.object({
   config: LoadTestSchema,
 });
 
+import {studio} from '../studio/api.js'
+import {profile} from '../studio/wire.js'
 export function createApiRouter(deps: {
   monitor?:import('./system.js').SystemMonitor;
   db: SmsLabDatabase;
@@ -290,11 +293,14 @@ export function createApiRouter(deps: {
     );
   };
 
+  const portal=deps.mode==='stub'?undefined:studio({...deps,parse:v=>LoadTestSchema.parse(v)},isTokenValid,extractToken,!!expectedToken)
+  if(portal)router.use('/studio',portal.router)
   router.get('/auth/status', (req, res) => {
     const provided = extractToken(req);
     res.json({
       authRequired: expectedToken.length > 0,
-      authenticated: isTokenValid(provided),
+      authenticated: isTokenValid(provided)||!!portal?.lookup(provided),
+      ...(portal?.lookup(provided)?{restricted:true}:{})
     });
   });
 
@@ -440,6 +446,7 @@ export function createApiRouter(deps: {
       enabled: req.body?.enabled ?? existing.enabled ?? true,
       connections: req.body?.connections ?? existing.connections ?? 2,
       keepConnected: req.body?.keepConnected ?? existing.keepConnected ?? false,
+      wireProfile:req.body?.wireProfile??existing.wireProfile,
       receiptPolicy: req.body?.receiptPolicy === undefined ? existing.receiptPolicy : req.body.receiptPolicy,
       receiptTimeOrder: req.body?.receiptTimeOrder === undefined ? existing.receiptTimeOrder : req.body.receiptTimeOrder,
     });
@@ -1090,6 +1097,7 @@ export function createApiRouter(deps: {
   const pushUrl = z.string().max(500).refine(v => !v || isHttpPushUrl(v),
     '请填写可达的推送地址，不能使用 0.0.0.0 或 :: 作为目标地址').optional();
   const smsPushFields = {
+    wireProfile:profile.optional(),
     httpReliablePush:z.boolean().optional(),
     httpSmsPushMethod: z.enum(['g', 'p', 'gp']).optional(),
     httpPlainBatchSize: z.number().int().min(0).max(1000).optional(),

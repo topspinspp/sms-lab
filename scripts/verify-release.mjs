@@ -26,6 +26,9 @@ async function smoke(dir) {
     'start.bat', 'start.ps1', 'start.sh', 'status.sh', 'stop.sh', 'restart.sh', 'install-service.sh',
     'README.md', 'CHANGELOG.md', 'RELEASE_NOTES.md', 'docs/BUGS.md', 'docs/DEPLOYMENT.md',
     'docs/OPERATIONS.md', 'docs/UPGRADE.md', 'docs/USER_MANUAL.md', 'docs/HTTP_PLAIN_TECHOWN.md',
+    'docs/DELIVERY-1.14.md', 'docs/ACCEPTANCE-1.14.md', 'scripts/report-resources.mjs',
+    'backend/dist/studio/render.js', 'backend/assets/LICENSE',
+    'backend/assets/noto-sans-sc-chinese-simplified-400-normal.woff',
     'docs/UI-1.10.md', 'docs/ARCHITECTURE-1.9.md', 'docs/PERFORMANCE-1.9.md', 'backend/dist/db/storage-worker.js',
     'backend/dist/db/storage.js', 'backend/dist/db/receipt-index.js', 'backend/dist/api/system.js',
     'backend/dist/protocols/http-sms/journal.js',
@@ -33,6 +36,12 @@ async function smoke(dir) {
     'backend/dist/db/receipts.js', 'backend/dist/protocols/http-sms/client.js',
     ...['docx', 'pdf'].map(ext => 'docs/SMS-Lab-v' + version + '-用户使用操作手册.' + ext),
   ]) assert.ok(fs.statSync(path.join(dir, item)).size > 0, item);
+  for (const ext of ['pdf','docx']) {
+    const sample = 'docs/samples/SMS-Lab-Techown-Sample.' + ext;
+    assert.deepEqual(fs.readFileSync(path.join(dir, sample)),fs.readFileSync(path.join(root, sample)));
+  }
+  const manuals=fs.readdirSync(path.join(dir,'docs')).filter(n=>n.startsWith('SMS-Lab-v'));
+  assert.equal(manuals.length,2);
   const names = fs.readdirSync(dir, { recursive: true });
   const unexpected = names.filter(file => /(^|[\\/])(\.env($|\.)|\.git$|__tests__$|playwright-report$)|\.(db(-wal|-shm)?|log|sqlite|pem|key)$/i.test(file));
   assert.deepEqual(unexpected, []);
@@ -129,6 +138,33 @@ async function smoke(dir) {
     assert.equal((await post('receipts/resolve-batch', batch)).status, 409);
     assert.equal((await get('/metrics')).status, 401);
     assert.match(await (await get('/metrics', true)).text(), /sms_lab_storage_written_total 5\b/);
+    // Load real production renderers, including the packaged CJK font and DOCX dependencies.
+    const target = db.getChannel('ch-mock-cmpp2');
+    const mock = health.mockGateways.find(m => m.protocol === 'cmpp2');
+    assert.ok(mock && target && mock.host === '127.0.0.1');
+    db.upsertChannel({ ...target, host: mock.host, port: mock.port });
+    const started = await post('load-tests/start', {
+      name:'Offline report verification', channelIds:[target.id], loadMode:'fixed_count',
+      totalMessages:3, targetQps:5, drainTimeoutSec:2, connectionsPerChannel:1, windowSize:4,
+      scenarios:[{templateId:'tpl-normal-otp',weight:1}],
+    });
+    assert.equal(started.status,201);
+    const {id:run}=await started.json();
+    for(let i=0;i<120 && !db.listTestRuns(1,{id:run})[0]?.finishedAt;i++){
+      await new Promise(r=>setTimeout(r,150));
+    }
+    assert.equal(db.listTestRuns(1,{id:run})[0]?.status,'completed');
+    const payload={run,options:{project:'离线包验证',minRate:95}};
+    const preview=await (await post('studio/preview',payload)).json();
+    assert.equal(preview.verdict,'约定项达标');
+    assert.equal((await post('studio/freeze',{...payload,expected:preview.id})).status,200);
+    for (const [type,signature] of [['pdf','%PDF-'],['docx','PK']]){
+      const response=await post('studio/'+type,{run,archive:preview.id});
+      assert.equal(response.status,200);
+      const bytes=Buffer.from(await response.arrayBuffer());
+      assert.equal(bytes.subarray(0,signature.length).toString(),signature);
+      assert.ok(bytes.length>5000);
+    }
     const index = await (await get('/')).text();
     const assets = [...index.matchAll(/(?:href|src)="(\/assets\/[^"]+\.(?:js|css))"/g)];
     assert.ok(assets.length >= 2);

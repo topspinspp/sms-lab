@@ -1,3 +1,4 @@
+import {translate} from '../../studio/wire.js'
 import crypto from 'node:crypto';
 import http from 'node:http';
 import type net from 'node:net';
@@ -386,7 +387,7 @@ export class HttpGwMockServer {
     try {
       const url = new URL(urlStr);
       if (url.protocol !== 'http:' && url.protocol !== 'https:') return;
-      const body = JSON.stringify(payload);
+      const body = JSON.stringify(translate(payload,this.config.wireProfile?.callback));
       const startMs = trackLatency ? performance.now() : 0;
       const req = http.request(
         {
@@ -603,7 +604,10 @@ export class HttpGwMockServer {
           body = { account: sms.account, password: sms.password, phone: sms.phones[0],
             phones: sms.phones, spId: sms.ext, content: sms.content };
         } else {
-          body = JSON.parse(raw.toString('utf8') || '{}');
+          const profile=urlPath.startsWith('/sms/auth')?undefined:this.config.wireProfile
+            const fields=new URLSearchParams(profile?.format==='form'?raw.toString('utf8'):'')
+            body=translate(profile?.format==='form'?Object.fromEntries(fields):JSON.parse(raw.toString('utf8') || '{}'),profile?.request,true)
+            if(profile?.format==='form'&&body.phones)body.phones=fields.getAll(profile.request.phones??'phones')
           if (!body || typeof body !== 'object') throw Error('Invalid request');
         }
       } catch {
@@ -768,7 +772,8 @@ export class HttpGwMockServer {
           );
         }
         res.writeHead(resultCode === 0 ? 200 : 400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify(respBody));
+        const profile=this.config.wireProfile
+          res.end(JSON.stringify(profile?translate({...respBody,code:resultCode===0?profile.success:resultCode},profile.response):respBody));
       };
       if (decision.submitDelayMs > 0) {
         this.wheel.schedule(sendResp, decision.submitDelayMs);

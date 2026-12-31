@@ -52,7 +52,9 @@ export type TestRunStatus = 'running' | 'draining' | 'completed' | 'stopped' | '
 
 export type ReceiptPolicy = 'latest' | 'first' | 'success' | 'manual';
 
+export interface WireProfile { request:Record<string,string>;response:Record<string,string>;callback:Record<string,string>; ack:string;success:string;skipAuth:boolean;format:'json'|'form' }
 export interface ChannelConfig {
+  wireProfile?:WireProfile;
   receiptPolicy?: ReceiptPolicy;
   receiptTimeOrder?: boolean;
   id: string;
@@ -561,6 +563,7 @@ export interface StubReportRespLatency {
 }
 
 export interface MockGatewayConfig {
+  wireProfile?:WireProfile;
   id?: string;
   isBuiltin?: boolean;
   protocol: ProtocolType;
