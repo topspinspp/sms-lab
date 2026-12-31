@@ -1,3 +1,4 @@
+import { PROTOCOL_META } from '../components/StatusBadge.tsx';
 import { ReceiptInbox } from './ReceiptInbox.tsx';
 import { useConfirmAction } from '../components/ConfirmAction.tsx';
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -77,56 +78,56 @@ function buildCompareRows(a: TestRunRecord, b: TestRunRecord): CompareRow[] {
     {
       label: 'Submit 提交成功率',
       unit: '%',
-      valA: sa?.submitSuccessRate ?? 100,
-      valB: sb?.submitSuccessRate ?? 100,
+      valA: sa?.totalPduSent ? sa.submitSuccessRate ?? NaN : NaN,
+      valB: sb?.totalPduSent ? sb.submitSuccessRate ?? NaN : NaN,
       higherIsBetter: true,
     },
     {
       label: 'Submit 平均延迟',
       unit: 'ms',
-      valA: sa?.submitLatency.avg ?? 0,
-      valB: sb?.submitLatency.avg ?? 0,
+      valA: sa?.totalPduSent ? sa.submitLatency?.avg ?? NaN : NaN,
+      valB: sb?.totalPduSent ? sb.submitLatency?.avg ?? NaN : NaN,
       higherIsBetter: false,
     },
     {
       label: 'Submit P95 延迟',
       unit: 'ms',
-      valA: sa?.submitLatency.p95 ?? 0,
-      valB: sb?.submitLatency.p95 ?? 0,
+      valA: sa?.totalPduSent ? sa.submitLatency?.p95 ?? NaN : NaN,
+      valB: sb?.totalPduSent ? sb.submitLatency?.p95 ?? NaN : NaN,
       higherIsBetter: false,
     },
     {
       label: 'Submit P99 延迟',
       unit: 'ms',
-      valA: sa?.submitLatency.p99 ?? 0,
-      valB: sb?.submitLatency.p99 ?? 0,
+      valA: sa?.totalPduSent ? sa.submitLatency?.p99 ?? NaN : NaN,
+      valB: sb?.totalPduSent ? sb.submitLatency?.p99 ?? NaN : NaN,
       higherIsBetter: false,
     },
     {
       label: '回执送达率',
       unit: '%',
-      valA: sa?.reportDeliveryRate ?? 100,
-      valB: sb?.reportDeliveryRate ?? 100,
+      valA: sa?.totalReportsReceived ? sa.reportDeliveryRate ?? NaN : NaN,
+      valB: sb?.totalReportsReceived ? sb.reportDeliveryRate ?? NaN : NaN,
       higherIsBetter: true,
     },
     {
       label: '回执端到端均值',
       unit: 'ms',
-      valA: sa?.reportLatency.avg ?? 0,
-      valB: sb?.reportLatency.avg ?? 0,
+      valA: sa?.totalReportsReceived ? sa.reportLatency?.avg ?? NaN : NaN,
+      valB: sb?.totalReportsReceived ? sb.reportLatency?.avg ?? NaN : NaN,
       higherIsBetter: false,
     },
   ];
 }
 
-export function ReportsPage({
+export function ReportsPage({channels,linkedRun,initial,
   receipts,
   onNavigate,
   onRerunConfig,
   hasDraft,
   onDeleted,
 }: {
-  receipts: boolean;
+  channels:{id:string;name:string}[];linkedRun:string;initial?:{channelId:string;messageId:string};receipts: boolean;
   onNavigate: (page: 'reports' | 'receipts' | 'loadtest') => void;
   hasDraft: boolean;
   onDeleted: (id: string, next: TestRunRecord | null) => void;
@@ -138,6 +139,32 @@ export function ReportsPage({
   const [historyTab, setHistoryTab] = useState<'loadtest' | 'stub'>('loadtest');
   const reportDomain = receipts ? 'receipts' : historyTab;
   const [search, setSearch] = useState('');
+const blank = { mode: '', protocol: '', channel: '', since: '', until: '' };
+const [filters, apply] = useState(blank);
+const [index, page] = useState(0);
+const [more, next] = useState(false);
+const [target, focusRun] = useState(linkedRun);
+const reset = () => {
+  setSearch('');
+  apply(blank);
+  page(0);
+  focusRun('');
+};
+const update = (k: string, v: string) => {
+  apply({ ...filters, [k]: v });
+  page(0);
+  focusRun('');
+};
+const filtered = !!(search || target || Object.values(filters).some(Boolean));
+useEffect(() => {
+  if (linkedRun) {
+    setSearch('');
+    apply(blank);
+    focusRun(linkedRun);
+    setReceiptRun(linkedRun);
+    page(0);
+  }
+}, [linkedRun]);
   const setReportDomain = (view: 'loadtest' | 'stub' | 'receipts') => {
     if (view === 'receipts') {
       setHistoryTab('loadtest');
@@ -147,7 +174,7 @@ export function ReportsPage({
       if (receipts) onNavigate('reports');
     }
   };
-  const [receiptRun, setReceiptRun] = useState('');
+  const [receiptRun, setReceiptRun] = useState(linkedRun);
   useEffect(() => {
     if (!receipts) setReceiptRun('');
   }, [receipts]);
@@ -170,20 +197,58 @@ export function ReportsPage({
   const retry = () => setReload(v => v + 1);
   const loadRuns = async () => {
     const version = ++listVersion.current;
-    const list = await api.listRuns().catch(() => {
+    const params = new URLSearchParams();
+    if (receipts) params.set('limit', '201');
+    else if (target) params.set('id', target);
+    else if (index || filtered) {
+      params.set('limit', '51');
+      params.set('offset', String(index * 50));
+      if (search.trim()) params.set('search', search.trim());
+      for (const [key, value] of Object.entries(filters)) {
+        if (!value) continue;
+        if (key === 'since' || key === 'until') {
+          const date = new Date(value + 'T00:00:00');
+          if (!Number.isFinite(date.getTime())) continue;
+          if (key === 'until') date.setDate(date.getDate() + 1);
+          params.set(key, date.toISOString());
+        } else params.set(key, value);
+      }
+    }
+    const list = await api.listRuns(params.size ? params : undefined).catch(() => {
       pushToast('error', '压测报告列表加载失败，请稍后重试');
       return null;
     });
     if (!list || version !== listVersion.current) return;
-    setRuns(list);
-    setSelectedId(current => list.some(r => r.id === current) ? current : list[0]?.id ?? null);
+    let results = receipts ? list : list.slice(0, 50);
+    if (receipts && receiptRun && !list.some((r) => r.id === receiptRun)) {
+      const pinned = await api.listRuns(new URLSearchParams({ id: receiptRun })).catch(() => []);
+      if (version !== listVersion.current) return;
+      results = [...pinned, ...results];
+    }
+    if (index && !list.length && !receipts) {
+      page((p) => Math.max(0, p - 1));
+      return;
+    }
+    let hasMore = list.length > 50;
+    if (!params.size && list.length === 50) {
+      const extra = await api.listRuns(new URLSearchParams({ offset: '50', limit: '1' })).catch(() => null);
+      if (version !== listVersion.current) return;
+      hasMore = extra === null || extra.length > 0;
+    }
+    next(hasMore);
+    setRuns(results);
+    setSelectedId((current) => (results.some((r) => r.id === current) ? current : (results[0]?.id ?? null)));
     retry();
-    setCompareIds((prev) => prev.filter((id) => list.some((r) => r.id === id)));
+    setCompareIds((prev) => prev.filter((id) => results.some((r) => r.id === id)));
   };
 
   useEffect(() => {
-    loadRuns();
-  }, []);
+    const timer = setTimeout(() => void loadRuns(), search ? 200 : 0);
+    return () => {
+      clearTimeout(timer);
+      ++listVersion.current;
+    };
+  }, [index, filters, search, receipts, target, receiptRun]);
 
   useEffect(() => {
     setReplayWindowSec(0);
@@ -327,8 +392,8 @@ export function ReportsPage({
       </div>}
 
       {reportDomain === 'receipts' ? (
-        <ReceiptInbox runs={runs} initialRun={receiptRun} reload={loadRuns} openRun={id => {
-          setSearch(''); setCompareIds([]); setSelectedId(id); setReportDomain('loadtest'); void loadRuns();
+        <ReceiptInbox key={receiptRun} initial={initial} runs={runs} initialRun={receiptRun} reload={loadRuns} openRun={id => {
+reset();focusRun(id);setCompareIds([]);setSelectedId(id);setReportDomain('loadtest');
         }} />
       ) : reportDomain === 'stub' ? (
         <StubTraceabilityPanel />
@@ -356,18 +421,27 @@ export function ReportsPage({
           </button>
         </div>
 
-        {runs.length > 0 && <div className="border-b border-line px-3 py-2">
-          <input className="work-input w-full" type="search" aria-label="筛选历史任务" placeholder="搜索任务名称或 ID"
-            value={search} onChange={e => setSearch(e.target.value)} />
-        </div>}
+<div className="border-b border-line px-3 py-2 space-y-2 text-xs">
+<input className="work-input w-full" type="search" maxLength={160} aria-label="筛选历史任务" placeholder="搜索任务名称或 ID" value={search} onChange={e=>{focusRun('');page(0);setSearch(e.target.value)}}/>
+<details><summary>按日期、模式、协议和通道筛选</summary>
+<div className="grid gap-1 my-2">
+{(['since','until'] as const).map(k=><label key={k}>{k==='since'?'起始日期':'结束日期'} <input className="work-input" type="date" value={filters[k]} onChange={e=>update(k,e.target.value)}/></label>)}
+{filters.since>filters.until&&filters.until&&<span role="alert">结束日期早于起始日期</span>}
+<select aria-label="历史运行模式" className="work-input" value={filters.mode} onChange={e=>update('mode',e.target.value)}><option value="">全部模式</option><option value="standard">标准压测</option><option value="verification">完整业务验证</option><option value="performance">极限性能</option></select>
+<select aria-label="历史协议" className="work-input" value={filters.protocol} onChange={e=>update('protocol',e.target.value)}><option value="">全部协议</option>{Object.entries(PROTOCOL_META).map(([k,m])=><option key={k} value={k}>{m.label}</option>)}</select>
+<select aria-label="历史通道" className="work-input" value={filters.channel} onChange={e=>update('channel',e.target.value)}><option value="">全部通道</option>{channels.map(c=><option key={c.id} value={c.id}>{c.name}</option>)}</select></div></details>
+<div className="flex items-center flex-wrap gap-2">
+<button disabled={!index} className="work-action" onClick={()=>page(index-1)}>上一页</button>第 {index+1} 页
+<button disabled={!more} className="work-action" onClick={()=>page(index+1)}>下一页</button>
+{filtered&&<button className="text-brand" onClick={reset}>清除筛选</button>}</div></div>
         <div className="flex-1 divide-y divide-line overflow-y-auto">
           {runs.length === 0 ? (
             <div className="px-4 py-12 text-center text-xs text-ink-3">
-              暂无历史压测报告
+              {filtered?'没有匹配的任务':'暂无历史压测报告'}
             </div>
           ) : (
             !visibleRuns.length ? <p className="p-4 text-xs text-ink-2">没有匹配的任务
-              <button className="ml-2 text-brand" onClick={() => setSearch('')}>清除筛选</button>
+
             </p> : visibleRuns.map((r) => {
               const active = selectedId === r.id && comparePair.length < 2;
               const checkedCompare = compareIds.includes(r.id);
@@ -430,9 +504,9 @@ export function ReportsPage({
                   <div className="mt-1.5 flex items-center justify-between pl-5.5 text-xs text-ink-2 tabular-nums">
                     <span>{(r.summary?.totalPduSent ?? 0).toLocaleString()} PDU</span>
                     <span className="font-medium text-ok">
-                      成功率 {r.summary?.submitSuccessRate ?? 100}%
+                      成功率 {r.summary?.totalPduSent && r.summary.submitSuccessRate!=null?r.summary.submitSuccessRate+"%":"—"}
                     </span>
-                    <span>P95 {r.summary?.submitLatency.p95 ?? 0}ms</span>
+                    <span>P95 {r.summary?.totalPduSent&&r.summary.submitLatency?.p95!=null?r.summary.submitLatency.p95+'ms':'—'}</span>
                   </div>
                 </div>
               );
@@ -477,7 +551,7 @@ export function ReportsPage({
                   : '--';
               const p95Diff = Number((p95Row.valB - p95Row.valA).toFixed(2));
               const p95Pct =
-                p95Row.valA > 0
+                Number.isFinite(p95Diff) && p95Row.valA > 0
                   ? `${p95Diff >= 0 ? '+' : ''}${((p95Diff / p95Row.valA) * 100).toFixed(1)}%`
                   : '--';
               const dlvDiff = Number((dlvRow.valB - dlvRow.valA).toFixed(2));
@@ -501,10 +575,10 @@ export function ReportsPage({
                     <div className="mt-1 flex items-baseline gap-2 tabular-nums">
                       <span
                         className={`text-lg font-semibold ${
-                          p95Diff <= 0 ? 'text-ok' : 'text-danger'
+                          !Number.isFinite(p95Diff)?'text-ink-3':p95Diff <= 0 ? 'text-ok' : 'text-danger'
                         }`}
                       >
-                        {p95Diff > 0 ? `+${p95Diff}` : p95Diff} ms
+                        {!Number.isFinite(p95Diff)?'样本不足':(p95Diff>0?'+':'')+p95Diff+' ms'}
                       </span>
                       <span className="text-xs text-ink-2">({p95Pct})</span>
                     </div>
@@ -514,13 +588,13 @@ export function ReportsPage({
                     <div className="mt-1 flex items-baseline gap-2 tabular-nums">
                       <span
                         className={`text-lg font-semibold ${
-                          dlvDiff >= 0 ? 'text-ok' : 'text-danger'
+                          !Number.isFinite(dlvDiff)?'text-ink-3':dlvDiff >= 0 ? 'text-ok' : 'text-danger'
                         }`}
                       >
-                        {dlvDiff === 0 ? '持平' : `${dlvDiff > 0 ? '+' : ''}${dlvDiff}%`}
+                        {!Number.isFinite(dlvDiff)?"样本不足":dlvDiff === 0 ? '持平' : `${dlvDiff > 0 ? '+' : ''}${dlvDiff}%`}
                       </span>
                       <span className="text-xs text-ink-2">
-                        ({dlvRow.valA}% → {dlvRow.valB}%)
+                        {Number.isFinite(dlvDiff) && "("+dlvRow.valA+"% → "+dlvRow.valB+"%)"}
                       </span>
                     </div>
                   </div>
@@ -559,13 +633,13 @@ export function ReportsPage({
                           {row.label}
                         </td>
                         <td className="px-3 py-3 text-ink-2 tabular-nums">
-                          {row.valA} {row.unit}
+                          {Number.isFinite(row.valA)?row.valA+' '+row.unit:'—'}
                         </td>
                         <td className="px-3 py-3 font-semibold text-ink tabular-nums">
-                          {row.valB} {row.unit}
+                          {Number.isFinite(row.valB)?row.valB+' '+row.unit:'—'}
                         </td>
                         <td className="py-3 pl-3 pr-5 text-right tabular-nums">
-                          {diff === 0 ? (
+                          {!Number.isFinite(diff)?"—":diff === 0 ? (
                             <span className="text-xs text-ink-3">持平</span>
                           ) : (
                             <span
@@ -704,19 +778,19 @@ export function ReportsPage({
               <div className="bg-panel p-4">
                 <div className="text-xs text-ink-3">提交成功率</div>
                 <div className="mt-1 font-mono text-lg font-semibold text-ok tabular-nums">
-                  {summary?.submitSuccessRate ?? 100}%
+                  {summary?.totalPduSent && summary.submitSuccessRate!=null?summary.submitSuccessRate+"%":"—"}
                 </div>
               </div>
               <div className="bg-panel p-4">
                 <div className="text-xs text-ink-3">Submit P95 / P99</div>
                 <div className="mt-1 font-mono text-lg font-semibold text-warn tabular-nums">
-                  {summary?.submitLatency.p95 ?? 0} / {summary?.submitLatency.p99 ?? 0} ms
+                  {summary?.totalPduSent&&summary.submitLatency?(summary.submitLatency.p95??'—')+' / '+(summary.submitLatency.p99??'—')+' ms':'—'}
                 </div>
               </div>
               <div className="bg-panel p-4">
                 <div className="text-xs text-ink-3">回执送达率</div>
                 <div className="mt-1 font-mono text-lg font-semibold text-brand tabular-nums">
-                  {summary?.totalReportsReceived ? summary.reportDeliveryRate + '%' : '—'} ({summary?.totalReportsDelivered ?? 0})
+                  {summary?.totalReportsReceived && summary.reportDeliveryRate!=null ? summary.reportDeliveryRate + '%' : '—'} ({summary?.totalReportsDelivered ?? 0})
                 </div>
               </div>
             </div>

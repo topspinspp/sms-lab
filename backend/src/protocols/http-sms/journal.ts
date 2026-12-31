@@ -13,10 +13,15 @@ export function initJournal(db: DatabaseSync) {
   CREATE INDEX IF NOT EXISTS push_due ON sms_push_jobs(instance,state,op,due);
   CREATE INDEX IF NOT EXISTS push_failures ON sms_push_jobs(state,id);
   CREATE TABLE IF NOT EXISTS sms_push_controls(op TEXT PRIMARY KEY, paused INTEGER DEFAULT 0, tps INTEGER DEFAULT 0);
+  CREATE TABLE IF NOT EXISTS push_overrides(instance TEXT,op TEXT,paused INTEGER,tps INTEGER,PRIMARY KEY(instance,op));
+  CREATE TABLE IF NOT EXISTS push_attempts(id INTEGER PRIMARY KEY, job INTEGER,instance TEXT,op TEXT,at INTEGER,result TEXT,ms INTEGER,attempt INTEGER);
+  CREATE INDEX IF NOT EXISTS push_attempt_scope ON push_attempts(instance,op,id);
+  CREATE TABLE IF NOT EXISTS push_dispatch(job INTEGER PRIMARY KEY,started INTEGER);
+  DELETE FROM push_dispatch;
   CREATE TABLE IF NOT EXISTS sms_push_counts(op TEXT PRIMARY KEY, sent INTEGER NOT NULL, failed INTEGER NOT NULL);`);
 }
 
-export function pushOverview(db: DatabaseSync) {
+export function pushOverview(db: DatabaseSync, instance = '') {
   const groups = db
     .prepare('SELECT op,state,count(*) n,min(created) oldest FROM sms_push_jobs GROUP BY op,state')
     .all();
@@ -25,11 +30,35 @@ export function pushOverview(db: DatabaseSync) {
       "SELECT id,instance,op,attempts,error,created FROM sms_push_jobs WHERE state='failed' ORDER BY id DESC LIMIT 100"
     )
     .all();
+  const args = instance ? [instance] : [];
+  const filter = instance ? ' WHERE instance=?' : '';
   return {
     groups,
     failed,
     controls: db.prepare('SELECT * FROM sms_push_controls').all(),
     counts: db.prepare('SELECT * FROM sms_push_counts').all(),
+    overrides: db.prepare('SELECT * FROM push_overrides').all(),
+    queues: db
+      .prepare(
+        `SELECT instance,op,CASE WHEN d.job IS NULL THEN state ELSE 'sending' END phase,count(*) n,min(created) oldest
+       FROM sms_push_jobs j LEFT JOIN push_dispatch d ON d.job=j.id GROUP BY 1,2,3`
+      )
+      .all(),
+    ...(instance
+      ? {
+          history: db
+            .prepare('SELECT * FROM push_attempts' + filter + ' ORDER BY id DESC LIMIT 100')
+            .all(...args),
+          jobs: db
+            .prepare(
+              `SELECT j.id,instance,op,CASE WHEN d.job IS NULL THEN state ELSE 'sending' END phase,attempts,created,due,error,
+        CASE WHEN length(account)>4 THEN substr(account,1,2)||'***'||substr(account,-2) ELSE '***' END account
+        FROM sms_push_jobs j LEFT JOIN push_dispatch d ON d.job=j.id WHERE instance=?
+        ORDER BY state='failed' DESC,id LIMIT 200`
+            )
+            .all(...args),
+        }
+      : {}),
   };
 }
 export function retryPush(db: DatabaseSync, ids: number[]) {
@@ -43,7 +72,19 @@ export function retryPush(db: DatabaseSync, ids: number[]) {
       .run(Date.now(), ...ids).changes
   );
 }
-export function controlPush(db: DatabaseSync, op: 'dr' | 'mo', paused: boolean, tps: number) {
+export function controlPush(
+  db: DatabaseSync,
+  op: 'dr' | 'mo',
+  paused: boolean,
+  tps: number,
+  instance?: string,
+  inherit = false
+) {
+  if (instance) {
+    if (inherit) db.prepare('DELETE FROM push_overrides WHERE instance=? AND op=?').run(instance, op);
+    else db.prepare('INSERT OR REPLACE INTO push_overrides VALUES(?,?,?,?)').run(instance, op, +paused, tps);
+    return;
+  }
   db.prepare('INSERT OR REPLACE INTO sms_push_controls(op,paused,tps) VALUES(?,?,?)').run(op, +paused, tps);
 }
 
@@ -155,8 +196,12 @@ export class PushJournal {
     const now = Date.now(),
       sec = Math.floor(now / 1000);
     for (const op of ['dr', 'mo'] as const) {
-      const ctrl = this.db.prepare('SELECT paused,tps FROM sms_push_controls WHERE op=?').get(op);
-      if (ctrl?.paused) continue;
+      const global = this.db.prepare('SELECT paused,tps FROM sms_push_controls WHERE op=?').get(op);
+      const local = this.db
+        .prepare('SELECT paused,tps FROM push_overrides WHERE instance=? AND op=?')
+        .get(this.instance, op);
+      if (global?.paused || local?.paused) continue;
+      const ctrl = local ?? global;
       let rate = this.quotas.get(op);
       if (!rate || rate.sec !== sec) this.quotas.set(op, (rate = { sec, used: 0 }));
       const url = urlFor(cfg, op);
@@ -175,6 +220,7 @@ export class PushJournal {
           continue;
         }
         rate.used++;
+        this.db.prepare('INSERT OR REPLACE INTO push_dispatch VALUES(?,?)').run(job.id, now);
         this.inflight.add(job.id);
         const row: EventRow = JSON.parse(job.payload);
         this.outbox.enqueue(
@@ -188,12 +234,30 @@ export class PushJournal {
             user: cfg.httpPlainPushUser,
             password: cfg.httpPlainPushPassword,
           },
-          (result, ms) => {
+          (result, ms, status) => {
             if (!this.timer) return;
             this.inflight.delete(job.id);
             const ok = result === 'ok';
             try {
               this.db.exec('BEGIN IMMEDIATE');
+              this.db.prepare('DELETE FROM push_dispatch WHERE job=?').run(job.id);
+              const entry = this.db
+                .prepare(
+                  'INSERT INTO push_attempts(job,instance,op,at,result,ms,attempt) VALUES(?,?,?,?,?,?,?)'
+                )
+                .run(
+                  job.id,
+                  this.instance,
+                  op,
+                  Date.now(),
+                  status ? result + ' · HTTP ' + status : result,
+                  Math.round(ms),
+                  job.attempts + 1
+                );
+              if (Number(entry.lastInsertRowid) % 100 === 0)
+                this.db
+                  .prepare('DELETE FROM push_attempts WHERE id<=?')
+                  .run(Number(entry.lastInsertRowid) - 2000);
               if (ok) this.db.prepare('DELETE FROM sms_push_jobs WHERE id=?').run(job.id);
               else
                 this.db
@@ -226,6 +290,10 @@ export class PushJournal {
   close() {
     clearInterval(this.timer);
     this.timer = undefined;
+    if (this.inflight.size)
+      this.db
+        .prepare('DELETE FROM push_dispatch WHERE job IN (SELECT id FROM sms_push_jobs WHERE instance=?)')
+        .run(this.instance);
     this.db.close();
   }
 }

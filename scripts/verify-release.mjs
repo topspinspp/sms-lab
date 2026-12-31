@@ -26,7 +26,7 @@ async function smoke(dir) {
     'start.bat', 'start.ps1', 'start.sh', 'status.sh', 'stop.sh', 'restart.sh', 'install-service.sh',
     'README.md', 'CHANGELOG.md', 'RELEASE_NOTES.md', 'docs/BUGS.md', 'docs/DEPLOYMENT.md',
     'docs/OPERATIONS.md', 'docs/UPGRADE.md', 'docs/USER_MANUAL.md', 'docs/HTTP_PLAIN_TECHOWN.md',
-    'docs/ARCHITECTURE-1.9.md', 'docs/PERFORMANCE-1.9.md', 'backend/dist/db/storage-worker.js',
+    'docs/UI-1.10.md', 'docs/ARCHITECTURE-1.9.md', 'docs/PERFORMANCE-1.9.md', 'backend/dist/db/storage-worker.js',
     'backend/dist/db/storage.js', 'backend/dist/db/receipt-index.js', 'backend/dist/api/system.js',
     'backend/dist/protocols/http-sms/journal.js',
     'docs/RECEIPT_POLICIES.md', 'backend/dist/db/receipt-policy.js', 'backend/dist/db/receipt-stats.js',
@@ -63,6 +63,14 @@ async function smoke(dir) {
     assert.equal(perf.lanes.length, 2);
     assert.ok(perf.dbBytes > 0 && perf.storage.capacity > 0);
     assert.deepEqual(perf.pushes.failed, []);
+    assert.ok(Array.isArray(perf.trend));
+    assert.deepEqual(perf.pushes.overrides, []);
+    assert.equal((await get('/api/load-tests?mode=standard&limit=51&offset=50', true)).status, 200);
+    const post = (route, body) => fetch(origin + '/api/' + route, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + authToken, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body), signal: AbortSignal.timeout(10000),
+    });
     const inbox = await (await get('/api/receipts?state=unmatched&limit=1', true)).json();
     assert.equal(inbox.total, 0);
     assert.deepEqual(inbox.items, []);
@@ -73,7 +81,16 @@ async function smoke(dir) {
           port: protocol === 'http_plain' ? 38090 : 38091, enabled: false }),
       });
       assert.equal(created.status, 201);
-      assert.equal((await created.json()).protocol, protocol);
+      const instance = await created.json();
+      assert.equal(instance.protocol, protocol);
+      const override = { op: 'mo', paused: true, tps: 13, instance: instance.id };
+      assert.equal((await post('system/push/control', override)).status, 200);
+      const scoped = await (await get('/api/system/performance?seconds=60&instance=' +
+        encodeURIComponent(instance.id), true)).json();
+      assert.ok(scoped.instances.some(i => i.id === instance.id));
+      assert.ok(scoped.pushes.overrides.some(o => o.instance === instance.id && o.tps === 13 && o.paused));
+      assert.deepEqual(scoped.pushes.jobs, []);
+      assert.equal((await post('system/push/control', { ...override, inherit: true })).status, 200);
     }
     // Exercise the shipped code and the HTTP review contract in the disposable database.
     const db = app.db;
@@ -104,8 +121,14 @@ async function smoke(dir) {
     assert.equal((await resolve()).status, 409);
     const history = await (await get(base + '/history', true)).json();
     assert.deepEqual(history.items.map(r => r.action), ['approved', 'duplicate', 'applied', 'initial']);
+    await db.storage.enqueue([report('DELIVRD')]);
+    const queue = await (await get('/api/receipts?state=pending&categories=1', true)).json();
+    assert.equal(queue.categories.pending, 1);
+    const batch = { items: [{ id: receiptId, eventId: queue.items[0].pendingId }], approve: true };
+    assert.equal((await post('receipts/resolve-batch', batch)).status, 200);
+    assert.equal((await post('receipts/resolve-batch', batch)).status, 409);
     assert.equal((await get('/metrics')).status, 401);
-    assert.match(await (await get('/metrics', true)).text(), /sms_lab_storage_written_total 4\b/);
+    assert.match(await (await get('/metrics', true)).text(), /sms_lab_storage_written_total 5\b/);
     const index = await (await get('/')).text();
     const assets = [...index.matchAll(/(?:href|src)="(\/assets\/[^"]+\.(?:js|css))"/g)];
     assert.ok(assets.length >= 2);

@@ -81,12 +81,12 @@ function deliveryState(result: SingleSendResult) {
 }
 
 export function ScenarioLabPage({
-  channels,
+  channels,lookup,
   mocks,
   templates,
   onTemplatesChange,
 }: {
-  channels: ChannelConfig[];
+  channels: ChannelConfig[];lookup:(tab:'packets'|'receipts',channel:string,message:string)=>void;
   mocks: MockGatewayConfig[];
   templates: SmsTemplate[];
   onTemplatesChange?: () => void;
@@ -359,7 +359,7 @@ export function ScenarioLabPage({
     quickTemplates.length > 0 ? quickTemplates : templates.slice(0, 4);
 
   return (
-    <div className="space-y-5">
+    <div className="lab-grid">
       {/* Compact Scenario Preset Strip (expands on demand to show all templates) */}
       <section className="rounded-[12px] border border-line bg-panel px-5 py-3.5 shadow-panel">
         <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2.5">
@@ -461,7 +461,7 @@ export function ScenarioLabPage({
       </section>
 
       {/* Dual Workbench */}
-      <div className="grid grid-cols-1 items-start gap-5 lg:grid-cols-[minmax(365px,36%)_minmax(0,1fr)]">
+<div className="lab-editor">
         {/* Left Bench */}
         <div className="space-y-4">
           <section className="rounded-[12px] border border-line bg-panel p-5 shadow-panel space-y-4">
@@ -821,6 +821,7 @@ export function ScenarioLabPage({
                 {outdated && <strong className="block text-warn">上次发送结果 · 当前内容或目标已变更</strong>}
                 {lastSend?.description}
               </div>
+<h3 className="font-semibold text-sm">分片时间线 · 提交应答 → 状态报告</h3>
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <ProtocolBadge protocol={sendResult.protocol} />
@@ -871,10 +872,10 @@ export function ScenarioLabPage({
                     </span>
                     <span className="text-ink-2">
                       {seg.reportStatus
-                        ? `${seg.reportStatus} (${seg.reportLatencyMs}ms)`
-                        : '待回执'}
+                        ? `${seg.reportStatus} ${seg.reportLatencyMs==null?"":"("+seg.reportLatencyMs+"ms)"}`
+                        : seg.resultCode===0?'待回执':'提交失败'}
                     </span>
-                  </div>
+                  {seg.msgId&&seg.msgId!=='0'&&<div className="flex gap-2">{(['packets','receipts'] as const).map(t=><button key={t} className="work-action" onClick={()=>lookup(t,sendResult.channelId,seg.msgId)}>{t==='packets'?'查报文':'查回执'}</button>)}</div>}</div>
                 ))}
               </div>
 

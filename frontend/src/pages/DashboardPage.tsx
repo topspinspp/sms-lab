@@ -36,7 +36,7 @@ import { useToast } from '../components/Toast.tsx';
 
 type ScopeMode = 'throughput' | 'latency' | 'split';
 
-export function DashboardPage({
+export function DashboardPage({view,
   activeRun,
   activeRuns = [],
   onSelectRun,
@@ -51,7 +51,7 @@ export function DashboardPage({
   onNavigateLoadTest,
   onNavigateMock,
 }: {
-  activeRun: TestRunRecord | null;
+  view:string;activeRun: TestRunRecord | null;
   activeRuns?: TestRunRecord[];
   onSelectRun?: (runId: string) => void;
   latestSnapshot: MetricsSnapshot | null;
@@ -385,7 +385,7 @@ export function DashboardPage({
         </div>
       )}
 
-      {/* Hero: Theme-aware Oscilloscope Viewport + Live Rate Control Bay */}
+{view==='overview' && <>
       <section className="scope-surface overflow-hidden rounded-[12px] border border-scope-line bg-scope text-scope-ink">
         {/* Oscilloscope Header Bar */}
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-scope-line bg-scope-bar px-5 py-3">
@@ -879,15 +879,18 @@ export function DashboardPage({
         </div>
       </section>
 
-      {/* Deep Performance Analytics (Throughput, Success/Failure & Latency Distribution) */}
-      {(s || activeRun || windowedSeries.length > 0) && <PerformanceAnalysisPanel
+{s && <nav className="work-card flex flex-wrap gap-2" aria-label="业务漏斗">
+{([['已提交 PDU',s.totalPduSent,'reports'],['提交成功',s.totalPduSuccess,'reports'],['提交失败',s.totalPduFailed,'dashboard/failures'],['返回 ID',s.totalReturnedSmsIds,'reports'],['待回执',s.pendingReports,'receipts'],['唯一回执',s.totalReportsUnique,'receipts'],['送达',s.totalReportsDelivered,'receipts'],['失败回执',s.totalReportsFailed,'dashboard/failures'],['重复',s.totalReportsDuplicate,'receipts']] as const).map(([label,count,path])=><a key={label} className="work-action grow" href={'#'+path+(s.runId&&!path.includes('/')?'?run='+encodeURIComponent(s.runId):'')}>{label} <strong>{count?.toLocaleString()??'—'}</strong></a>)}
+</nav>}</>}
+{view!=='channels'&&
+      (s || activeRun || windowedSeries.length > 0) && <PerformanceAnalysisPanel
         snapshot={s ?? null}
         snapshots={windowedSeries}
         live={Boolean(activeRun)}
       />}
 
       {/* HTTP V3 Dual-Side Live Connection Monitor Strip */}
-      {showHttpV3Strip && (
+      {view!=='failures'&&showHttpV3Strip && (
         <section
           aria-label="HTTP V3 双侧实时连接状态"
           className="grid grid-cols-1 gap-4 rounded-[12px] border border-line bg-panel p-4 shadow-panel lg:grid-cols-2"
@@ -970,11 +973,11 @@ export function DashboardPage({
               )}
             </div>
           </div>
-        </section>
-      )}
+</section>)}
 
       {/* Bottom Asymmetric Split */}
-      <div className="grid grid-cols-1 items-stretch gap-5 xl:grid-cols-[minmax(0,1.85fr)_minmax(0,1fr)]">
+<div className="space-y-4">
+{view==='channels'&&
         <section className="flex flex-col overflow-hidden rounded-[10px] border border-line bg-panel shadow-panel">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-2.5">
             <div className="flex flex-wrap items-center gap-3">
@@ -1243,7 +1246,8 @@ export function DashboardPage({
               </table>
             )}
           </div>
-        </section>
+        </section>}
+{view==='failures'&&
 
         <section className="flex flex-col overflow-hidden rounded-[10px] border border-line bg-panel shadow-panel">
           <div className="flex items-center justify-between border-b border-line px-4 py-2.5">
@@ -1341,7 +1345,7 @@ export function DashboardPage({
               </div>
             )}
           </div>
-        </section>
+        </section>}
       </div>
     </div>
   );

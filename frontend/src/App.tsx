@@ -49,7 +49,7 @@ const VALID_TABS: NavTab[] = [
 
 function currentTab(route: string): NavTab {
   if (route.startsWith('#mock/')) return 'mock';
-  const hash = route.slice(1) as NavTab;
+  const hash = route.slice(1).split(/[/?]/)[0] as NavTab;
   return VALID_TABS.includes(hash) ? hash : 'dashboard';
 }
 
@@ -152,6 +152,10 @@ function Workspace() {
   const [stubTelemetryError, setStubTelemetryError] = useState(false);
   const [inbox, setInbox] = useState<MockInboxItem[]>([]);
   const [moInbox, setMoInbox] = useState<MoMessageItem[]>([]);
+  const [jump, setJump] = useState<{ channelId: string; messageId: string }>();
+  useEffect(() => {
+    if (!['packets', 'receipts'].includes(activeTab)) setJump(undefined);
+  }, [activeTab]);
   const [packets, setPackets] = useState<CapturedPacket[]>([]);
   const [packetsPaused, setPacketsPaused] = useState(false);
 
@@ -559,12 +563,11 @@ function Workspace() {
         isLoadRunning={activeRun !== null}
       >
         {activeTab === 'dashboard' && <nav aria-label="监控视图" className="workspace-switch mb-3">
-          <button aria-pressed={route!=='#dashboard/performance'} onClick={()=>setActiveTab('dashboard')}>运行概览</button>
-          <button aria-pressed={route==='#dashboard/performance'} onClick={()=>{window.location.hash='dashboard/performance';}}>系统性能</button>
-        </nav>}
-        {activeTab==='dashboard' && route==='#dashboard/performance' && <PerformancePage />}
-        {activeTab === 'dashboard' && route!=='#dashboard/performance' && (
-          <DashboardPage
+{[['','运行概览'],['channels','通道监控'],['failures','失败分析'],['performance','系统性能'],['push','推送监控']].map(([id,name])=><button key={id} aria-pressed={(route.split('/')[1]||'')===id} onClick={()=>{window.location.hash='dashboard'+(id?'/'+id:'')}}>{name}</button>)}
+      </nav>}
+      {activeTab==='dashboard' && ['#dashboard/performance','#dashboard/push'].includes(route) && <PerformancePage key={route} pushOnly={route.endsWith('/push')} started={activeRun?.startedAt}/>}
+      {activeTab === 'dashboard' && !['#dashboard/performance','#dashboard/push'].includes(route) && (
+        <DashboardPage view={route.split('/')[1]||'overview'}
             activeRun={activeRun}
             activeRuns={activeRuns}
             onSelectRun={(runId) => {
@@ -618,7 +621,7 @@ function Workspace() {
           />
         )}
         {activeTab === 'lab' && (
-          <ScenarioLabPage
+          <ScenarioLabPage lookup={(tab,channelId,messageId)=>{setActiveTab(tab);setJump({channelId,messageId})}}
             mocks={mocks}
             channels={channels}
             templates={templates}
@@ -642,7 +645,7 @@ function Workspace() {
           />
         )}
         {activeTab === 'channels' && (
-          <ChannelsPage
+          <ChannelsPage packets={packets}
             mocks={mocks}
             draft={channelDraft}
             setDraft={setChannelDraft}
@@ -662,7 +665,7 @@ function Workspace() {
           />
         )}
         {activeTab === 'packets' && (
-          <PacketInspectorPage
+          <PacketInspectorPage initial={jump}
             packets={packets}
             channels={channels}
             loadTestChannelIds={loadTestChannelIds}
@@ -674,7 +677,7 @@ function Workspace() {
           />
         )}
         {(activeTab === 'reports' || activeTab === 'receipts') && (
-          <ReportsPage
+          <ReportsPage channels={channels} initial={activeTab==='receipts'?jump:undefined} linkedRun={new URLSearchParams(route.split('?')[1]).get('run')||''}
             receipts={activeTab === 'receipts'}
             onNavigate={setActiveTab}
             hasDraft={!!loadTestDraftRef.current}

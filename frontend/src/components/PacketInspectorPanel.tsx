@@ -1,9 +1,27 @@
+import { useState } from 'react';
 import type { CapturedPacket, PacketField } from '@sms-lab/shared';
 import { useReveal } from './SecretField.tsx';
 import { Copy, Maximize2, Minimize2 } from 'lucide-react';
 import { ProtocolBadge } from './StatusBadge.tsx';
 import { useToast } from './Toast.tsx';
 
+function decodeHex(raw: string, mode: string) {
+  const source = new TextDecoder().decode(
+    Uint8Array.from(raw.replace(/\s/g, '').match(/[\da-f]{2}/gi) ?? [], (v) => parseInt(v, 16))
+  );
+  if (mode === 'url') {
+    try {
+      return decodeURIComponent(source.replace(/\+/g, ' '));
+    } catch {
+      return '无法解码 URL 参数';
+    }
+  }
+  try {
+    return JSON.stringify(JSON.parse(source), null, 2);
+  } catch {
+    return source;
+  }
+}
 function formatHexLines(
   rawHex: string
 ): Array<{ offset: string; hex: string; ascii: string }> {
@@ -67,20 +85,26 @@ function FieldTreeRows({
 
 // HTTP packets may include authentication headers or tokens, even outside login.
 export function hasCredentials(packet: CapturedPacket) {
-  return /^http/i.test(packet.protocol) || /(?:^|_)(?:BIND|CONNECT|LOGIN|AUTH)(?:_|$)/i.test(packet.commandName);
+  return (
+    /SUBMIT|DELIVER|REPORT|SMS|_MO\b/i.test(packet.commandName) ||
+    /^http/i.test(packet.protocol) ||
+    /(?:^|_)(?:BIND|CONNECT|LOGIN|AUTH)(?:_|$)/i.test(packet.commandName)
+  );
 }
 
-export function PacketInspectorPanel({
+export function PacketInspectorPanel({related=[],select,
   packet,
   expanded = false,
   onToggleExpand,
 }: {
-  packet: CapturedPacket | null;
+  related?:CapturedPacket[];select?:(id:string)=>void;packet: CapturedPacket | null;
   expanded?: boolean;
   onToggleExpand?: () => void;
 }) {
   const { pushToast } = useToast();
-  const { visible, setVisible } = useReveal(packet?.id);
+  const [compare,setCompare]=useState('');
+ const [decode,mode]=useState('hex');
+ const { visible, setVisible } = useReveal(packet?.id);
 
   if (!packet) {
     return (
@@ -97,6 +121,8 @@ export function PacketInspectorPanel({
   const masked = sensitive && !visible;
   const hexLines = masked ? [] : formatHexLines(packet.rawHex);
 
+  const pair = related.find((p) => p.id === compare);
+  const fields = (p: CapturedPacket) => new Map(p.fields.map((f) => [f.name, String(f.value)]));
   const handleCopyHex = async () => {
     try {
       await navigator.clipboard.writeText(packet.rawHex);
@@ -164,7 +190,18 @@ export function PacketInspectorPanel({
           {masked ? '报文可能包含鉴权凭据，已隐藏字段和原始字节。手动显示后 15 秒自动隐藏。' : packet.summary}
         </div>
 
-        {/* Field Tree */}
+<section className="space-y-2 text-xs">
+<strong>关联候选 · {related.length}</strong>
+<p>同通道同侧的消息 ID 或相邻请求应答序号，仅当前筛选的抓包缓存。</p>
+{related.map(p=><div key={p.id} className="flex flex-wrap gap-2"><button className="text-scope-sky" onClick={()=>select?.(p.id)}>{new Date(p.timestamp).toLocaleTimeString()} · {p.commandName} · #{p.sequenceId}</button>
+<button className="underline" aria-pressed={compare===p.id} onClick={()=>setCompare(compare===p.id?'':p.id)}>{compare===p.id?'取消对比':'字段对比'}</button></div>)}
+{pair&&<div className="break-all">{Array.from(new Set([...fields(packet).keys(),...fields(pair).keys()])).map(name=>{
+ const a=fields(packet).get(name),b=fields(pair).get(name);
+ return a===b?null:<p key={name}>{name} · {masked||hasCredentials(pair)?'值不同（隐藏）':(a??'—')+' → '+(b??'—')}</p>
+})}<p>原始字节{packet.rawHex===pair.rawHex?'一致':'不同'} · {packet.length} / {pair.length} B</p></div>}
+{!masked&&<><label>报文解码 <select className="bg-scope-bar p-1" value={decode} onChange={e=>mode(e.target.value)}><option value="hex">Hex</option><option value="utf">UTF-8 / JSON</option><option value="url">URL 参数</option></select></label>
+{decode!=='hex'&&<pre className="max-h-48 overflow-auto whitespace-pre-wrap break-all">{decodeHex(packet.rawHex,decode)}</pre>}</>}
+</section>
         <div>
           <div className="mb-2 text-xs font-medium text-scope-ink-3">
             协议字段解码树

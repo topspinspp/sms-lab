@@ -326,8 +326,26 @@ export function createApiRouter(deps: {
         active:a.active+(c.httpActiveSockets??0),idle:a.idle+(c.httpFreeSockets??0),
         queued:a.queued+(c.httpQueuedRequests??0),inFlight:a.inFlight+c.inFlight,
       }),{active:0,idle:0,queued:0,inFlight:0});
-    res.json({...snapshot,connections,workers:[...deps.mockManager.workerLoad(),...deps.loadRunner.workerLoad()],
-      pushes:await adapter.call('pushOverview')});
+    res.json({
+      ...snapshot,
+      connections,
+      workers: [...deps.mockManager.workerLoad(), ...deps.loadRunner.workerLoad()],
+      trend: deps.monitor?.trend(Number(_req.query.seconds) || 120),
+      instances: deps.mockManager
+        .getStatuses()
+        .filter((m) => m.protocol === 'http_plain' || m.protocol === 'http_techown')
+        .map((m) => ({
+          id: m.id,
+          name: m.name,
+          protocol: m.protocol,
+          reliable: !!m.httpReliablePush,
+          running: m.running,
+        })),
+      pushes: await adapter.call(
+        'pushOverview',
+        typeof _req.query.instance === 'string' ? _req.query.instance : undefined
+      ),
+    });
   });
 
   router.post('/system/push/retry',async (req,res)=>{
@@ -338,11 +356,26 @@ export function createApiRouter(deps: {
     res.json({count});
   });
   router.post('/system/push/control',async (req,res)=>{
-    const args=z.object({op:z.enum(['dr','mo']),paused:z.boolean(),tps:z.number().int().min(0).max(100000)}).safeParse(req.body);
-    if(!args.success) return res.status(400).json({error:'限速须为 0 至 100000 的整数'});
-    const {op,paused,tps}=args.data;
-    await deps.db.storage.adapter.call('controlPush',op,paused,tps);
-    recordAudit(req,'push.control',op,{paused,tps});
+    const args = z
+      .object({
+        op: z.enum(['dr', 'mo']),
+        instance: z.string().min(1).max(128).optional(),
+        inherit: z.boolean().optional(),
+        paused: z.boolean(),
+        tps: z.number().int().min(0).max(100000),
+      })
+      .safeParse(req.body);
+    if (!args.success) return res.status(400).json({ error: '限速须为 0 至 100000 的整数' });
+    const { op, paused, tps, instance, inherit } = args.data;
+    if (
+      instance &&
+      !deps.mockManager
+        .getStatuses()
+        .some((s) => s.id === instance && ['http_plain', 'http_techown'].includes(s.protocol))
+    )
+      return res.status(400).json({ error: '无效推送实例' });
+    await deps.db.storage.adapter.call('controlPush', op, paused, tps, instance, inherit);
+    recordAudit(req, 'push.control', instance || op, { op, paused, tps, inherit });
     res.json({ok:true});
   });
 
@@ -839,15 +872,27 @@ export function createApiRouter(deps: {
 
   // Historical Test Runs & Export
   router.get('/receipts', async (req, res) => {
-    const params = z.object({
-      channelId: z.string().max(128).optional(), protocol: ProtocolSchema.optional(),
-      beforeAt:z.string().max(64).optional(),beforeId:z.coerce.number().int().positive().safe().optional(),
-      messageId: z.string().max(256).optional(), phone: z.string().max(32).optional(),
-      runId: z.string().max(128).optional(), status: z.string().max(64).optional(),
-      state: z.enum(['unmatched','matched','late','duplicate','failed','conflict','pending','corrected']).optional(),
-      limit: z.coerce.number().int().min(1).max(200).default(30),
-      offset: z.coerce.number().int().min(0).max(100000000).default(0),
-    }).safeParse(req.query);
+    const params = z
+      .object({
+        channelId: z.string().max(128).optional(),
+        protocol: ProtocolSchema.optional(),
+        categories: z
+          .literal('1')
+          .transform(() => true)
+          .optional(),
+        beforeAt: z.string().max(64).optional(),
+        beforeId: z.coerce.number().int().positive().safe().optional(),
+        messageId: z.string().max(256).optional(),
+        phone: z.string().max(32).optional(),
+        runId: z.string().max(128).optional(),
+        status: z.string().max(64).optional(),
+        state: z
+          .enum(['unmatched', 'matched', 'late', 'duplicate', 'failed', 'conflict', 'pending', 'corrected'])
+          .optional(),
+        limit: z.coerce.number().int().min(1).max(200).default(30),
+        offset: z.coerce.number().int().min(0).max(100000000).default(0),
+      })
+      .safeParse(req.query);
     if (!params.success) return res.status(400).json({ error: '回执筛选条件或分页参数不正确' });
     res.json(await deps.db.storage.adapter.call('list',params.data));
   });
@@ -901,8 +946,49 @@ export function createApiRouter(deps: {
     }
   });
 
-  router.get('/load-tests', async (_req, res) => {
-    res.json(await deps.db.storage.adapter.call('listTestRuns',50));
+  router.get('/load-tests', async (req, res) => {
+    const text = z.string().max(160).optional();
+    const q = z
+      .object({
+        id: text,
+        search: text,
+        channel: text,
+        mode: z.enum(['standard', 'verification', 'performance']).optional(),
+        protocol: ProtocolSchema.optional(),
+        since: z.string().datetime().optional(),
+        until: z.string().datetime().optional(),
+        offset: z.coerce.number().int().nonnegative().safe().default(0),
+        limit: z.coerce.number().int().min(1).max(201).default(50),
+      })
+      .safeParse(req.query);
+    if (!q.success) return res.status(400).json({ error: '任务查询参数错误' });
+    res.json(await deps.db.storage.adapter.call('listTestRuns', q.data.limit, q.data));
+  });
+  router.post('/receipts/resolve-batch', async (req, res) => {
+    const id = z.number().int().positive().safe();
+    const q = z
+      .object({
+        items: z
+          .array(z.object({ id, eventId: id }))
+          .min(1)
+          .max(200),
+        approve: z.boolean(),
+      })
+      .safeParse(req.body);
+    if (!q.success || new Set(q.data.items.map((i) => i.id)).size !== q.data.items.length)
+      return res.status(400).json({ error: '请选择 1 至 200 条不同的候选' });
+    const { items, approve } = q.data;
+    try {
+      const result = await deps.db.storage.adapter.call('resolveBatch', items, approve);
+      recordAudit(req, 'receipts.batch', 'pending', {
+        approve,
+        count: result.length,
+        events: items.map((i) => i.eventId),
+      });
+      res.json({ count: result.length });
+    } catch (e) {
+      res.status(409).json({ error: (e as Error).message });
+    }
   });
 
   router.get('/load-tests/:id', async (req, res) => {

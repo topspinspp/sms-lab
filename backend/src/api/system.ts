@@ -12,6 +12,25 @@ export class SystemMonitor {
   private when = performance.now();
   private timer: NodeJS.Timeout;
   private sample = { cpu: 0, loop: 0, p99: 0, writeRate: 0 };
+  getWaiting = () => 0;
+  private samples: {
+    time: number;
+    cpu: number;
+    p99: number;
+    rss: number;
+    writeRate: number;
+    waiting: number;
+    queue: number;
+    commit: number;
+    free: number | null;
+    worker: number;
+  }[] = [];
+  trend(seconds: number) {
+    const range = Math.min(3600, Math.max(10, seconds));
+    const result = this.samples.filter((s) => s.time >= Date.now() - range * 1000);
+    const step = Math.ceil(result.length / 120);
+    return result.filter((_, i) => i === result.length - 1 || i % step === 0);
+  }
   constructor(private db: SmsLabDatabase) {
     this.histogram.enable();
     this.timer = setInterval(() => {
@@ -28,6 +47,22 @@ export class SystemMonitor {
         p99: this.histogram.percentile(99) / 1e6,
         writeRate: Math.round(((written - this.written) * 1000) / elapsed),
       };
+      try {
+        const m = this.snapshot();
+        this.samples.push({
+          ...this.sample,
+          waiting: this.getWaiting(),
+          time: m.time,
+          rss: m.rss,
+          free: m.free,
+          queue: m.storage.queued,
+          commit: m.storage.latencyMs,
+          worker: Math.max(0, ...m.lanes.map((l) => l.util)),
+        });
+        if (this.samples.length > 3600) this.samples.shift();
+      } catch {
+        /* disk may be temporarily unavailable */
+      }
       this.histogram.reset();
       this.written = written;
       this.when = now;

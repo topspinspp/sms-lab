@@ -304,7 +304,8 @@ export const api = {
     request<{ registered: number; credited: number }>('/api/receipts/associate', {
       method: 'POST', body: JSON.stringify({ runId, channelId, targets }),
     }),
-  listRuns: () => request<TestRunRecord[]>('/api/load-tests'),
+  listRuns: (params?:URLSearchParams) => request<TestRunRecord[]>('/api/load-tests'+(params?'?'+params:'')),
+  resolveBatch:(items:{id:number;eventId:number}[],approve:boolean)=>request<{count:number}>('/api/receipts/resolve-batch',{method:'POST',body:JSON.stringify({items,approve})}),
   getRunDetail: (id: string) =>
     request<{ run: TestRunRecord; snapshots: MetricsSnapshot[] }>(
       `/api/load-tests/${encodeURIComponent(id)}`

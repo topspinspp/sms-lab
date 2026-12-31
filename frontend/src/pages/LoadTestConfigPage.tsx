@@ -176,6 +176,7 @@ export interface LoadTestDraftState {
   probeIntervalSec?: number;
   probeContent?: string;
   executionMode?:LoadTestConfig['executionMode'];
+  fastTracking?:boolean;
   enableReportTracking: boolean;
   drainTimeoutSec: number;
   normalizeCrlf: boolean;
@@ -280,14 +281,19 @@ export function LoadTestConfigPage({
   const [probeIntervalSec, setProbeIntervalSec] = useState(draft?.probeIntervalSec ?? 5);
   const [probeContent, setProbeContent] = useState(draft?.probeContent ?? '');
   const [executionMode,setMode]=useState<NonNullable<LoadTestConfig['executionMode']>>(draft?.executionMode ?? 'standard');
-  const [enableReportTracking, setEnableReportTracking] = useState(
+  const [standardTracking, setEnableReportTracking] = useState(
     draft?.enableReportTracking ?? true
   );
   const [drainTimeoutSec, setDrainTimeoutSec] = useState(draft?.drainTimeoutSec ?? 3);
   const [normalizeCrlf, setNormalizeCrlf] = useState(draft?.normalizeCrlf ?? false);
-  const [packetCaptureMode, setPacketCaptureMode] = useState<PacketCaptureMode>(
+  const [standardCapture, setPacketCaptureMode] = useState<PacketCaptureMode>(
     draft?.packetCaptureMode ?? 'all'
   );
+  const [fastTracking, setFastTracking] = useState(draft?.fastTracking ?? true);
+  const packetCaptureMode =
+    executionMode === 'verification' ? 'all' : executionMode === 'performance' ? 'off' : standardCapture;
+  const enableReportTracking =
+    executionMode === 'verification' || (executionMode === 'performance' ? fastTracking : standardTracking);
   const [packetSampleRate, setPacketSampleRate] = useState(draft?.packetSampleRate ?? 100);
   const [loadWorkers, setLoadWorkers] = useState(draft?.loadWorkers ?? 0);
 
@@ -371,10 +377,10 @@ export function LoadTestConfigPage({
       probeIntervalSec,
       probeContent,
       executionMode,
-      enableReportTracking,
+      fastTracking, enableReportTracking:standardTracking,
       drainTimeoutSec,
       normalizeCrlf,
-      packetCaptureMode,
+      packetCaptureMode:standardCapture,
       packetSampleRate,
       loadWorkers,
       advancedOpen,
@@ -422,10 +428,10 @@ export function LoadTestConfigPage({
     probeIntervalSec,
     probeContent,
     executionMode,
-    enableReportTracking,
+    fastTracking, standardTracking,
     drainTimeoutSec,
     normalizeCrlf,
-    packetCaptureMode,
+    standardCapture,
     packetSampleRate,
     loadWorkers,
     advancedOpen,
@@ -488,10 +494,12 @@ export function LoadTestConfigPage({
       setProbeEnabled(false);
     }
     setMode(cfg.executionMode ?? 'standard');
-    setEnableReportTracking(cfg.enableReportTracking);
+    if (cfg.executionMode === 'performance') setFastTracking(cfg.enableReportTracking);
+    else if (cfg.executionMode !== 'verification') setEnableReportTracking(cfg.enableReportTracking);
     setDrainTimeoutSec(cfg.drainTimeoutSec);
     setNormalizeCrlf(cfg.normalizeCrlf);
-    setPacketCaptureMode(cfg.packetCaptureMode ?? 'all');
+    if (!cfg.executionMode || cfg.executionMode === 'standard')
+      setPacketCaptureMode(cfg.packetCaptureMode ?? 'all');
     setPacketSampleRate(cfg.packetSampleRate ?? 100);
     setLoadWorkers(cfg.loadWorkers ?? 0);
     if (cfg.sla) {
@@ -582,6 +590,17 @@ export function LoadTestConfigPage({
   };
 
   const activeScenariosCount = customMixedScenarios?.length ?? Object.values(weights).filter((w) => w > 0).length;
+  const peakRate =
+    loadMode === 'step'
+      ? stepMaxQps
+      : loadMode === 'burst'
+        ? burstPeakQps
+        : loadMode === 'stages'
+          ? Math.max(0, ...stages.flatMap((s) => [s.startQps, s.endQps]))
+          : targetQps;
+  const plannedSeconds =
+    loadMode === 'stages' ? stages.reduce((a, s) => a + Number(s.durationSec), 0) : durationSec;
+  const rateLabel = rateLimitUnit === 'sms' ? '下发条' : rateLimitUnit === 'pdu' ? 'PDU' : '逻辑短信';
   const isPureHttpV3Selected =
     selectedChannels.length > 0 &&
     selectedChannels.every((id) => channels.find((c) => c.id === id)?.protocol === 'http_v3');
@@ -993,7 +1012,23 @@ export function LoadTestConfigPage({
           </div>
         )}
 
-        {/* Unified Plans & HTTP V3 Scheme Presets Container */}
+<section className="work-card space-y-2 text-xs">
+              <label className="flex flex-wrap items-center gap-3 font-medium text-ink">
+                运行模式
+                <select aria-label="运行模式" className="work-input h-9 min-w-0" value={executionMode}
+                  onChange={e=>{
+                    const mode=e.target.value as typeof executionMode;
+                    setMode(mode);
+}}>
+                  <option value="standard">标准压测</option>
+                  <option value="performance">极限性能</option>
+                  <option value="verification">完整业务验证</option>
+                </select>
+              </label>
+              <p className={executionMode==='performance'?'text-warn':'text-ink-2'}>
+                {executionMode==='performance'?'关闭抓包，波形每 5 秒采样。仅统计运行期报告，不保留逐条提交关联，无法保证补记和精确计费。':
+                  executionMode==='verification'?'强制开启抓包和回执追踪。可靠推送须在对应挡板实例单独启用。':'保留当前追踪和抓包设置，启用回执追踪后登记逐条提交。'}</p>
+</section>
         <section id="load-plans" tabIndex={-1} className="overflow-hidden rounded-[12px] border border-line bg-panel shadow-panel">
           {/* Row 1: Saved Plans Bar */}
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-5 py-3">
@@ -1898,24 +1933,6 @@ export function LoadTestConfigPage({
 
             {/* High-Speed Client Packet Capture & Multi-Core Worker Engine */}
             <div id="load-engine" tabIndex={-1} className="rounded-[8px] bg-bench/80 p-3.5 space-y-3 text-xs">
-              <label className="flex flex-wrap items-center gap-3 font-medium text-ink">
-                运行模式
-                <select aria-label="运行模式" className="work-input h-9 min-w-0" value={executionMode}
-                  onChange={e=>{
-                    const mode=e.target.value as typeof executionMode;
-                    setMode(mode);
-                    setPacketCaptureMode(mode==='verification'?'all':mode==='performance'?'off':'sample');
-                    if(mode==='verification') setEnableReportTracking(true);
-                  }}>
-                  <option value="standard">标准压测</option>
-                  <option value="performance">极限性能</option>
-                  <option value="verification">完整业务验证</option>
-                </select>
-              </label>
-              <p className={executionMode==='performance'?'text-warn':'text-ink-2'}>
-                {executionMode==='performance'?'关闭抓包，波形每 5 秒采样。仅统计运行期报告，不保留逐条提交关联，无法保证补记和精确计费。':
-                  executionMode==='verification'?'强制开启抓包和回执追踪。可靠推送须在对应挡板实例单独启用。':'保留当前追踪和抓包设置，启用回执追踪后登记逐条提交。'}
-              </p>
               <div className="grid grid-cols-1 gap-3 lg:grid-cols-[1.35fr_1fr]">
                 <div>
                   <div className="mb-1.5 flex items-center justify-between">
@@ -2045,7 +2062,7 @@ export function LoadTestConfigPage({
                   <input
                     type="checkbox"
                     disabled={executionMode==='verification'} checked={enableReportTracking}
-                    onChange={(e) => setEnableReportTracking(e.target.checked)}
+                    onChange={(e) => (executionMode==='performance'?setFastTracking:setEnableReportTracking)(e.target.checked)}
                     className="accent-brand"
                   />
                   <span>追踪异步状态回执</span>
@@ -2372,6 +2389,16 @@ export function LoadTestConfigPage({
           </span>
         </div>
 
+        <section aria-label="启动前核查" className="rounded-lg bg-bench p-3 space-y-1 text-xs">
+          <strong className={executionMode==='performance'?'text-warn':'text-brand'}>{{standard:'标准压测',verification:'完整业务验证',performance:'极限性能'}[executionMode]}</strong>
+          <div>抓包 · {{all:'全量',sample:'抽样',off:'关闭'}[packetCaptureMode]}　回执追踪 · {enableReportTracking?'开启':'关闭'}</div>
+          <div>{executionMode==='performance'?'仅估算计费，不能历史补记':enableReportTracking?'登记提交关联，可补记和核账':'未追踪，无法逐条核账'}</div>
+          <div>{overlappingSelected.length?'通道被占用':selectedChannels.length?'已选 '+selectedChannels.length+' 条通道':'请选择通道'} · {activeScenariosCount} 个场景</div>
+<div>峰值 {peakRate?.toLocaleString()} {rateLabel}/秒 · {loadMode==='fixed_count'?totalMessages.toLocaleString()+' 条逻辑短信':plannedSeconds+' 秒 · 按峰值估算 '+Math.ceil(peakRate*plannedSeconds).toLocaleString()+' '+rateLabel}</div>
+<div>长短信拆分、批量号码及重试会影响实际计费条数</div>
+          {channels.some(c=>selectedChannels.includes(c.id)&&!isLocalMock(c,mocks))&&<strong className="text-warn">包含外部目标，请核对地址和费用</strong>}
+          {channels.filter(c=>selectedChannels.includes(c.id)&&c.httpCallbackPort).map(c=><p key={c.id} className="break-all">{c.name} · 回调端口 {c.httpCallbackPort}，启动时验证监听</p>)}
+        </section>
         <div className="space-y-1.5">
           <div className="text-xs text-ink-3">施压曲线示意图</div>
           <LoadProfilePreviewSvg

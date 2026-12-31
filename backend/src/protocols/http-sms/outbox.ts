@@ -8,7 +8,7 @@ interface Task {
   durable?: boolean;
   account: string;
   row: EventRow;
-  done: (result: 'ok' | 'failed' | 'overflow', latency: number) => void;
+  done: (result: 'ok' | 'failed' | 'overflow', latency: number,status?:number) => void;
 }
 
 interface Batch {
@@ -123,12 +123,12 @@ export class SmsOutbox {
       const post = wire.method === 'POST';
       if (!post) target.search += (target.search ? '&' : '') + wire.payload;
       this.capture(op, wire);
-      const finish = (ok: boolean) => {
+      const finish = (ok: boolean,status?:number) => {
         clearTimeout(deadline);
         if (!this.active.delete(req)) return;
         const elapsed = performance.now() - start;
         for (const task of tasks) {
-          task.done(ok ? 'ok' : task.durable || this.retain(task.account, task.row) ? 'failed' : 'overflow', elapsed);
+          task.done(ok ? 'ok' : task.durable || this.retain(task.account, task.row) ? 'failed' : 'overflow', elapsed,status);
         }
         this.pump();
       };
@@ -139,7 +139,7 @@ export class SmsOutbox {
         let firstByte: number | undefined;
         res.on('error', () => finish(false));
         res.on('data', (chunk: Buffer) => { firstByte ??= chunk[0]; });
-        res.on('end', () => finish(acceptedPush(settings.protocol, op, res.statusCode ?? 0, firstByte)));
+        res.on('end', () => finish(acceptedPush(settings.protocol, op, res.statusCode ?? 0, firstByte),res.statusCode));
       });
       this.active.add(req);
       const timeout = settings.protocol === 'http_techown' && op === 'dr' ? 20000 : 30000;

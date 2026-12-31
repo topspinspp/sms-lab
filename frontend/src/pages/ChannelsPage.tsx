@@ -4,7 +4,7 @@ import { integerInRange, isHost, isHttpUrl, isHttpPushUrl } from '@sms-lab/share
 import { SecretInput } from '../components/SecretField.tsx';
 import { useConfirmAction } from '../components/ConfirmAction.tsx';
 import { useRef, useState, type Dispatch, type SetStateAction } from 'react';
-import type { ChannelConfig, ChannelPoolStatus, ProtocolType } from '@sms-lab/shared';
+import type { CapturedPacket, ChannelConfig, ChannelPoolStatus, ProtocolType } from '@sms-lab/shared';
 import {
   CheckCircle2,
   Edit3,
@@ -77,7 +77,7 @@ export function hasChannelChanges(draft: ChannelDraft | null) {
     .some((key) => draft.form[key] !== draft.initial[key]);
 }
 
-export function ChannelsPage({
+export function ChannelsPage({packets,
   draft,
   setDraft,
   channels,
@@ -87,7 +87,7 @@ export function ChannelsPage({
 }: {
   draft: ChannelDraft | null;
   setDraft: Dispatch<SetStateAction<ChannelDraft | null>>;
-  channels: ChannelConfig[];
+  packets:CapturedPacket[];channels: ChannelConfig[];
   mocks: MockGatewayConfig[];
   poolStatuses?: Record<string, ChannelPoolStatus>;
   onRefresh: () => void;
@@ -309,8 +309,7 @@ export function ChannelsPage({
     }
   };
 
-  const handleTestAll = async () => {
-    const enabledChannels = channels.filter((c) => c.enabled !== false);
+  const inspectMany = async (enabledChannels:ChannelConfig[]) => {
     if (enabledChannels.length === 0) {
       pushToast('info', '当前没有已启用的通道可供巡检');
       return;
@@ -325,7 +324,7 @@ export function ChannelsPage({
       const okCount = entries.filter(r => r?.ok).length;
       pushToast(
         okCount === entries.length ? 'success' : 'info',
-        `全量巡检完成：${okCount}/${entries.length} 条启用通道握手成功`
+        `巡检完成：${okCount}/${entries.length} 条启用通道握手成功`
       );
     } finally {
       setTestingAll(false);
@@ -336,14 +335,93 @@ export function ChannelsPage({
   const [protocol, setProtocol] = useState('');
   const [scope, setScope] = useState('');
   const [policy, setPolicy] = useState('');
-  const clearFilters = () => { setSearch(''); setScope(''); setProtocol(''); setPolicy(''); };
-  const visibleChannels = channels.filter(ch =>
-    (!protocol || ch.protocol === protocol) &&
-    (!scope || (scope === 'enabled' ? ch.enabled !== false : ch.enabled === false)) &&
-    (!policy || (ch.receiptPolicy ?? 'latest') === policy) &&
-    [ch.id, ch.name, ch.host + ':' + ch.port, ch.account].join(' ').toLowerCase().includes(search.trim().toLowerCase())
-  );
+  const clearFilters = () => {
+    setSearch('');
+    setScope('');
+    setProtocol('');
+    setPolicy('');
+    setGroup('');
+  };
+  const [checked, select] = useState<string[]>([]);
+  const [detail, showDetail] = useState('');
+  const [group, setGroup] = useState('');
+  const [groups, saveGroups] = useState<Record<string, string>>(() => {
+    try {
+      return JSON.parse(localStorage.getItem('channel-groups') || '{}') ?? {};
+    } catch {
+      return {};
+    }
+  });
+  const [sort, order] = useState('');
+  const [hidden, hide] = useState<number[]>([]);
+  const [dense, compact] = useState(false);
+  const [width, resize] = useState(0);
+  const visibleChannels = channels
+    .filter(
+      (ch) =>
+        (!group || groups[ch.id] === group) &&
+        (!protocol || ch.protocol === protocol) &&
+        (!scope || (scope === 'enabled' ? ch.enabled !== false : ch.enabled === false)) &&
+        (!policy || (ch.receiptPolicy ?? 'latest') === policy) &&
+        [ch.id, ch.name, ch.host + ':' + ch.port, ch.account]
+          .join(' ')
+          .toLowerCase()
+          .includes(search.trim().toLowerCase())
+    )
+    .sort((a, b) =>
+      sort === 'name'
+        ? a.name.localeCompare(b.name, 'zh')
+        : sort === 'protocol'
+          ? a.protocol.localeCompare(b.protocol)
+          : sort === 'port'
+            ? a.port - b.port
+            : 0
+    );
   const enabledCount = channels.filter((c) => c.enabled !== false).length;
+  const selected = visibleChannels.filter((c) => checked.includes(c.id));
+  const inspectScope = (scope: ChannelConfig[]) => {
+    const enabled = scope.filter((c) => c.enabled !== false);
+    if (enabled.every((c) => isLocalMock(c, mocks))) return inspectMany(enabled);
+    confirm({
+      title: '确认握手巡检',
+      detail: '包含外部连接，共 ' + enabled.length + ' 条启用通道。' + enabled.map((c) => c.name).join('、'),
+      accept: '开始巡检',
+      run: () => inspectMany(enabled),
+    });
+  };
+  const runBulk = (op: string) => {
+    const items = selected.filter((c) => (op === '启用' ? c.enabled === false : c.enabled !== false));
+    if (!items.length) return pushToast('info', '没有符合条件的通道');
+    confirm({
+      title: '批量' + op,
+      detail:
+        items.map((c) => c.name).join('、') +
+        ' 共 ' +
+        items.length +
+        ' 条。停用可能中断压测，建连会访问对应网关。',
+      accept: '确认' + op,
+      run: async () => {
+        let ok = 0;
+        for (const ch of items)
+          try {
+            const st = op === '建连' ? (await api.connectChannel(ch.id)).poolStatus : null;
+            if (op === '建连' && st?.state !== 'connected') continue;
+            if (op === '断连') await api.disconnectChannel(ch.id);
+            if (op === '启用' || op === '停用') await api.setChannelEnabled(ch.id, op === '启用');
+            invalidateTest(ch.id);
+            ok++;
+          } catch {
+            /* report aggregate without dropping remaining targets */
+          }
+        select([]);
+        onRefresh();
+        pushToast(
+          ok === items.length ? 'success' : 'error',
+          op + '成功 ' + ok + '/' + items.length + '，请核对连接状态'
+        );
+      },
+    });
+  };
   const totalPersistentOnline = Object.values(poolStatuses).reduce(
     (sum, s) => sum + (s.connectedConnections || 0),
     0
@@ -378,8 +456,8 @@ export function ChannelsPage({
             <span>{deployingHttpV3 ? '部署中...' : '一键部署 HTTP V3 自测套件'}</span>
           </button>
           <button
-            onClick={handleTestAll}
-            disabled={testingAll || channels.length === 0}
+            onClick={()=>inspectScope(channels)}
+            disabled={testingAll || !enabledCount}
             className="inline-flex h-9 items-center gap-1.5 rounded-[6px] border border-line-strong bg-panel px-3.5 text-xs font-medium text-ink transition-colors hover:border-brand hover:text-brand disabled:opacity-50"
           >
             <Wifi className="h-3.5 w-3.5 text-brand" />
@@ -453,16 +531,28 @@ export function ChannelsPage({
             {Object.entries(policyNames).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
           </select>
           <div className="flex items-center justify-between gap-3 text-xs">
-            <button className="text-brand disabled:text-ink-3" disabled={!search && !scope && !protocol && !policy} onClick={clearFilters}>重置</button>
+            <button className="text-brand disabled:text-ink-3" disabled={!search && !scope && !protocol && !policy && !group} onClick={clearFilters}>重置</button>
             <span role="status">{visibleChannels.length} / {channels.length} 条</span>
           </div>
         </div>
-        <div className="overflow-x-auto">
-          <table className="channel-table w-full text-left text-[13px]">
+        <div className="flex flex-wrap gap-2 p-3 text-xs items-center">
+          <select aria-label="通道分组" className="work-input" value={group} onChange={e=>setGroup(e.target.value)}><option value="">全部分组</option>{[...new Set(Object.values(groups))].filter(Boolean).map(g=><option key={g}>{g}</option>)}</select>
+          <button className="work-action" disabled={testingAll||!visibleChannels.some(c=>c.enabled!==false)} onClick={()=>inspectScope(visibleChannels)}>巡检筛选结果</button>
+          <button className="work-action" disabled={testingAll||!selected.some(c=>c.enabled!==false)} onClick={()=>inspectScope(selected)}>巡检勾选通道</button>
+          {selected.length>0&&<><span>当前列表已选 {selected.length}</span>{['启用','停用','建连','断连'].map(o=><button key={o} className="work-action" onClick={()=>runBulk(o)}>批量{o}</button>)}<button className="work-action" onClick={()=>select([])}>取消选择</button></>}
+<details><summary>表格设置</summary>
+<div className="flex flex-wrap gap-2 py-2">
+<select aria-label="通道排序" className="work-input" value={sort} onChange={e=>order(e.target.value)}><option value="">默认顺序</option><option value="name">名称</option><option value="protocol">协议</option><option value="port">端口</option></select>
+{['地址','账号','窗口','连接'].map((n,i)=><label key={i}><input type="checkbox" checked={!hidden.includes(i+3)} onChange={e=>hide(e.target.checked?hidden.filter(j=>j!==i+3):[...hidden,i+3])}/>{n}</label>)}
+<label><input type="checkbox" checked={dense} onChange={e=>compact(e.target.checked)}/> 紧凑</label>
+<label>名称列宽 <input type="range" min={0} max={400} value={width} onChange={e=>resize(Number(e.target.value))}/></label></div></details>
+        </div>
+        <div className="channel-scroll overflow-x-auto">
+          <table data-hide={hidden.join(" ")} data-dense={dense} className="channel-table w-full text-left text-[13px]">
             <thead>
               <tr className="border-b border-line bg-bench text-xs text-ink-2">
                 <th className="whitespace-nowrap py-2.5 pl-4 pr-3 font-medium">协议</th>
-                <th className="px-3 py-2.5 font-medium">通道名称</th>
+                <th style={{minWidth:width}} className="px-3 py-2.5 font-medium">通道名称</th>
                 <th className="whitespace-nowrap px-3 py-2.5 font-medium">网关地址</th>
                 <th className="whitespace-nowrap px-3 py-2.5 font-medium">账号 / 接入码</th>
                 <th className="whitespace-nowrap px-3 py-2.5 font-medium">连接 / 窗口</th>
@@ -488,7 +578,7 @@ export function ChannelsPage({
                     }`}
                   >
                     <td className="whitespace-nowrap py-3 pl-4 pr-3">
-                      <ProtocolBadge protocol={ch.protocol} showCarrier />
+                <input type="checkbox" aria-label={'勾选通道 '+ch.name} checked={checked.includes(ch.id)} onChange={e=>select(e.target.checked?[...checked,ch.id]:checked.filter(k=>k!==ch.id))}/>                       <ProtocolBadge protocol={ch.protocol} showCarrier />
                       <div className="mt-1 text-xs text-ink-2">回执 · {policyNames[ch.receiptPolicy ?? 'latest']}</div>
                     </td>
                     <td className="px-3 py-3">
@@ -510,7 +600,23 @@ export function ChannelsPage({
                           ? `业务 ${ch.serviceId} · Node ${ch.nodeId} · 回调 ${ch.sgipCallbackHost}:${ch.sgipCallbackPort}`
                           : `业务代码 ${ch.serviceId} · 心跳 ${Math.round(ch.heartbeatIntervalMs / 1000)}s`}
                       </div>
-                    </td>
+                    <div className="flex flex-wrap gap-2 text-xs text-brand">
+                      <button onClick={()=>showDetail(detail===ch.id?'':ch.id)}>运行详情</button>
+                      <button onClick={()=>openForm({...ch,name:ch.name+' 副本',id:undefined,isBuiltinMock:false,password:'',httpAllowInsecureTls:false,httpV3BizProperties:'',httpSendPath:ch.httpSendPath?.split(/[?#]/)[0],httpBasePath:ch.httpBasePath?.split(/[?#]/)[0],keepConnected:false,httpCallbackPort:0,httpCallbackUrl:'',httpMoCallbackUrl:'',createdAt:undefined,updatedAt:undefined})}>复制通道</button>
+                      {groups[ch.id]&&<span>{groups[ch.id]}</span>}
+                    </div>
+                    {detail===ch.id&&<div className="bg-bench p-2 break-all text-xs whitespace-normal">
+                     {connectedConns}/{targetConns} · {poolState} · {pool?.updatedAt?new Date(pool.updatedAt).toLocaleString():'暂无状态'}
+                     <p>{pool?.lastError||'无连接异常'} · 回调端口 {ch.httpCallbackPort||'未固定'}</p>
+<p>本次抓包缓存内最近记录</p>
+{([['连接',/AUTH|CONNECT|BIND|LOGIN/i],['提交',/SUBMIT|SMS_SEND/i],['状态',/REPORT|STATUS|_DR/i],['上行',/\bMO\b|_MO/i]] as const).map(([label,re])=>{
+ const latest=packets.filter(p=>p.channelId===ch.id&&re.test(p.commandName)).map(p=>Date.parse(p.timestamp)).filter(Number.isFinite);
+ return <p key={label}>{label} · {latest.length?new Date(Math.max(...latest)).toLocaleString():'无样本'}</p>
+})}
+<button type="button" className="work-action" onClick={async()=>{try{await navigator.clipboard.writeText(ch.id);pushToast('success','已复制通道 ID')}catch{pushToast('error','复制失败')}}}>复制通道 ID</button>
+                     <label>本机分组<input className="work-input w-full" maxLength={24} value={groups[ch.id]||''} onChange={e=>{const next={...groups,[ch.id]:e.target.value};saveGroups(next);try{localStorage.setItem('channel-groups',JSON.stringify(next))}catch{pushToast('info','当前浏览器无法保存分组')}}}/></label>
+                    </div>}
+                  </td>
                     <td className="whitespace-nowrap px-3 py-3 font-mono text-ink tabular-nums">
                       {ch.host}:{ch.port}
                     </td>

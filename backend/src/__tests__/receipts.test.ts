@@ -310,3 +310,62 @@ test('v1.6.0 migrations preserve first state and cost, separate prior conflicts,
     assert.equal(db.getTestRunDetail('old')!.run.summary!.totalBilledCost,1);
   } finally { db.close();rmSync(dir,{force:true,recursive:true}); }
 });
+
+test('batch review is atomic on stale candidates and preserves historical billing', async () => {
+  const db = new SmsLabDatabase(':memory:');
+  try {
+    policy(db, 'manual');
+    db.insertTestRun(run('history'));
+    db.receipts.write([targets], 'history');
+    for (const destPhone of [phone, second]) {
+      const failed = report('FAILED', '20261229110500', 3);
+      failed.report.destPhone = destPhone;
+      const ok = report('DELIVRD', '20261229110501', 90);
+      ok.report.destPhone = destPhone;
+      db.receipts.write([failed, ok, ok]);
+    }
+    const queue = () => db.receipts.list({ ...page, state: 'pending', categories: true, runId: 'history' });
+    assert.equal(queue().categories?.pending, 2);
+    const batch = queue().items.map((r) => ({ id: r.receiptId, eventId: r.pendingId! }));
+    const before = db.getTestRunDetail('history')!.run.summary!;
+    assert.equal(before.totalReportsFailed, 2);
+    assert.throws(() => db.receipts.resolveBatch([batch[0], { ...batch[1], eventId: 9999 }], true), /整批/);
+    assert.equal(queue().items.length, 2);
+    await db.storage.adapter.call('resolveBatch', batch, true);
+    const after = db.getTestRunDetail('history')!.run.summary!;
+    assert.equal(after.totalReportsDelivered, 2);
+    assert.equal(after.totalReportsFailed, 0);
+    assert.equal(after.totalBilledCost, before.totalBilledCost);
+    assert.equal(queue().categories?.corrected, 2);
+    assert.throws(() => db.receipts.resolveBatch(batch, true), /整批/);
+  } finally {
+    db.close();
+  }
+});
+
+test('history filters page past 50 and treat legacy configs as standard', () => {
+  const db = new SmsLabDatabase(':memory:');
+  try {
+    for (let i = 0; i < 55; i++) db.insertTestRun(run('old-' + String(i).padStart(2, '0')));
+    const recent = run('verify');
+    recent.config.executionMode = 'verification';
+    db.insertTestRun(recent);
+    assert.equal(db.listTestRuns().length, 50);
+    const query = {
+      search: 'OLD-',
+      channel: 'a',
+      mode: 'standard',
+      protocol: 'http_techown',
+      since: '2026-01-01T00:00:00.000Z',
+    };
+    const list = db.listTestRuns(50, { ...query, offset: 50 });
+    assert.equal(list.length, 5);
+    assert.equal(list.at(-1)?.id, 'old-00');
+    assert.equal(db.listTestRuns(50, { ...query, until: query.since }).length, 0);
+    assert.equal(db.listTestRuns(50, { mode: 'verification' })[0].id, 'verify');
+    assert.equal(db.listTestRuns(50, { search: '%' }).length, 0);
+    assert.equal(db.listTestRuns(50, { protocol: 'http_plain' }).length, 0);
+  } finally {
+    db.close();
+  }
+});

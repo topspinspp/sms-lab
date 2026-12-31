@@ -170,6 +170,11 @@ export async function createSmsLabApp(options: SmsLabAppOptions = {}) {
     onRunStateChange: (run) => wsHub.emitRunState(run),
   });
 
+  monitor.getWaiting = () =>
+    loadRunner
+      .getActiveState({ includeSnapshots: false })
+      .runs.flatMap((r) => r.latestSnapshot?.channelMetrics ?? [])
+      .reduce((n, c) => n + (c.httpQueuedRequests ?? 0), 0);
   const httpV3CallbackReceiver = new HttpV3CallbackReceiver({
     onDeliver: (mo) => mockManager.recordMoMessage(mo),
     onPacket: (pkt) => packetCapture.record(pkt),

@@ -16,7 +16,32 @@ import { hasCredentials, PacketInspectorPanel } from '../components/PacketInspec
 import { PROTOCOL_META, ProtocolBadge } from '../components/StatusBadge.tsx';
 import { useToast } from '../components/Toast.tsx';
 
-export function PacketInspectorPage({
+function messageKeys(p:CapturedPacket){
+ const ids=new Set<string>();
+ const collect=(key:string,val:unknown)=>{
+   if(!/(?:^|\.)(?:msg_?id|sms_?id|message_?id|ids)$/i.test(key))return;
+   for(const part of String(val).split(/[,;\s"\[\]]+/))if(part&&!/^0+$/.test(part)&&/^[\w:.-]+$/.test(part))ids.add(part)
+ };
+ for(const f of p.fields){
+   collect(f.name,f.value);
+   for(const c of f.children||[])collect(c.name,c.value);
+   if(typeof f.value==='string'&&f.value.startsWith('{')){
+     try{Object.entries(JSON.parse(f.value)).forEach(([k,v])=>collect(k,v))}catch{/* partial payload */}
+   }
+ }
+ return ids;
+}
+function candidates(p:CapturedPacket|null,rows:CapturedPacket[]){
+ if(!p?.channelId)return [];
+ const scope=rows.filter(q=>q.id!==p.id&&p.channelId===q.channelId&&p.protocol===q.protocol&&p.source===q.source);
+ const pair=scope.filter(q=>p.sequenceId>0&&p.sequenceId===q.sequenceId&&p.direction!==q.direction&&
+   Math.abs(Date.parse(p.timestamp)-Date.parse(q.timestamp))<60000&&
+   p.commandName.replace(/_(REQ|RESP|ACK)$/i,'')===q.commandName.replace(/_(REQ|RESP|ACK)$/i,''));
+ const ids=messageKeys(p);
+ if(pair.length===1)for(const k of messageKeys(pair[0]))ids.add(k);
+ return scope.filter(q=>pair.length===1&&q===pair[0]||ids.size&&[...messageKeys(q)].some(id=>ids.has(id))).slice(0,12);
+}
+export function PacketInspectorPage({initial,
   packets,
   channels,
   loadTestChannelIds = [],
@@ -26,7 +51,7 @@ export function PacketInspectorPage({
   onTogglePause,
   onClear,
 }: {
-  packets: CapturedPacket[];
+  initial?:{channelId:string;messageId:string};packets: CapturedPacket[];
   channels: ChannelConfig[];
   loadTestChannelIds?: string[];
   activeRun?: TestRunRecord | null;
@@ -39,8 +64,8 @@ export function PacketInspectorPage({
   const confirm = useConfirmAction();
   const [protoFilter, setProtoFilter] = useState('all');
   const [dirFilter, setDirFilter] = useState('all');
-  const [selectedChannelIds, setSelectedChannelIds] = useState<string[]>([]);
-  const [cmdSearch, setCmdSearch] = useState('');
+  const [selectedChannelIds, setSelectedChannelIds] = useState<string[]>(initial?[initial.channelId]:[]);
+  const [cmdSearch, setCmdSearch] = useState(initial?.messageId||'');
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [expandedScope, setExpandedScope] = useState(false);
   const [channelFilterOpen, setChannelFilterOpen] = useState(false);
@@ -477,7 +502,7 @@ export function PacketInspectorPage({
         {/* Right Height-Matched Dark Scope Inspector */}
         <section className="packet-detail min-w-0 overflow-hidden">
           <PacketInspectorPanel
-            packet={activePacket}
+            key={activePacket?.id} related={candidates(activePacket,visiblePackets)} select={setSelectedId} packet={activePacket}
             expanded={expandedScope}
             onToggleExpand={() => setExpandedScope((v) => !v)}
           />

@@ -174,7 +174,12 @@ export function MockGatewayPage({
   const { pushToast } = useToast();
   const confirm = useConfirmAction();
   const downloadAuthenticated = useDownload();
-  const [drafts, setDrafts] = useState<Record<string, MockDraft>>({});
+  const [drafts, setDrafts] = useDraftState<Record<string, MockDraft>>('mock.edits', {});
+  const [, setHasUnsaved] = useDraftState('dirty.instances', false);
+  const [picked, setPicked] = useDraftState('mock.selected', '');
+  useEffect(() => {
+    setHasUnsaved(Object.keys(drafts).length > 0);
+  }, [drafts]);
   const [expandedId, setExpandedId] = useDraftState<string | null>('mock.expanded', null);
   const [expandedSessionsId, setExpandedSessionsId] = useState<string | null>(null);
   const [filterProto, setFilterProto] = useDraftState<string>('mock.filter', 'all');
@@ -353,34 +358,24 @@ export function MockGatewayPage({
     return () => window.clearInterval(t);
   }, [moBatchStatus?.running]);
 
-  useEffect(() => {
-    setDrafts((prev) => {
-      const prevKeys = Object.keys(prev);
-      let changed = prevKeys.length !== mocks.length;
-      if (!changed) {
-        for (const m of mocks) {
-          if (!prev[m.id ?? m.protocol]) {
-            changed = true;
-            break;
-          }
-        }
-      }
-      if (!changed) return prev;
-      const next: Record<string, MockDraft> = {};
-      for (const m of mocks) {
-        const key = m.id ?? m.protocol;
-        next[key] = prev[key] ?? buildDraftFromMock(m);
-      }
-      return next;
+  const discard = (id: string) =>
+    setDrafts((p) => {
+      const n = { ...p };
+      delete n[id];
+      return n;
     });
-  }, [mocks]);
 
   const patchDraft = (m: MockGatewayConfig, patch: Partial<MockDraft>) => {
     const id = m.id ?? m.protocol;
-    setDrafts((prev) => ({
-      ...prev,
-      [id]: { ...(prev[id] ?? buildDraftFromMock(m)), ...patch },
-    }));
+    setDrafts((prev) => {
+      const initial = buildDraftFromMock(m);
+      const next = { ...(prev[id] ?? initial), ...patch };
+      const edits = { ...prev };
+      if ((Object.keys(next) as (keyof MockDraft)[]).every((k) => Object.is(next[k], initial[k])))
+        delete edits[id];
+      else edits[id] = next;
+      return edits;
+    });
   };
 
   const toggleMock = async (m: MockGatewayConfig) => {
@@ -465,27 +460,42 @@ export function MockGatewayPage({
             : {}),
         };
       await api.updateStubInstance(id, payload);
-      if (!override && m.protocol === 'http_plain') {
-        setDrafts(prev => prev[id] === d ? {
-          ...prev, [id]: { ...d, httpPlainPushPassword: '', clearPushPassword: false },
-        } : prev);
-      }
+      if (!override)
+        setDrafts((p) => {
+          if (p[id] !== d) return p;
+          const n = { ...p };
+          delete n[id];
+          return n;
+        });
       if (override) {
         setDrafts((p) => {
-          const base = p[id] ?? buildDraftFromMock(m);
+          if (!p[id]) return p;
+          const base = p[id];
           return {
             ...p,
             [id]: {
               ...base,
               ...(override.submitDelayMs !== undefined ? { submitDelayMs: override.submitDelayMs } : {}),
-              ...(override.submitDelayJitterMs !== undefined ? { submitDelayJitterMs: override.submitDelayJitterMs } : {}),
-              ...(override.slowResponseRate !== undefined ? { slowResponsePct: Math.round(override.slowResponseRate * 100) } : {}),
-              ...(override.slowResponseDelayMs !== undefined ? { slowResponseDelayMs: override.slowResponseDelayMs } : {}),
-              ...(override.submitFailRate !== undefined ? { submitFailPct: Math.round(override.submitFailRate * 100) } : {}),
+              ...(override.submitDelayJitterMs !== undefined
+                ? { submitDelayJitterMs: override.submitDelayJitterMs }
+                : {}),
+              ...(override.slowResponseRate !== undefined
+                ? { slowResponsePct: Math.round(override.slowResponseRate * 100) }
+                : {}),
+              ...(override.slowResponseDelayMs !== undefined
+                ? { slowResponseDelayMs: override.slowResponseDelayMs }
+                : {}),
+              ...(override.submitFailRate !== undefined
+                ? { submitFailPct: Math.round(override.submitFailRate * 100) }
+                : {}),
               ...(override.reportDelayMs !== undefined ? { reportDelayMs: override.reportDelayMs } : {}),
-              ...(override.reportFailRate !== undefined ? { reportFailPct: Math.round(override.reportFailRate * 100) } : {}),
+              ...(override.reportFailRate !== undefined
+                ? { reportFailPct: Math.round(override.reportFailRate * 100) }
+                : {}),
               ...(override.maxTps !== undefined ? { maxTps: override.maxTps } : {}),
-              ...(override.sgipCallbackPoolSize !== undefined ? { sgipCallbackPoolSize: override.sgipCallbackPoolSize } : {}),
+              ...(override.sgipCallbackPoolSize !== undefined
+                ? { sgipCallbackPoolSize: override.sgipCallbackPoolSize }
+                : {}),
             },
           };
         });
@@ -514,19 +524,21 @@ export function MockGatewayPage({
     if (creatingInstance) return;
     setCreatingInstance(true);
     try {
-      await api.createStubInstance({
+      const created = await api.createStubInstance({
         protocol: newInstForm.protocol,
         name: newInstForm.name.trim(),
         host: newInstForm.host.trim(),
         port: Number(newInstForm.port),
         authMode: newInstForm.authMode,
         performanceMode: newInstForm.performanceMode,
-        sgipCallbackHost: newInstForm.protocol === 'sgip12' ? newInstForm.sgipCallbackHost.trim() || 'auto' : undefined,
+        sgipCallbackHost:
+          newInstForm.protocol === 'sgip12' ? newInstForm.sgipCallbackHost.trim() || 'auto' : undefined,
         sgipCallbackPort: newInstForm.protocol === 'sgip12' ? newInstForm.sgipCallbackPort : undefined,
       });
       pushToast('success', `已创建并启动挡板端口 :${newInstForm.port}`);
       setNewInstanceOpen(false);
       setInstanceSearch('');
+      setPicked(created.id??created.protocol);setHealth('');
       setWorkspaceTab('instances');
       onRefresh();
     } catch (err) {
@@ -540,6 +552,8 @@ export function MockGatewayPage({
     const id = m.id ?? m.protocol;
     try {
       await api.deleteStubInstance(id);
+      discard(id);
+      if (picked === id) setPicked('');
       pushToast('info', `已移除自定义挡板「${m.name}」`);
       onRefresh();
     } catch (err) {
@@ -924,9 +938,15 @@ export function MockGatewayPage({
     }
   };
 
+  const [health,setHealth]=useState('');
   const shownMocks = mocks.filter(m =>
+    (!health||(health==='dirty'?!!drafts[m.id??m.protocol]:health==='running'?m.running:!m.running)) &&
     [m.name, m.protocol, PROTOCOL_META[m.protocol].label, m.port].join(' ').toLowerCase().includes(instanceSearch.trim().toLowerCase())
   );
+  const selectedMock =
+    shownMocks.find((m) => (m.id ?? m.protocol) === picked) ??
+    shownMocks.find((m) => m.protocol === 'http_plain') ??
+    shownMocks[0];
   const filteredInbox =
     filterProto === 'all' ? inbox : inbox.filter((i) => i.protocol === filterProto);
   const filteredMoInbox =
@@ -1883,28 +1903,32 @@ export function MockGatewayPage({
         <>
           <div className="flex flex-wrap items-center justify-between gap-3">
             <h2 className="text-sm font-semibold">实例配置</h2>
+          {Object.keys(drafts).length>0&&<span className="text-xs text-warn">有 {Object.keys(drafts).length} 份实例草稿 · 仅本次会话保留</span>}
             <input type="search" aria-label="筛选挡板实例" placeholder="搜索实例、协议或端口" className="work-input w-full sm:w-72"
               value={instanceSearch} onChange={e => setInstanceSearch(e.target.value)} />
           </div>
-          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+<select aria-label="实例状态" className="work-input" value={health} onChange={e=>setHealth(e.target.value)}><option value="">全部状态</option><option value="running">运行中</option><option value="stopped">未运行</option><option value="dirty">有草稿</option></select>
+<div className="instance-split">
+{shownMocks.length>0&&<nav aria-label="实例列表" className="instance-list">{shownMocks.map(m=>{
+ const id=m.id??m.protocol;
+ return <button key={id} type="button" aria-pressed={selectedMock===m} onClick={()=>setPicked(id)}><strong>{m.name}</strong><small className="block">{PROTOCOL_META[m.protocol].label} · :{m.port} · {m.running?'运行中':'未运行'} {drafts[id]?' · 草稿':''}</small></button>
+})}</nav>}
             {!shownMocks.length && <p className="text-sm text-ink-2">没有匹配的挡板实例
-              <button type="button" className="ml-2 text-brand" onClick={() => setInstanceSearch('')}>清除筛选</button>
+              <button type="button" className="ml-2 text-brand" onClick={() => {setInstanceSearch('');setHealth('')}}>清除筛选</button>
             </p>}
-            {shownMocks.map((m, idx) => {
+            {shownMocks.filter(m=>m===selectedMock).map((m) => {
               const id = m.id ?? m.protocol;
               const d = drafts[id] ?? buildDraftFromMock(m);
               const meta = PROTOCOL_META[m.protocol];
               const isStrict = m.authMode === 'strict';
               const isPerf = Boolean(m.performanceMode);
               const sessionsOpen = expandedSessionsId === id;
-              const isFullWidthLast = shownMocks.length % 2 === 1 && idx === shownMocks.length - 1;
+
 
               return (
                 <section
                   key={id}
-                  className={`flex flex-col justify-between rounded-[12px] border border-line bg-panel p-5 shadow-panel space-y-4 ${
-                    isFullWidthLast ? 'lg:col-span-2' : ''
-                  }`}
+className="min-w-0 flex flex-col justify-between rounded-[12px] border border-line bg-panel p-5 shadow-panel space-y-4"
                   style={{ borderLeftWidth: '4px', borderLeftColor: meta.color }}
                 >
                   <div className="space-y-4">
@@ -2118,15 +2142,13 @@ export function MockGatewayPage({
 
                   {/* Parameter Inputs (Consistent 3-Col Grid for Equal Card Height, 6-Col when Full-Width) */}
                   <div
-                    className={`grid grid-cols-2 items-end gap-3 sm:grid-cols-3 ${
-                      isFullWidthLast ? 'xl:grid-cols-6' : ''
-                    }`}
+className="grid grid-cols-2 items-end gap-3 sm:grid-cols-3 2xl:grid-cols-6"
                   >
                     <div>
                       <label className="mb-1 block text-xs text-ink-2">
                         Submit 延迟 (ms)
                       </label>
-                      <input
+                      <input aria-label="Submit 延迟 (ms)"
                         type="number"
                         min={0}
                         value={d.submitDelayMs ?? 0}
@@ -2542,6 +2564,7 @@ export function MockGatewayPage({
                       </div>
                     </div>
 
+                {drafts[id]&&<button type="button" className="work-action" disabled={savingId===id} onClick={()=>confirm({title:'放弃实例草稿',detail:m.name+' 未应用的修改将丢失',accept:'确认放弃',run:async()=>{discard(id)}})}>放弃草稿</button>}
                     <button
                       onClick={() => saveConfig(m)}
                       disabled={savingId === id}

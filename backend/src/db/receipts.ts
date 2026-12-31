@@ -213,7 +213,17 @@ export class ReceiptStore {
   }
 
   resolve(receiptId: number, eventId: number, approve: boolean) {
-    return this.transaction(() => {
+    return this.transaction(()=>this.decidePending(receiptId,eventId,approve));
+  }
+  resolveBatch(items:{id:number;eventId:number}[],approve:boolean){
+    return this.transaction(()=>{
+      for(const {id,eventId} of items){
+        if(!this.sql('SELECT 1 FROM delivery_receipts WHERE rowid=? AND pendingId=?').get(id,eventId))throw Error('候选已变化，整批未处理，请刷新');
+      }
+      return items.map(({id,eventId})=>this.decidePending(id,eventId,approve));
+    });
+  }
+  private decidePending(receiptId:number,eventId:number,approve:boolean){
       const old = this.sql('SELECT * FROM delivery_receipts WHERE rowid=? AND pendingId=?')
         .get(receiptId,eventId) as unknown as Row;
       if (!old) throw Error('此回执已处理或候选状态发生变化，请刷新后重试');
@@ -240,7 +250,6 @@ export class ReceiptStore {
       this.changes!.add(old,-1);
       this.changes!.add(row);
       return { action, status: row.status, runId: row.runId };
-    });
   }
 
   // Worker counters only distinguish first vs repeat. After the first resend
@@ -318,7 +327,7 @@ export class ReceiptStore {
   }
 
   private queryPage(filters: { state?: string; channelId?: string; runId?: string; messageId?: string; phone?: string;
-    protocol?: ProtocolType; status?: string; beforeAt?: string; beforeId?: number; offset: number; limit: number }): ReceiptPage {
+    protocol?: ProtocolType; status?: string; categories?:boolean; beforeAt?: string; beforeId?: number; offset: number; limit: number }): ReceiptPage {
     const where = ['hits>0'];
     const args: (string|number)[] = [];
     for (const key of ['channelId','runId','messageId','phone','protocol','status'] as const) {
@@ -327,6 +336,18 @@ export class ReceiptStore {
     }
     const states: Record<string,string> = { unmatched:'runId IS NULL', matched:'runId IS NOT NULL',
       late:'late=1', pending:'pendingId IS NOT NULL', corrected:'corrections>0', duplicate:'hits>1+conflicts', failed:'delivered=0', conflict:'conflicts>0' };
+    const categories = filters.categories
+      ? this.db
+          .prepare(
+            'SELECT count(*) AS total,' +
+              Object.entries(states)
+                .map(([k, v]) => 'count(*) FILTER (WHERE ' + v + ') AS "' + k + '"')
+                .join(',') +
+              ' FROM delivery_receipts WHERE ' +
+              where.join(' AND ')
+          )
+          .get(...args)
+      : undefined;
     if (filters.state && Object.hasOwn(states, filters.state)) where.push(states[filters.state]);
     // With identical lastAt keys, SQLite can otherwise choose the global
     // time index for sparse queues and walk the entire ledger on an empty page.
@@ -349,6 +370,6 @@ export class ReceiptStore {
       (SELECT delivered FROM receipt_changes WHERE eventId=pendingId) pendingDelivered` + from +
       seek+' ORDER BY lastAt DESC,rowid DESC LIMIT ? OFFSET ?').all(...args,filters.limit,seek ? 0 : filters.offset);
     const channels = this.sql('SELECT DISTINCT channelId FROM receipt_totals WHERE total>0').all().map(r => String(r.channelId));
-    return { ...totals, items, channels } as unknown as ReceiptPage;
+    return { ...totals, items, channels, ...(categories ? { categories } : {}) } as unknown as ReceiptPage;
   }
 }

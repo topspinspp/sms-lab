@@ -1,3 +1,4 @@
+import { api } from '../api/client.ts';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { MockGatewayConfig } from '@sms-lab/shared';
 import {
@@ -271,8 +272,23 @@ export function Layout({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [onTabChange]);
 
-  return (
-    <div className="flex min-h-screen flex-col bg-bench text-ink transition-colors duration-150">
+const [drawer,toggle]=useState(false);
+const [notices,record]=useState<{id:number;kind:string;category:string;time:number}[]>([]);
+const [audit,historyRows]=useState<{id:number;action:string;createdAt:string}[]>();
+const [pinned,pin]=useState<string[]>(()=>{try{const items=JSON.parse(localStorage.getItem('ui.pinned')||'[]');return Array.isArray(items)?items:[]}catch{return []}});
+const [recent,visited]=useState<NavTab[]>([]);
+useEffect(()=>{visited(old=>[activeTab,...old.filter(t=>t!==activeTab)].slice(0,4));toggle(false)},[activeTab]);
+useEffect(()=>{
+ const receive=(e:Event)=>record(rows=>[(e as CustomEvent).detail,...rows].slice(0,50));
+ window.addEventListener('smslab:notice',receive);
+ return ()=>window.removeEventListener('smslab:notice',receive);
+},[]);
+const panel=useRef<HTMLDialogElement>(null);
+const [auditError,failed]=useState(false);
+const showLog=async()=>{panel.current?.showModal();failed(false);historyRows(undefined);try{historyRows((await api.listAuditLogs(30)).map(({id,action,createdAt})=>({id,action,createdAt})))}catch{failed(true)}};
+const link=(tab:string)=><a key={tab} className="work-action" href={'#'+tab} onClick={()=>toggle(false)}>{NAV_ITEMS.find(n=>n.id===tab)?.label}</a>;
+return (
+<div className="flex min-h-screen flex-col bg-bench text-ink transition-colors duration-150" onKeyDown={e=>{if(e.key==='Escape')toggle(false)}}>
       {/* Top Precision Instrument Bar (56px) */}
       <header className="sticky top-0 z-30 border-b border-line bg-panel/95 backdrop-blur-md">
         {envBanner.mode !== 'none' && (
@@ -658,9 +674,33 @@ export function Layout({
         )}
       </header>
 
-      <main id="workspace" data-page={activeTab} className="mx-auto w-full max-w-[1680px] flex-1 px-3 py-4 sm:px-5 lg:px-6 lg:py-5">
+<div className="utility-bar">
+<button className="work-action" aria-controls="quick-menu" aria-expanded={drawer} onClick={()=>toggle(!drawer)}>☰ 快捷导航</button>
+<div className="hidden items-center gap-1 sm:flex">{pinned.filter(t=>NAV_ITEMS.some(n=>n.id===t)).slice(0,4).map(link)}</div>
+<button className="work-action ml-auto" onClick={showLog}>通知中心 ({notices.length})</button>
+</div>
+<div className="workspace-shell">
+{drawer&&<aside id="quick-menu" className="work-card space-y-3 text-xs">
+<strong>固定页面</strong>
+{NAV_ITEMS.map(n=><div key={n.id} className="flex gap-2 justify-between items-center">{link(n.id)}<button className="work-action" aria-label={'固定'+n.label} aria-pressed={pinned.includes(n.id)} onClick={()=>{
+ const v=pinned.includes(n.id)?pinned.filter(t=>t!==n.id):[n.id,...pinned];pin(v);try{localStorage.setItem('ui.pinned',JSON.stringify(v))}catch{/* session only */}
+}}>{pinned.includes(n.id)?'★':'☆'}</button></div>)}
+<strong>最近访问</strong><div className="flex gap-1 flex-wrap">{recent.map(link)}</div>
+<a className="block text-brand" href="#dashboard/push" onClick={()=>toggle(false)}>推送监控</a>
+<a className="block text-brand" href="#dashboard/performance" onClick={()=>toggle(false)}>系统性能</a>
+</aside>}
+      <main id="workspace" data-page={activeTab} className="min-w-0 mx-auto w-full max-w-[1680px] flex-1 px-3 py-4 sm:px-5 lg:px-6 lg:py-5">
         {children}
       </main>
+</div>
+<dialog className="notice-log work-card" ref={panel} aria-label="通知中心">
+<div className="flex justify-between items-center"><strong>通知中心</strong><button className="work-action" onClick={()=>panel.current?.close()}>关闭</button></div>
+<h3 className="mt-4 mb-2">本次会话 · 最近 50 条</h3>
+{!notices.length&&<p>暂无操作通知</p>}
+{notices.map(n=><p key={n.id} className={n.kind==='error'?'text-danger':''}>{new Date(n.time).toLocaleTimeString()} · {n.category} · {n.kind==='error'?'异常':n.kind==='success'?'成功':'提示'}</p>)}
+<h3 className="mt-4 mb-2">近期操作审计</h3>
+{auditError?<button className="work-action" onClick={showLog}>读取失败，重试</button>:audit?audit.length?audit.map(a=><p key={a.id}>{new Date(a.createdAt).toLocaleString()} · {a.action}</p>):'暂无记录':'读取中…'}
+</dialog>
     </div>
   );
 }

@@ -423,6 +423,7 @@ export interface ReceiptItem {
   conflicts: number;
 }
 export interface ReceiptPage {
+  categories?:Record<string,number>;
   items: ReceiptItem[];
   total: number;
   unmatched: number;

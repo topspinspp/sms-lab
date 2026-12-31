@@ -4,7 +4,7 @@ import type { ReceiptStore } from './receipts.js';
 import type { ReceiptEvent } from '../engine/receipt-events.js';
 import type { TestRunRecord } from '@sms-lab/shared';
 
-type Operations = Pick<ReceiptStore, 'list' | 'history' | 'resolve' | 'importTargets' | 'write'> &
+type Operations = Pick<ReceiptStore, 'list' | 'history' | 'resolve' | 'resolveBatch' | 'importTargets' | 'write'> &
   Pick<
     SmsLabDatabase,
     | 'getTestRunDetail'

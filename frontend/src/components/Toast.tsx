@@ -52,6 +52,14 @@ export function ToastProvider({ children }: { children: ReactNode }) {
 
   const pushToast = useCallback((kind: ToastKind, message: string) => {
     const id = nextToastId++;
+    // Never keep server error strings or destination details in notification history.
+    const category =
+      message.match(
+        /持续超阈值|配置|回执|推送|抓包|报告|通道|模板|挡板|压测|导入|导出|复制|保存|删除|更新|刷新|操作/
+      )?.[0] ?? '操作';
+    window.dispatchEvent(
+      new CustomEvent('smslab:notice', { detail: { id, kind, category, time: Date.now() } })
+    );
     setItems((prev) => [...prev.slice(-3), { id, kind, message }]);
     const timerId = window.setTimeout(() => {
       timersRef.current.delete(id);

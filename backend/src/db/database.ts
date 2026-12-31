@@ -79,8 +79,8 @@ export class SmsLabDatabase {
   hasPushJobs(instanceId:string) {
     return !!this.db.prepare('SELECT 1 FROM sms_push_jobs WHERE instance=? LIMIT 1').get(instanceId);
   }
-  pushOverview(){return pushOverview(this.db);}
-  controlPush(op:'dr'|'mo',paused:boolean,tps:number){return controlPush(this.db,op,paused,tps);}
+  pushOverview(instance?:string){return pushOverview(this.db,instance);}
+  controlPush(op:'dr'|'mo',paused:boolean,tps:number,instance?:string,inherit?:boolean){return controlPush(this.db,op,paused,tps,instance,inherit);}
   retryPush(ids:number[]){return retryPush(this.db,ids);}
 
   private initSchema(): void {
@@ -945,10 +945,18 @@ export class SmsLabDatabase {
     return stale.length;
   }
 
-  listTestRuns(limit = 50): TestRunRecord[] {
-    const rows = this.db
-      .prepare('SELECT * FROM test_runs ORDER BY started_at DESC LIMIT ?')
-      .all(limit) as Array<Record<string, unknown>>;
+  listTestRuns(limit=50,query:{offset?:number;search?:string;channel?:string;protocol?:string;mode?:string;since?:string;until?:string;id?:string}={}):TestRunRecord[]{
+    const where=['1=1'];const args:string[]=[];
+    const filter=(s:string,v?:string)=>{if(v){where.push(s);args.push(v)}};
+    filter("instr(lower(name||' '||id),lower(?))>0",query.search);
+    filter("id=?",query.id);
+    filter("coalesce(json_extract(config_json,'$.executionMode'),'standard')=?",query.mode);
+    filter("started_at>=?",query.since);
+    filter("started_at<?",query.until);
+    filter("EXISTS(SELECT 1 FROM json_each(config_json,'$.channelIds') WHERE value=?)",query.channel);
+    filter("EXISTS(SELECT 1 FROM json_each(summary_json,'$.channelMetrics') WHERE json_extract(value,'$.protocol')=?)",query.protocol);
+    const rows=this.db.prepare('SELECT * FROM test_runs WHERE '+where.join(' AND ')+' ORDER BY started_at DESC,id DESC LIMIT ? OFFSET ?')
+      .all(...args,limit,query.offset??0) as Array<Record<string,unknown>>;
     return rows.map((r) => ({
       id: String(r.id),
       name: String(r.name),
