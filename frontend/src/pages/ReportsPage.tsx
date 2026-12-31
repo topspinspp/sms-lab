@@ -1,3 +1,4 @@
+import { outcomes } from '@sms-lab/shared';
 import { PROTOCOL_META } from '../components/StatusBadge.tsx';
 import { ReceiptInbox } from './ReceiptInbox.tsx';
 import { useConfirmAction } from '../components/ConfirmAction.tsx';
@@ -49,6 +50,8 @@ interface CompareRow {
 function buildCompareRows(a: TestRunRecord, b: TestRunRecord): CompareRow[] {
   const sa = a.summary;
   const sb = b.summary;
+  const flowA = sa && outcomes(sa, !!a.config.enableReportTracking);
+  const flowB = sb && outcomes(sb, !!b.config.enableReportTracking);
   const avgPduTps = (r: TestRunRecord) => {
     const ms = r.summary?.elapsedMs || 1000;
     return Number((((r.summary?.totalPduSent ?? 0) * 1000) / Math.max(100, ms)).toFixed(1));
@@ -104,10 +107,17 @@ function buildCompareRows(a: TestRunRecord, b: TestRunRecord): CompareRow[] {
       higherIsBetter: false,
     },
     {
+      label: '端到端成功率',
+      unit: '%',
+      valA: flowA?.end ?? NaN,
+      valB: flowB?.end ?? NaN,
+      higherIsBetter: true,
+    },
+    {
       label: '回执送达率',
       unit: '%',
-      valA: sa?.totalReportsReceived ? sa.reportDeliveryRate ?? NaN : NaN,
-      valB: sb?.totalReportsReceived ? sb.reportDeliveryRate ?? NaN : NaN,
+      valA: flowA?.delivery ?? NaN,
+      valB: flowB?.delivery ?? NaN,
       higherIsBetter: true,
     },
     {
@@ -347,6 +357,8 @@ useEffect(() => {
   const query = search.trim().toLowerCase();
   const visibleRuns = runs.filter(r => [r.id, r.name].some(value => value.toLowerCase().includes(query)));
   const summary = detail?.run.summary;
+  const flow = summary && outcomes(summary, !!detail?.run.config.enableReportTracking);
+  const rateText = (value?: number) => value == null ? '无数据' : Number(value.toFixed(2)) + '%';
   const errorEntries = Object.entries(summary?.errorCodes ?? {}).sort(
     (a, b) => b[1] - a[1]
   );
@@ -769,7 +781,7 @@ reset();focusRun(id);setCompareIds([]);setSelectedId(id);setReportDomain('loadte
             )}
 
             {/* Summary Ledger */}
-            <div className="grid grid-cols-2 gap-px overflow-hidden rounded-[10px] border border-line bg-line shadow-panel sm:grid-cols-4">
+            <div className="report-ledger grid grid-cols-2 gap-px overflow-hidden rounded-[10px] border border-line bg-line shadow-panel sm:grid-cols-4">
               <div className="bg-panel p-4">
                 <div className="text-xs text-ink-3">总 PDU / 逻辑短信</div>
                 <div className="mt-1 font-mono text-lg font-semibold text-ink tabular-nums">
@@ -791,12 +803,14 @@ reset();focusRun(id);setCompareIds([]);setSelectedId(id);setReportDomain('loadte
               <div className="bg-panel p-4">
                 <div className="text-xs text-ink-3">回执送达率</div>
                 <div className="mt-1 font-mono text-lg font-semibold text-brand tabular-nums">
-                  {summary?.totalReportsReceived && summary.reportDeliveryRate!=null ? summary.reportDeliveryRate + '%' : '—'} ({summary?.totalReportsDelivered ?? 0})
+                  {rateText(flow?.delivery)} ({summary?.totalReportsDelivered ?? 0})
                 </div>
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-3 rounded-lg border border-line bg-panel p-3 text-xs text-ink-2">
+            <div className="report-totals flex flex-wrap items-center gap-3 rounded-lg border border-line bg-panel p-3 text-xs text-ink-2">
+              <span>端到端成功率（按提交号码人次） <strong>{rateText(flow?.end)}</strong></span>
+              <span>回执回收率（按返回标识） <strong>{rateText(flow?.recovery)}</strong></span>
               <span>唯一回执 {summary?.totalReportsUnique ?? summary?.totalReportsReceived ?? 0}</span>
               <span>待回收 {summary?.pendingReports ?? 0}</span>
               <span>重复 {summary?.totalReportsDuplicate ?? 0}</span>

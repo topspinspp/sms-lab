@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useId, useState } from 'react';
 import { request } from '../api/client.ts';
 import { useConfirmAction } from '../components/ConfirmAction.tsx';
 import { useToast } from '../components/Toast.tsx';
@@ -91,6 +91,7 @@ function Metric({
   series: number[];
   warning?: boolean;
 }) {
+  const fill = useId();
   const max = Math.max(1, ...series);
   const points = series
     .map((v, i) =>
@@ -98,7 +99,7 @@ function Metric({
     )
     .join(' ');
   return (
-    <div className={card}>
+    <div className={card + ' system-metric'}>
       <div className="text-xs text-ink-2">{name}</div>
       <strong className={'mt-2 block text-xl tabular-nums ' + (warning ? 'text-warn' : 'text-ink')}>
         {value}
@@ -109,6 +110,13 @@ function Metric({
         viewBox="0 0 177 36"
         preserveAspectRatio="none"
       >
+        <defs>
+          <linearGradient id={fill} x2="0" y2="1">
+            <stop stopColor="currentColor" stopOpacity=".2" />
+            <stop offset="1" stopColor="currentColor" stopOpacity=".025" />
+          </linearGradient>
+        </defs>
+        {series.length > 1 && <polygon points={'0,34 ' + points + ' 175,34'} fill={'url(#' + fill + ')'} />}
         <path d="M0 34H177" stroke="currentColor" opacity=".17" />
         <polyline
           points={points}

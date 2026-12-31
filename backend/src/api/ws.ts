@@ -29,11 +29,37 @@ export class WsHub {
 
   constructor(server: http.Server, authToken?: string) {
     const expectedToken = (authToken ?? '').trim();
-    this.wss = new WebSocketServer({ server, path: '/ws' });
+    this.wss = new WebSocketServer({ server, path: '/ws', maxPayload: 8192 });
     this.wss.on('connection', (ws, req) => {
       ws.on('error', () => {
         // Prevent unhandled error crashes on abrupt client disconnects
       });
+      const reject = () => {
+        ws.close(4401, 'Unauthorized');
+        const killTimer = setTimeout(() => {
+          if (ws.readyState !== WebSocket.CLOSED) ws.terminate();
+        }, 1000);
+        killTimer.unref();
+      };
+      const accept = () => {
+        if (ws.readyState !== WebSocket.OPEN) return;
+        this.authenticatedClients.add(ws);
+        ws.on('close', () => this.authenticatedClients.delete(ws));
+        ws.send(JSON.stringify({ type: 'hello', timestamp: new Date().toISOString() }));
+      };
+      // Browsers cannot set an Authorization header on WebSocket handshakes.
+      // Gate all broadcasts until the first frame, keeping the credential out of URLs.
+      if (expectedToken && ws.protocol === 'sms-lab.auth.v1') {
+        const timer = setTimeout(reject, 5000);
+        timer.unref();
+        ws.once('close', () => clearTimeout(timer));
+        ws.once('message', (data, binary) => {
+          clearTimeout(timer);
+          if (binary || !safeTokenEqual(data.toString(), expectedToken)) return reject();
+          accept();
+        });
+        return;
+      }
       if (expectedToken) {
         let provided = '';
         try {
@@ -50,24 +76,9 @@ export class WsHub {
             provided = req.headers['x-sms-lab-token'].trim();
           }
         }
-        if (!provided || !safeTokenEqual(provided, expectedToken)) {
-          ws.close(4401, 'Unauthorized');
-          const killTimer = setTimeout(() => {
-            if (ws.readyState !== WebSocket.CLOSED) ws.terminate();
-          }, 1000);
-          killTimer.unref();
-          return;
-        }
+        if (!provided || !safeTokenEqual(provided, expectedToken)) return reject();
       }
-      this.authenticatedClients.add(ws);
-      ws.on('close', () => {
-        this.authenticatedClients.delete(ws);
-      });
-      try {
-        ws.send(JSON.stringify({ type: 'hello', timestamp: new Date().toISOString() }));
-      } catch {
-        // ignore closed socket
-      }
+      accept();
     });
   }
 

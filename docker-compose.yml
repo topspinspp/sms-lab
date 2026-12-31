@@ -21,6 +21,7 @@ services:
     environment:
       NODE_ENV: production
       PORT: "3100"
+      SMS_LAB_AUTH_TOKEN: "${SMS_LAB_AUTH_TOKEN:?Set the management token before starting Compose}"
       SMS_LAB_MOCK_HOST: "0.0.0.0"
       SMS_LAB_DB_PATH: "/app/backend/data/sms-lab.db"
       # Optional: run stub-only mode or isolate protocol stubs onto dedicated worker threads

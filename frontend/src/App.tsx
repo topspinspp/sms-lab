@@ -20,6 +20,8 @@ import {
   type NavTab,
   type ThemePreference,
 } from './components/Layout.tsx';
+import { LabMark, SignalArt } from './components/LabMark';
+import { ArrowRight, KeyRound, Activity, Cpu, RadioTower, Send, TriangleAlert } from 'lucide-react';
 import { ConfirmProvider } from './components/ConfirmAction.tsx';
 import { WorkspaceDrafts } from './components/WorkspaceDrafts.tsx';
 import { ToastProvider, useToast } from './components/Toast.tsx';
@@ -354,7 +356,8 @@ function Workspace() {
         }
       } catch {
         if (!cancelled) {
-          setAuthState('unlocked');
+          setAuthState('locked');
+          setAuthError('无法核实访问权限，请检查服务连接后重试');
         }
       }
     };
@@ -378,7 +381,7 @@ function Workspace() {
         setAuthState(st.restricted?'member':'unlocked');
       } else {
         setStoredAuthToken('');
-        setAuthError('口令无效，请核对服务端 SMS_LAB_AUTH_TOKEN 配置');
+        setAuthError('口令无效，请核对管理口令或项目成员口令');
       }
     } catch {
       setStoredAuthToken('');
@@ -410,14 +413,11 @@ function Workspace() {
     const connectWs = () => {
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const token = getStoredAuthToken();
-      const qs = token ? `?token=${encodeURIComponent(token)}` : '';
-      ws = new WebSocket(`${proto}//${window.location.host}/ws${qs}`);
-      ws.onopen = () => {
-        setWsConnected(true);
-        if (hasConnectedOnce) {
-          void refreshStatic();
-        }
-        hasConnectedOnce = true;
+      const url = `${proto}//${window.location.host}/ws`;
+      const socket = token ? new WebSocket(url, 'sms-lab.auth.v1') : new WebSocket(url);
+      ws = socket;
+      socket.onopen = () => {
+        if (token && !disposed) socket.send(token);
       };
       ws.onclose = (evt) => {
         setWsConnected(false);
@@ -433,6 +433,12 @@ function Workspace() {
       ws.onmessage = (evt) => {
         try {
           const msg = JSON.parse(evt.data);
+          if (msg.type === 'hello') {
+            setWsConnected(true);
+            if (hasConnectedOnce) void refreshStatic();
+            hasConnectedOnce = true;
+            return;
+          }
           if (msg.type === 'metrics_tick') {
             const snap = msg.payload as MetricsSnapshot;
             if (activeRunIdRef.current && snap.runId !== activeRunIdRef.current) {
@@ -566,9 +572,17 @@ function Workspace() {
         isLoadRunning={activeRun !== null}
       >
         {activeTab==='studio'&&authState==='unlocked'&&<Studio route={route} onRefresh={()=>void refreshStatic()}/>}
-        {activeTab === 'dashboard' && <nav aria-label="监控视图" className="workspace-switch mb-3">
-{[['','运行概览'],['channels','通道监控'],['failures','失败分析'],['performance','系统性能'],['push','推送监控']].map(([id,name])=><button key={id} aria-pressed={(route.split('/')[1]||'')===id} onClick={()=>{window.location.hash='dashboard'+(id?'/'+id:'')}}>{name}</button>)}
-      </nav>}
+        {activeTab === 'dashboard' && <nav aria-label="监控视图" className="workspace-switch monitor-tabs">
+          {([
+            ['', '运行概览', Activity], ['channels', '通道监控', RadioTower],
+            ['failures', '失败分析', TriangleAlert], ['performance', '系统性能', Cpu], ['push', '推送监控', Send],
+          ] as const).map(([id, name, Icon]) => (
+            <button key={id} aria-pressed={(route.split('/')[1] || '') === id}
+              onClick={() => { window.location.hash = 'dashboard' + (id ? '/' + id : ''); }}>
+              <Icon size={16} />{name}
+            </button>
+          ))}
+        </nav>}
       {activeTab==='dashboard' && ['#dashboard/performance','#dashboard/push'].includes(route) && <PerformancePage key={route} pushOnly={route.endsWith('/push')} started={activeRun?.startedAt}/>}
       {activeTab === 'dashboard' && !['#dashboard/performance','#dashboard/push'].includes(route) && (
         <DashboardPage view={route.split('/')[1]||'overview'}
@@ -712,20 +726,32 @@ function Workspace() {
       </ConfirmProvider>
 
       {authLocked && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-xs">
+        <div className="lab-entry">
+          <div className="entry-card">
+            <div className="entry-visual">
+              <div className="lab-wordmark"><LabMark/><span>SMS-Lab</span></div>
+              <div className="entry-intro">
+                <h1>短信协议压测平台</h1>
+                <p>流量编排 · 通道监控 · 测试交付</p>
+              </div>
+              <SignalArt/>
+              <span className="entry-caption">SMS-LAB　 /　 ANT EDITION</span>
+            </div>
           <form
             onSubmit={handleUnlockSubmit}
-            className="w-full max-w-sm space-y-4 rounded-[10px] border border-line bg-panel p-6 shadow-2xl"
+            className="entry-form"
           >
             <div>
-              <h2 className="text-base font-semibold text-ink">SMS-Lab · Ant Edition 访问口令验证</h2>
+              <KeyRound size={23} className="entry-key"/><h2>访问口令验证</h2>
               <p className="mt-1 text-xs text-ink-3">
-                当前服务端已启用访问保护（SMS_LAB_AUTH_TOKEN），请输入口令解锁工作台
+                请输入管理口令或项目成员口令解锁工作台
               </p>
             </div>
             <div>
               <input
                 type="password"
+                aria-label="访问口令"
+                autoComplete="current-password"
                 autoFocus
                 value={authInput}
                 onChange={(e) => setAuthInput(e.target.value)}
@@ -738,9 +764,10 @@ function Workspace() {
               type="submit"
               className="h-9 w-full rounded-[6px] bg-brand text-sm font-semibold text-white transition-colors hover:bg-brand-hover"
             >
-              验证并进入
+              验证并进入 <ArrowRight size={17}/>
             </button>
           </form>
+          </div>
         </div>
       )}
     </>

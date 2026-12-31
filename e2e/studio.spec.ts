@@ -24,8 +24,13 @@ test('交付工作台 · 实测任务、预览与两种交付文件', async ({ p
   await page.goto('/#studio?run=' + id);
   const ui = page.locator('.studio');
   await ui.getByLabel('最低提交成功率').fill('95');
+  await expect(ui.getByLabel('最低端到端成功率')).toBeVisible();
   await ui.getByRole('button', { name: '生成预览' }).click();
   await expect(ui.getByText('约定项达标', { exact: true })).toBeVisible();
+  await expect(ui.getByText('数据完整性', { exact: true })).toBeVisible();
+  await ui.getByRole('button', { name: '4 业务漏斗与补记对照' }).click();
+  await expect(ui.getByText('业务漏斗 · 各阶段占提交号码人次的比例')).toBeVisible();
+  await expect(ui.getByText('运行快照与导出汇总')).toBeVisible();
   for (const [name, suffix] of [
     ['Word', '.docx'],
     ['PDF', '.pdf'],
@@ -34,6 +39,10 @@ test('交付工作台 · 实测任务、预览与两种交付文件', async ({ p
     await ui.getByRole('button', { name: '下载 ' + name }).click();
     expect((await download).suggestedFilename()).toContain(suffix);
   }
+  await ui.getByLabel('最低端到端成功率').fill('99');
+  await expect(ui.getByText('下载 PDF')).toHaveCount(0);
+  await ui.getByRole('button', { name: '生成预览' }).click();
+  await expect(ui.getByText('>= 99%')).toBeVisible();
   await ui.getByLabel('文档版本').fill('R2');
   await expect(ui.getByText('下载 PDF')).toHaveCount(0);
   for (const width of [1440, 768, 375]) {

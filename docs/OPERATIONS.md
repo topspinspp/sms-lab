@@ -1,10 +1,22 @@
-# SMS-Lab 运维手册 (`v1.14.0`)
+# SMS-Lab 运维手册 (`v1.15.0`)
 
 本文档面向平台管理员与测试运维人员，涵盖 SMS-Lab 的多核并发架构与有界资源模型（含 **发压/挡板双侧 Worker 线程隔离**、`DelayWheel` 时间轮与客户端抓包抽样）、Prometheus `/metrics` 监控与日常巡检、SQLite 数据库备份/迁移/容灾恢复、30,000+ PDU/s 高并发调优、安全基线、三大运营商协议错误码及故障排查 SOP。
 
 ---
 
-## v1.14.0 交付工作台值守
+## 登录与报告故障排查
+
+| 现象 | 排查和恢复 | 通过标准 |
+| --- | --- | --- |
+| 出现访问口令验证 | 核对网址、端口、进程及其启动环境。确认变量或口令文件的来源与读取权限。请勿打印口令或把变量名当作口令。失效时按变更流程轮换，重启后重新登录 | 管理员可读取受控详情，项目成员仅能查看授权任务 |
+| 探针正常，页面显示断开 | 匿名健康探针不能证明鉴权成功。先查 REST 的 401 和代理的授权头，再查 `/ws` 升级与连接后的认证。确认代理未将管理路径转发到短信回调端口 | 登录后显示在线，采样持续更新 |
+| 刷新后仍是旧界面 | 先保存草稿。检查入口 HTML 缓存与静态资源文件名，核对服务版本。确认新旧资源切换完成后再强制刷新 | 桌面可见「测试交付」，窄屏从当前页名展开 |
+| 回收率满分但业务有缺口 | 记录任务 ID 和出具时间。对照提交号码人次、返回标识、去重回执及最终送达，先核查超时或拒绝是否真实受理 | 未返回标识的提交单独列出，未确认受理前不批量补发 |
+| 补记后结果变动或导出返回 409 | 复核回执轨迹、覆盖策略、结束快照和当前任务汇总。回到预览，重新核验后导出。旧定稿从历史定稿下载，修订版提高文档版本 | 同次导出的 Word 与 PDF 编号、判定和单位数相同，重复回执不增加费用 |
+
+切换班次时移交任务编号、报告编号、修订原因与签署文件的校验值。报告模板及数值口径见[交付说明](DELIVERY-1.14.md)。样稿用于复核格式，不能充当生产容量基线。
+
+## v1.15.0 交付工作台值守
 
 开班时检查「计划编排」等待和执行中的任务、剩余循环、目标地址与失败策略。交班记录任务 ID、起止时间、已发送数量、最近一次定稿编号和待确认回执。计划有独立通道、复测或重试时，按各次执行累计实际发送量。
 
@@ -55,11 +67,11 @@
 - 系统性能页按本机浏览器阈值判断持续超限。线程负载差与队列占用按百分比查看，磁盘按剩余 GiB 下限判断。切页或关闭浏览器会中断告警计算。长期值守应保留外部采集。
 - 通知中心显示本次会话最近 50 条分类提示及最近 30 条操作审计摘要。依时间和动作排查 `receipts.batch`、`push.control`、`push.retry`，避免在交接材料中写入明文号码、密码和完整报文。
 
-## v1.14.0 界面巡检
+## v1.15.0 界面巡检
 
 | 现象 | 排查与处置 |
 |---|---|
-| 仍只有七个主入口，或无法打开回执中心 | 核对健康探针版本、实际程序目录和反向代理目标。保存编辑内容后刷新入口 HTML，核查 /assets/ 下 JS 和 CSS 均返回 200。回执中心地址为 `/#receipts` |
+| 九个入口不全，或无法打开测试交付 | 核对健康探针版本、实际程序目录和反向代理目标。保存编辑内容后刷新入口 HTML，核查 /assets/ 下 JS 和 CSS 均返回 200。回执中心地址为 `/#receipts` |
 | 挡板页只看到图表 | 默认打开「实时监控」。端口与推送参数在「挡板实例」，上行模拟和 MT/MO 记录在「短信收发」。规则、鉴权、告警、留存均有单独入口 |
 | 回执明细或报文为空 | 先重置筛选。回执中心按协议和通道核对，未匹配分类会清除所属任务。检查接收端是否在线。抓包页检查暂停、抽样和高速模式。不要用清空缓存代替重置筛选 |
 | 通道或历史任务找不到 | 清除本机分组、日期、模式和协议等筛选。按任务 ID 在服务端查询，每页 50 条。检查历史保留上限及清理记录 |
@@ -171,7 +183,7 @@ curl -sf http://127.0.0.1:3100/api/health
 ```json
 {
   "ok": true,
-  "version": "1.14.0",
+  "version": "1.15.0",
   "mode": "full",
   "timestamp": "2026-12-01T10:00:00.000Z",
   "runningLoadTest": false,
@@ -393,9 +405,9 @@ node scripts/verify-release.mjs
 
 也可在依赖和浏览器已安装后执行 `npm run release`。Windows 需要 tar，Linux 需要 tar 和 unzip。只在构建机的 release 目录生成包，同版本暂存目录会重建，勿作为运行数据目录。校验程序在系统临时目录分别解压 ZIP 和 TAR.GZ，校验 SHA-256、版本、文档、认证、静态资源及挡板后关闭临时服务。默认使用挡板端口偏移 29000，可用 `RELEASE_TEST_OFFSET` 调整。
 
-本版有 148 个后端用例和 64 个 Chromium 用例。浏览器回归使用内存库、管理端口 3310 和偏移 19000 的挡板。失败时查看 `test-results` 和 `playwright-report`。可通过 `npx playwright test e2e/responsive.spec.ts` 单独检查九种窗口。开发测试中注入 Worker 异常会产生预期错误日志，以对应断言和最终退出码为准。
+本版有 165 个后端用例和 83 个 Chromium 用例。浏览器回归使用内存库、管理端口 3310 和偏移 19000 的挡板。失败时查看 `test-results` 和 `playwright-report`。可通过 `npx playwright test e2e/responsive.spec.ts` 单独检查九种窗口。开发测试中注入 Worker 异常会产生预期错误日志，以对应断言和最终退出码为准。
 
 ### 7.2 GitHub Actions 工作流
 
-- [`.github/workflows/ci.yml`](https://github.com/topspinspp/sms-lab/blob/v1.14.0/.github/workflows/ci.yml)：监听 `main`/`master` 与 PR，串行验证 `npm run build` + `npm test` + `npm run test:e2e`，并行验证 `Dockerfile` 构建；E2E 失败时自动归档 `playwright-report/`。
-- [`.github/workflows/release.yml`](https://github.com/topspinspp/sms-lab/blob/v1.14.0/.github/workflows/release.yml)：监听 `v*` Git Tag，在全部单测、E2E 与 `SHA256SUMS.txt` 校验通过后自动上传 Release 压缩包。
+- [`.github/workflows/ci.yml`](https://github.com/topspinspp/sms-lab/blob/v1.15.0/.github/workflows/ci.yml)：监听 `main`/`master` 与 PR，串行验证 `npm run build` + `npm test` + `npm run test:e2e`，并行验证 `Dockerfile` 构建；E2E 失败时自动归档 `playwright-report/`。
+- [`.github/workflows/release.yml`](https://github.com/topspinspp/sms-lab/blob/v1.15.0/.github/workflows/release.yml)：监听 `v*` Git Tag，在全部单测、E2E 与 `SHA256SUMS.txt` 校验通过后自动上传 Release 压缩包。

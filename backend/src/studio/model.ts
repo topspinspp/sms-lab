@@ -8,6 +8,8 @@ import type {
   TestRunRecord,
   LatencyStats,
 } from '@sms-lab/shared';
+import { outcomes, businessFunnel } from '@sms-lab/shared';
+import { rankedErrors } from './outcomes.js';
 import type { Review } from './review.js';
 
 const label = (n: number) =>
@@ -36,6 +38,7 @@ export const options = z.object({
   minReceipt: z.number().min(0).max(100).optional(),
   minTps: z.number().positive().optional(),
   minDelivery: z.number().min(0).max(100).optional(),
+  minEndToEnd: z.number().min(0).max(100).optional(),
   minMo: z.number().min(0).max(100).optional(),
   baseline: z.string().optional(),
 });
@@ -59,15 +62,14 @@ const page = (section: string, title: string, intro: string, ...blocks: ReportBl
   intro,
   blocks,
 });
-const metrics = (s: MetricsSnapshot) => {
-  const tracked = s.totalReturnedSmsIds,
-    unique = s.totalReportsUnique;
+const metrics = (s: MetricsSnapshot, result: ReturnType<typeof outcomes>) => {
   return [
     pct(s.totalPduSuccess, s.totalPduSent),
-    s.submitLatency.count === 0 || !s.totalPduSuccess ? undefined : s.submitLatency.p99,
-    tracked && unique != null ? pct(unique, tracked) : undefined,
+    !s.submitLatency?.count || !s.totalPduSuccess ? undefined : s.submitLatency.p99,
+    result.recovery,
     div(s.totalPduSent * 1000, s.elapsedMs),
-    pct(s.totalReportsDelivered, s.totalReportsDelivered + s.totalReportsFailed),
+    result.delivery,
+    result.end,
   ];
 };
 export function dossier(
@@ -85,19 +87,47 @@ export function dossier(
     c = run.config,
     s = run.summary;
   if (!s || !run.finishedAt) throw Error('请选择有最终统计的已结束任务');
-  const [rate, p99, recovery, tps] = metrics(s);
+  const flow = outcomes(s, !!c.enableReportTracking);
+  const measured = metrics(s, flow);
+  const [rate, p99, , tps] = measured;
+  const last = snapshots.at(-1);
+  const complete =
+    last && last.elapsedMs != null && last.elapsedMs === s.elapsedMs && last.totalPduSent === s.totalPduSent;
+  const f = (n?: number) => fmt(n);
+  const fraction = (n?: number, d?: number) => f(n) + ' / ' + f(d);
+  const observed = (n?: number) => (flow.received ? f(n) : '无数据');
+  const gaps = [
+    !complete && '结束快照',
+    !resources && '服务器资源',
+    !network && '网络分段',
+    !s.reportLatency?.count && '回执时延',
+    !batch && '专项上行',
+    !audit.total && '外部清单',
+    s.totalSubmittedPhones == null && '提交号码人次',
+    s.totalReturnedSmsIds == null && '返回标识数',
+    (!flow.received || s.totalReportsUnique == null) && '去重回执',
+  ].filter(Boolean);
   const sla = c.sla?.enabled ? c.sla : undefined;
-  const values = [...metrics(s), batch ? pct(batch.received, batch.count) : undefined],
+  const values = [...measured, batch ? pct(batch.received, batch.count) : undefined],
     goals = [
       o.minRate ?? sla?.minSuccessRatePct,
       o.maxP99 ?? sla?.maxP99LatencyMs,
       o.minReceipt,
       o.minTps,
       o.minDelivery,
+      o.minEndToEnd,
       o.minMo,
     ];
-  const units = ['%', ' ms', '%', ' PDU/s', '%', '%'],
-    names = ['提交成功率', '提交 P99', '回执回收率', '全程平均提交', '回执送达率', '专项上行接收率'];
+  const units = ['%', ' ms', '%', ' PDU/s', '%', '%', '%'],
+    names = [
+      '提交成功率',
+      '提交 P99',
+      '回执回收率',
+      '全程平均提交',
+      '回执送达率',
+      '端到端成功率',
+      '专项上行接收率',
+    ];
   const checks = values.map((v, i) => {
     const g = goals[i];
     return [
@@ -114,7 +144,7 @@ export function dossier(
       ? '未完成验收'
       : failed.length || s.sla?.breached || audit.differences
         ? '存在偏差'
-        : unknown || s.pendingReports || audit.missing
+        : unknown || flow.mismatch || s.pendingReports || audit.missing
           ? '待核验'
           : goals.some((g) => g != null)
             ? '约定项达标'
@@ -128,7 +158,13 @@ export function dossier(
     createHash('sha256')
       .update(
         JSON.stringify([
+          'delivery-v2',
           run.id,
+          run.status,
+          run.config,
+          run.finishedAt,
+          last,
+          batch,
           s,
           snapshots.map((t) => [t.elapsedMs, t.pduTps, t.reportTps]),
           o,
@@ -137,6 +173,7 @@ export function dossier(
           network,
           mo,
           baseline?.id,
+          baseline?.config,
           baseline?.summary,
         ]),
       )
@@ -144,6 +181,7 @@ export function dossier(
       .slice(0, 12)
       .toUpperCase();
   const warn = [
+    ...(flow.mismatch ? ['回执与提交计数不一致，相关比率待核验'] : []),
     ...failed.map((r) => r[0] + ' ' + r[2] + '，目标 ' + r[1]),
     ...(s.sla?.breached ? ['运行期触发 SLA'] : []),
     ...(s.pendingReports ? [fmt(s.pendingReports) + ' 条回执待定'] : []),
@@ -168,10 +206,19 @@ export function dossier(
         cells: [
           ['提交总量 · PDU', fmt(s.totalPduSent)],
           ['提交成功率', fmt(rate, '%', 2)],
-          ['提交 P99', fmt(p99, ' ms', 1)],
-          ['回执回收率', fmt(recovery, '%', 2)],
+          ['回执回收率', fmt(flow.recovery, '%', 2)],
+          ['端到端成功率', fmt(flow.end, '%', 2)],
         ],
       },
+      note(
+        '结果解读',
+        '端到端按最终送达 / 提交号码人次计算（' +
+          fraction(flow.received ? s.totalReportsDelivered : undefined, s.totalSubmittedPhones) +
+          '）。回收率只按去重回执 / 返回标识计算（' +
+          fraction(flow.received ? s.totalReportsUnique : undefined, s.totalReturnedSmsIds) +
+          '），不覆盖未返回标识的提交。' +
+          (s.lateReports ? '含迟到补记 ' + f(s.lateReports) + ' 条。' : ''),
+      ),
       table('验收矩阵', [30, 25, 26, 19], ['验收项', '目标', '实测', '判定'], ...checks),
       note(
         '范围与目标',
@@ -183,8 +230,10 @@ export function dossier(
           (s.sla?.enabled ? (s.sla.breached ? '曾触发。' : '未触发。') : '未启用。'),
       ),
       note(
-        '报告索引',
-        '02  测试条件     /     03  性能曲线     /     04  回执与业务核验     /     05  风险与复测',
+        '数据完整性',
+        gaps.length
+          ? '未取得' + gaps.join('、') + '。缺失项不能按零值判定，详见第 03 至 05 节。'
+          : '已取得结束快照、回执时延、资源、网络、上行和核对清单。各项覆盖范围见第 03 至 05 节。',
       ),
     ),
     page(
@@ -199,19 +248,19 @@ export function dossier(
         ['任务标识', source],
         ['协议与通道', (protocols || '未记录') + ' · ' + c.channelIds.length + ' 个通道'],
         ['任务状态 / 统计时长', run.status + ' / ' + fmt(s.elapsedMs / 1000, ' 秒', 2)],
-        ['执行 / 负载模式', (c.executionMode || 'standard') + ' / ' + c.loadMode],
+        ['执行 / 负载模式', (c.executionMode || 'standard') + ' / ' + (c.loadMode || '未记录')],
         [
           '配置负载',
           c.loadMode === 'step'
-            ? c.stepStartQps +
+            ? f(c.stepStartQps) +
               ' 至 ' +
-              c.stepMaxQps +
+              f(c.stepMaxQps) +
               '，每 ' +
-              c.stepIntervalSec +
+              f(c.stepIntervalSec) +
               ' 秒增加 ' +
-              c.stepIncrementQps
+              f(c.stepIncrementQps)
             : c.loadMode === 'burst'
-              ? c.burstBaseQps + ' / ' + c.burstPeakQps + '，周期 ' + c.burstCycleSec + ' 秒'
+              ? f(c.burstBaseQps) + ' / ' + f(c.burstPeakQps) + '，周期 ' + f(c.burstCycleSec) + ' 秒'
               : c.loadMode === 'stages'
                 ? (c.stages?.length || 0) + ' 段自定义曲线'
                 : fmt(c.targetQps) + ' ' + (c.rateLimitUnit || 'logical') + '/s',
@@ -220,12 +269,12 @@ export function dossier(
           '并发 / 窗口 / 每批号码',
           (c.useChannelConnections ? '按通道' : fmt(c.connectionsPerChannel)) +
             ' / ' +
-            c.windowSize +
+            f(c.windowSize) +
             ' / ' +
             (c.batchPhonesPerSubmit || 1),
         ],
-        ['编码 / 场景数', c.encodingMode + ' / ' + c.scenarios.length],
-        ['回执跟踪', c.enableReportTracking ? '已开启，排空超时 ' + c.drainTimeoutSec + ' 秒' : '未开启'],
+        ['编码 / 场景数', (c.encodingMode || '未记录') + ' / ' + f(c.scenarios?.length)],
+        ['回执跟踪', c.enableReportTracking ? '已开启，排空超时 ' + f(c.drainTimeoutSec) + ' 秒' : '未开启'],
       ),
       note('环境与版本', (o.version || '版本未提供') + '  /  ' + (o.environment || '环境未提供')),
       note('测试链路', o.topology || '未提供拓扑。不能据此区分网关、网络或运营商环节的责任。'),
@@ -237,9 +286,7 @@ export function dossier(
   ];
   const latency = (name: string, l?: LatencyStats): string[] => [
     name,
-    ...(['avg', 'p50', 'p95', 'p99', 'max'] as const).map((k) =>
-      fmt(l && l.count !== 0 ? l[k] : undefined, '', 2),
-    ),
+    ...(['avg', 'p50', 'p95', 'p99', 'max'] as const).map((k) => fmt(l?.count ? l[k] : undefined, '', 2)),
   ];
   const series = (key: 'pduTps' | 'reportTps') => snapshots.map((v) => v[key]);
   const step = Math.max(1, Math.ceil(snapshots.length / 32)),
@@ -265,13 +312,14 @@ export function dossier(
         fmt(snapshots.length) +
         ' 个时点。',
       points.length
-        ? { kind: 'chart', title: '提交与回执趋势', points, unit: '秒' }
+        ? { kind: 'chart', title: '运行期提交与回执趋势', points, unit: '秒' }
         : note('趋势缺失', '该任务未保留时序快照。'),
       note(
         '读图说明',
         '横轴为相对任务开始的秒数，纵轴为每秒速率。每 ' +
           step +
-          ' 个连续快照为一组，展示组内平均值，末组按实际样本计算。峰值取自任务汇总。',
+          ' 个快照取均值，末组按实际样本计算。峰值取自任务汇总。' +
+          (s.lateReports ? '迟到补记不回填曲线或时延，请对照第 04 节。' : ''),
       ),
       table(
         '时延分布  /  ms',
@@ -286,8 +334,56 @@ export function dossier(
     ),
   );
 
-  const f = (n?: number) => fmt(n);
+  const change = (name: string, before?: number, after?: number) => {
+    const delta = before != null && after != null ? after - before : undefined;
+    return [name, f(before), f(after), (delta != null && delta > 0 ? '+' : '') + f(delta)];
+  };
+  const prior = last && (c.enableReportTracking || last.totalReportsReceived) ? last : undefined;
+  const late =
+    s.lateReports ??
+    (complete && prior?.totalReportsUnique != null && prior.totalReportsUnique === s.totalReportsUnique
+      ? 0
+      : undefined);
   pages.push(
+    page(
+      'OUTCOMES',
+      '业务漏斗与补记对照',
+      '按号码人次计算，批量请求逐个号码计入，长短信按实际提交分段计入。同一回执重复推送不增加送达数或计费单位。',
+      businessFunnel(s, flow),
+      note(
+        '分母与边界',
+        flow.mismatch
+          ? '各阶段计数不一致，已隐藏异常比例。请核对原始提交和回执。'
+          : !flow.received
+            ? '未开启回执跟踪且无回执证据，不能判断最终送达。'
+            : '回执送达率仅统计已有最终状态的回执。未确认送达的号码人次包括未返回标识、待回执和最终失败，不能全部认定为发送失败。',
+      ),
+      table(
+        '运行快照与导出汇总',
+        [28, 25, 23, 24],
+        ['指标', complete ? '结束快照' : '末次采样', '导出汇总', '变化量'],
+        change('去重回执', prior?.totalReportsUnique, flow.received ? s.totalReportsUnique : undefined),
+        change('最终送达', prior?.totalReportsDelivered, flow.received ? s.totalReportsDelivered : undefined),
+        change('最终失败', prior?.totalReportsFailed, flow.received ? s.totalReportsFailed : undefined),
+        change('待回执', prior?.pendingReports, flow.received ? s.pendingReports : undefined),
+        change('重复推送', prior?.totalReportsDuplicate, flow.received ? s.totalReportsDuplicate : undefined),
+        change('计费单位', prior?.totalBilledCost, flow.received ? s.totalBilledCost : undefined),
+      ),
+      note(
+        '补记与修正',
+        (last
+          ? '末次采样位于任务开始后 ' + fmt(last.elapsedMs / 1000, ' 秒', 3) + '。'
+          : '无快照，无法还原运行期计数。') +
+          (last && !complete ? '末次采样未覆盖结束时点，变化量含运行期增量。' : '') +
+          '迟到补记 ' +
+          observed(late) +
+          '，状态修正 ' +
+          observed(s.totalReportCorrections) +
+          '。' +
+          (s.lastReceiptAt ? '最近回执时间 ' + stamp(s.lastReceiptAt) + '。' : '') +
+          '补记和状态覆盖按最终结果汇总，不能据此还原回执时延。',
+      ),
+    ),
     page(
       'INTEGRITY',
       '回执与业务核验',
@@ -298,21 +394,25 @@ export function dossier(
         ['指标', '数量', '指标', '数量'],
         ['提交成功', f(s.totalPduSuccess), '提交失败', f(s.totalPduFailed)],
         ['提交超时', f(s.totalSubmitTimeout), '返回标识', f(s.totalReturnedSmsIds)],
-        ['回执总量', f(s.totalReportsReceived), '唯一回执', f(s.totalReportsUnique)],
-        ['最终送达', f(s.totalReportsDelivered), '最终失败', f(s.totalReportsFailed)],
-        ['重复', f(s.totalReportsDuplicate), '待回执', f(s.pendingReports)],
-        ['状态冲突', f(s.totalReportConflicts), '状态修正', f(s.totalReportCorrections)],
-        ['迟到补记', f(s.lateReports), '计费单位', f(s.totalBilledCost)],
+        ['回执总量', observed(s.totalReportsReceived), '唯一回执', observed(s.totalReportsUnique)],
+        ['最终送达', observed(s.totalReportsDelivered), '最终失败', observed(s.totalReportsFailed)],
+        ['重复', observed(s.totalReportsDuplicate), '待回执', observed(s.pendingReports)],
+        ['状态冲突', observed(s.totalReportConflicts), '状态修正', observed(s.totalReportCorrections)],
+        ['迟到补记', observed(late), '计费单位', observed(s.totalBilledCost)],
       ),
-      table(
-        '外部清单核对',
-        [28, 22, 28, 22],
-        ['证据', '数量', '结果', '数量'],
-        ['导入业务键', f(audit.total), '匹配回执键', f(audit.matched)],
-        ['缺少本地记录', f(audit.missing), '存在差异', f(audit.differences)],
-        ['预期状态已核', f(audit.status), '路由已核', f(audit.route)],
-        ['内容已核', f(audit.content), '计费已核', f(audit.billing)],
-      ),
+      ...(!audit.total
+        ? []
+        : [
+            table(
+              '外部清单核对',
+              [28, 22, 28, 22],
+              ['证据', '数量', '结果', '数量'],
+              ['导入业务键', f(audit.total), '匹配回执键', f(audit.matched)],
+              ['缺少本地记录', f(audit.missing), '存在差异', f(audit.differences)],
+              ['预期状态已核', f(audit.status), '路由已核', f(audit.route)],
+              ['内容已核', f(audit.content), '计费已核', f(audit.billing)],
+            ),
+          ]),
       note(
         '证据边界',
         audit.total
@@ -323,9 +423,39 @@ export function dossier(
           : '未导入外部核对清单，零条差异不代表计费、内容、路由或状态转换正确。计费单位不等于金额。',
       ),
       note('上行专项', mo || '未关联专项上行样本，不对上行送达作判定。'),
+      ...(!audit.total
+        ? [
+            table(
+              '历史样本覆盖',
+              [25, 25, 50],
+              ['证据', '覆盖情况', '可支持的分析'],
+              [
+                '运行快照',
+                f(snapshots.length) + ' 个时点',
+                complete ? '可对照结束时点和导出汇总' : '缺少结束时点，不能推算补记前计数',
+              ],
+              [
+                '回执时延',
+                f(s.reportLatency?.count),
+                s.reportLatency?.count ? '仅限可关联的运行期样本' : '无时延样本，不能判断回收速度',
+              ],
+              [
+                '服务器资源',
+                resources ? '已采集' : '无数据',
+                resources ? '按上报窗口核对资源峰值' : '无法定位 CPU、内存或磁盘瓶颈',
+              ],
+              [
+                '网络分段',
+                network ? '已采集' : '无数据',
+                network ? '按阶段样本排查请求耗时' : '无法拆分网络与服务器处理耗时',
+              ],
+            ),
+          ]
+        : []),
     ),
   );
   const base = baseline?.summary;
+  const baseMetrics = base && metrics(base, outcomes(base, !!baseline?.config.enableReportTracking));
   const comparable =
     baseline &&
     [
@@ -346,26 +476,33 @@ export function dossier(
     ].every(
       (k) => JSON.stringify(c[k as keyof typeof c]) === JSON.stringify(baseline.config[k as keyof typeof c]),
     );
-  const errors = Object.entries(s.errorCodes || {})
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 4)
-    .map(([k, n]) => (/^[A-Z0-9_:-]{1,18}$/.test(k) && !/[0-9]{8}/.test(k) ? k : '其他') + ' × ' + n);
+  const errors = rankedErrors(s.errorCodes || {});
   pages.push(
     page(
       'FOLLOW-UP',
       '风险与复测建议',
       errors.length
-        ? '主要错误代码（按次数排序）  ' + errors.join('，')
+        ? '提交失败与回执失败分开统计。提交超时包含在提交失败内，重复推送不重复计算失败。'
         : '任务摘要未记录错误代码。协议返回成功仅代表请求被接受，业务结果需结合最终回执核对。',
-      base
+      ...(errors.length
+        ? [
+            table(
+              '主要错误代码 · 按次数排序',
+              [37, 15, 48],
+              ['协议与代码', '次数', '含义与核查方向'],
+              ...errors,
+            ),
+          ]
+        : []),
+      baseMetrics
         ? table(
             '基线比较 · ' +
               stamp(baseline?.startedAt) +
               (comparable ? ' / 核心配置一致' : ' / 配置差异，仅供参考'),
             [25, 25, 25, 25],
             ['指标', '基线', '本次', '变化量'],
-            ...values.slice(0, 5).map((v, i) => {
-              const prev = metrics(base)[i];
+            ...values.slice(0, 6).map((v, i) => {
+              const prev = baseMetrics[i];
               return [
                 names[i],
                 fmt(prev, units[i], 2),
@@ -385,9 +522,11 @@ export function dossier(
       note(
         '建议动作',
         [
-          s.totalPduFailed || s.totalSubmitTimeout
-            ? '按失败码拆分超时与业务拒绝，核对连接池和限流日志。'
-            : '',
+          errors.some(([key]) => key.endsWith('NET_ERR'))
+            ? '核对网关受理清单和连接日志，避免重复补发。复测时同步采集网络分段与服务器资源。'
+            : s.totalPduFailed || s.totalSubmitTimeout
+              ? '按失败码拆分超时与业务拒绝，核对连接池和限流日志。'
+              : '',
           s.pendingReports || s.totalReportsFailed
             ? '逐条追踪待回执及失败样本，核对状态转换规则与重推时间。'
             : '',
@@ -403,7 +542,7 @@ export function dossier(
       note('评审意见', o.notes || '请复核测试边界、外部清单覆盖范围和验收阈值后签署。'),
       note(
         '数据追溯',
-        'SMS Lab 1.14.0   /   ' +
+        'SMS Lab 1.15.0   /   ' +
           id +
           '   /   ' +
           date +
@@ -424,7 +563,7 @@ export function dossier(
       page(
         'APPENDIX',
         '通道明细',
-        '通道按原始快照顺序匿名编号。下表的回执为通道运行时计数，迟到补记及覆盖修正以第 04 节任务汇总为准。',
+        '通道按原始快照顺序匿名编号。下表为导出时通道统计，迟到补记及覆盖修正以第 05 节任务汇总为准。',
         table(
           '分通道统计',
           [12, 24, 16, 16, 16, 16],
@@ -447,15 +586,12 @@ export function dossier(
                 [32, 68],
                 ['项目', '定义或结果'],
                 ['提交成功率', '成功应答 PDU 数 / 提交 PDU 数'],
+                ['端到端成功率', '最终送达数 / 提交号码人次，含未获成功应答的提交'],
                 ['回执回收率', '唯一回执数 / 返回消息标识数'],
-                [
-                  '回执送达率',
-                  fmt(pct(s.totalReportsDelivered, s.totalReportsDelivered + s.totalReportsFailed), '%', 3) +
-                    '，按已有最终状态的记录计算',
-                ],
+                ['回执送达率', fmt(flow.delivery, '%', 3) + '，按已有最终状态的记录计算'],
                 [
                   '业务清单覆盖',
-                  fmt(pct(audit.matched, audit.local), '%', 2) +
+                  fmt(audit.total ? pct(audit.matched, audit.local) : undefined, '%', 2) +
                     '，本地业务键 ' +
                     f(audit.local) +
                     ' 个，未列入清单 ' +

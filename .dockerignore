@@ -4,6 +4,7 @@ shared/dist/
 backend/dist/
 frontend/dist/
 backend/data/
+**/admin.token
 release/
 data/
 *.db

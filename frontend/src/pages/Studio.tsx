@@ -8,6 +8,8 @@ import {
   type WireProfile,
 } from '@sms-lab/shared';
 import { request, getStoredAuthToken, setStoredAuthToken } from '../api/client';
+import { BookOpenCheck, FileText, FileBarChart2, FolderClock, RefreshCw, Download } from 'lucide-react';
+import { SignalArt } from '../components/LabMark';
 import './studio.css';
 type Row = Record<string, string>;
 type Channel = {
@@ -70,11 +72,7 @@ function Grid({ rows, heads }: { rows: (string | number)[][]; heads?: string[] }
     <div className="st-scroll">
       <table>
         <thead>
-          <tr>
-            {(heads || rows[0])?.map((s, i) => (
-              <th key={i}>{s}</th>
-            ))}
-          </tr>
+          <tr>{(heads || rows[0])?.map((s, i) => <th key={i}>{s}</th>)}</tr>
         </thead>
         <tbody>
           {rows.slice(heads ? 0 : 1).map((row, j) => (
@@ -140,6 +138,33 @@ function Block({ b }: { b: ReportBlock }) {
           <div key={k}>
             {k}
             <b>{v}</b>
+          </div>
+        ))}
+      </div>
+    );
+  if (b.kind === 'funnel')
+    return (
+      <div>
+        <h4>{b.title}</h4>
+        {b.stages.map(({ name, count, share, ratio }, i) => (
+          <div key={name} className="my-3">
+            <div className="flex flex-wrap justify-between gap-1">
+              <span>{name}</span>
+              <b>
+                {count}　{share}
+              </b>
+            </div>
+            {ratio != null && (
+              <div className="mt-1 h-2 bg-slate-200" aria-hidden="true">
+                <div
+                  style={{
+                    width: ratio * 100 + '%',
+                    height: '100%',
+                    background: i === b.stages.length - 1 ? '#007e75' : '#125ea5',
+                  }}
+                />
+              </div>
+            )}
           </div>
         ))}
       </div>
@@ -246,6 +271,12 @@ export function Studio({
   const [archives, archiveList] = useState<Row[]>([]);
   const [doc, preview] = useState<Dossier>(),
     [index, turn] = useState(0);
+  const reportArea = React.useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (doc && reportArea.current && reportArea.current.getBoundingClientRect().top < 64) {
+      reportArea.current.scrollIntoView({ block: 'start' });
+    }
+  }, [doc]);
   const [review, show] = useState<Check>(),
     [filter, query] = useState(''),
     [offset, page] = useState(0),
@@ -347,7 +378,9 @@ export function Studio({
         .filter(([, v]) => v.trim())
         .map(([k, v]) => [
           k,
-          ['minRate', 'maxP99', 'minReceipt', 'minTps', 'minDelivery', 'minMo'].includes(k) ? Number(v) : v,
+          ['minRate', 'maxP99', 'minReceipt', 'minTps', 'minDelivery', 'minEndToEnd', 'minMo'].includes(k)
+            ? Number(v)
+            : v,
         ]),
     ),
   });
@@ -371,6 +404,9 @@ export function Studio({
   };
   const button = (label: string, fn: () => Promise<unknown>, msg = '操作完成', disabled = false) => (
     <button disabled={busy || disabled} onClick={() => void act(fn, msg)}>
+      {label === '查看历史定稿' && <FolderClock size={16} />}
+      {label === '刷新' && <RefreshCw size={15} />}
+      {(label === '下载 Word' || label === '下载 PDF') && <Download size={15} />}
       {label}
     </button>
   );
@@ -383,7 +419,7 @@ export function Studio({
     );
   return (
     <section className="studio">
-      <div className="st-row">
+      <div className="st-row st-heading">
         <h2>测试交付</h2>
         {restricted && (
           <button
@@ -414,7 +450,7 @@ export function Studio({
         </select>
         {button('刷新', load, '已刷新')}
       </div>
-      <nav className="st-row">
+      <nav className="st-row" aria-label="交付功能">
         {tabs.map((n, i) =>
           admin || i === 0 || (i === 1 && state.role === 'analyst') ? (
             <button
@@ -450,7 +486,16 @@ export function Studio({
             {!runs.length && <option>请先执行压测</option>}
             {runs.map((r) => (
               <option key={r.id} value={r.id}>
-                {new Date(r.started_at).toLocaleString()} · {r.name} · {r.status}
+                {new Date(r.started_at).toLocaleString()} · {r.name} ·{' '}
+                {(
+                  {
+                    completed: '已完成',
+                    running: '运行中',
+                    draining: '等待回执',
+                    stopped: '已停止',
+                    failed: '异常结束',
+                  } as Record<string, string>
+                )[r.status] || r.status}
               </option>
             ))}
           </select>
@@ -470,8 +515,11 @@ export function Studio({
       )}
       {tab === 0 && (
         <div className="st-split">
-          <article>
-            <h3>报告信息</h3>
+          <article className="st-editor">
+            <h3>
+              <FileText size={19} />
+              报告信息
+            </h3>
             <Fields
               value={form}
               on={(v) => {
@@ -496,6 +544,7 @@ export function Studio({
                 minReceipt: '最低回执回收率 %',
                 minTps: '最低平均 PDU/s',
                 minDelivery: '最低回执送达率 %',
+                minEndToEnd: '最低端到端成功率 %',
                 minMo: '最低专项上行接收率 %',
               }}
               choices={{
@@ -509,31 +558,38 @@ export function Studio({
               }}
               big={['environment', 'topology', 'scope', 'notes']}
             />
+            <p>端到端成功率按最终送达数除以提交号码人次计算。回执回收率仅统计已返回标识的部分。</p>
             <p>
               未填的提交成功率与 P99 沿用已启用的任务 SLA。其他空项仅供观察。请勿填写号码、正文或访问凭据。
             </p>
-            {button(
-              '生成预览',
-              async () => {
-                preview(await post<Dossier>('preview', payload()));
-                turn(0);
-              },
-              '请复核后导出',
-              !run,
-            )}
           </article>
-          <article className="st-preview">
-            {admin &&
-              button(
-                '查看历史定稿',
+          <article className="st-preview" ref={reportArea}>
+            <div className="st-row st-preview-heading">
+              <h3>
+                <BookOpenCheck size={19} />
+                {doc ? '报告预览' : '客户交付件'}
+              </h3>
+              {admin &&
+                button(
+                  '查看历史定稿',
+                  async () => {
+                    const rows = await post<Row[]>('archives', { run: run?.id });
+                    archiveList(rows);
+                    if (!rows.length) throw Error('该任务还没有定稿');
+                  },
+                  '已读取历史定稿',
+                  !run,
+                )}
+              {button(
+                '生成预览',
                 async () => {
-                  const rows = await post<Row[]>('archives', { run: run?.id });
-                  archiveList(rows);
-                  if (!rows.length) throw Error('该任务还没有定稿');
+                  preview(await post<Dossier>('preview', payload()));
+                  turn(0);
                 },
-                '已读取历史定稿',
+                '请复核后导出',
                 !run,
               )}
+            </div>
             {archives.map((a) => (
               <div key={a.id} className="st-row">
                 {a.created} · {a.revision} · {a.id}
@@ -543,26 +599,38 @@ export function Studio({
             ))}
             {!doc ? (
               <>
-                <h3>客户交付件</h3>
+                <div className="document-face">
+                  <SignalArt />
+                  <span>
+                    <FileBarChart2 size={17} /> 短信平台性能测试报告
+                  </span>
+                  <strong>{form.project.trim() || '未填写项目名称'}</strong>
+                  <span>
+                    {form.client || '未填写交付对象'}　·　{form.revision || '待定版本'}　·　
+                    {form.classification}
+                  </span>
+                </div>
                 <p>预览后可下载可编辑的 Word 和嵌入中文字体的 PDF。迟到回执或补记改变结论时请重新预览。</p>
-                <ol>
+                <ol className="st-index">
                   {[
                     '验收摘要与指标判定',
                     '测试环境和执行参数',
                     '吞吐趋势及分位时延',
+                    '业务漏斗与补记对照',
                     '状态、上行、计费核验',
                     '基线比较与复测建议',
                     '分通道统计',
                   ].map((n, i) => (
                     <li key={i}>
-                      0{i + 1}　{n}
+                      <span>0{i + 1}</span>
+                      {n}
                     </li>
                   ))}
                 </ol>
               </>
             ) : (
               <>
-                <div className="st-row">
+                <div className="st-row st-exports">
                   <h3>{doc.verdict}</h3>
                   {button('下载 Word', () => exportFile('docx'), '已生成 Word')}
                   {button('下载 PDF', () => exportFile('pdf'), '已生成 PDF')}
@@ -583,7 +651,7 @@ export function Studio({
                 <p>
                   {doc.project} · {doc.client} · {doc.revision} · {doc.classification} · {doc.id}
                 </p>
-                <div className="st-row">
+                <div className="st-row st-chapters">
                   {doc.pages.map((p, i) => (
                     <button key={i} aria-pressed={index === i} onClick={() => turn(i)}>
                       {i + 1} {p.title}
@@ -1104,7 +1172,10 @@ export function Studio({
             <h3>项目成员</h3>
             <p>按通道授权，任务的所有通道都在项目内才可访问。成员仅可用交付工作台。采集口令仅能上报资源。</p>
             {!state.secured ? (
-              <p>请先启用服务端 SMS_LAB_AUTH_TOKEN 后再创建成员。</p>
+              <p>
+                当前为本机免口令模式。多人使用前请配置 SMS_LAB_AUTH_TOKEN
+                或管理口令文件并重启，再为成员分配权限。
+              </p>
             ) : (
               <>
                 <Fields

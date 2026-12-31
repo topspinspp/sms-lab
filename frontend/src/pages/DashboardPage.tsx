@@ -9,7 +9,7 @@ import type {
   StubTelemetrySnapshot,
   TestRunRecord,
 } from '@sms-lab/shared';
-import { ArrowRight, History, Play, ShieldAlert, ShieldCheck, Square, Zap } from 'lucide-react';
+import { CircleCheckBig, MailCheck, Radio, Timer, Send, ArrowRight, History, Play, ShieldAlert, ShieldCheck, Square, Zap } from 'lucide-react';
 import {
   Area,
   CartesianGrid,
@@ -359,7 +359,7 @@ export function DashboardPage({view,
   const totalErrors = errorEntries.reduce((acc, [, v]) => acc + v, 0);
 
   return (
-    <div className="space-y-6">
+    <div className="dashboard-flow space-y-6">
       {/* Concurrent Multi-Run Switcher Bar */}
       {activeRuns.length > 1 && (
         <div className="flex flex-wrap items-center gap-2 rounded-[10px] border border-line bg-panel px-4 py-2.5 text-xs shadow-panel">
@@ -386,6 +386,93 @@ export function DashboardPage({view,
       )}
 
 {view==='overview' && <>
+      <section aria-label="关键压测指标" className="metric-grid">
+        <div className="metric-box"><CircleCheckBig className="metric-icon" aria-hidden="true"/>
+          <div className="flex items-center justify-between text-xs">
+            <span className="text-ink-3">提交成功率</span>
+            <span className="font-medium text-ok tabular-nums">
+              响应 {s?.respTps ?? 0}/s
+            </span>
+          </div>
+          <div className="mt-1.5 text-2xl font-bold tracking-tight text-ok tabular-nums">
+            {s && s.totalPduSent > 0 ? `${s.submitSuccessRate}%` : '—'}
+          </div>
+          <div className="mt-2.5 flex items-center justify-between text-xs text-ink-2 tabular-nums">
+            <span>成功 {(s?.totalPduSuccess ?? 0).toLocaleString()}</span>
+            <span>失败 {(s?.totalPduFailed ?? 0).toLocaleString()}</span>
+            <span>超时 {s?.totalSubmitTimeout ?? 0}</span>
+          </div>
+        </div>
+
+        <div className="metric-box"><Timer className="metric-icon" aria-hidden="true"/>
+          <div className="flex items-center justify-between text-xs">
+            <span className="text-ink-3">响应延迟 P95</span>
+            <span className="font-medium text-warn tabular-nums">
+              P99 {s?.submitLatency.p99 ?? 0}ms
+            </span>
+          </div>
+          <div className="mt-1.5 flex items-baseline gap-1.5 tabular-nums">
+            <span className="text-2xl font-bold tracking-tight text-ink">
+              {s?.totalPduSent ? s.submitLatency.p95 : '—'}
+            </span>
+            <span className="text-xs text-ink-3">ms</span>
+          </div>
+          <div className="mt-2.5 flex items-center justify-between text-xs text-ink-2 tabular-nums">
+            <span>P50 {s?.submitLatency.p50 ?? 0}ms</span>
+            <span>均值 {s?.submitLatency.avg ?? 0}ms</span>
+            <span>峰值 {s?.submitLatency.max ?? 0}ms</span>
+          </div>
+        </div>
+
+        <div className="metric-box"><MailCheck className="metric-icon" aria-hidden="true"/>
+          <div className="flex items-center justify-between text-xs">
+            <span className="text-ink-3">状态回执送达率</span>
+            <span className="font-medium text-ink-2 tabular-nums">
+              回执 {s?.reportTps ?? 0}/s
+            </span>
+          </div>
+          <div className="mt-1.5 text-2xl font-bold tracking-tight text-brand tabular-nums">
+            {s && s.totalReportsReceived > 0 ? `${s.reportDeliveryRate}%` : '—'}
+          </div>
+          <div className="mt-2.5 flex items-center justify-between text-xs text-ink-2 tabular-nums">
+            <span>已收 {(s?.totalReportsReceived ?? 0).toLocaleString()}</span>
+            <span>送达 {(s?.totalReportsDelivered ?? 0).toLocaleString()}</span>
+            <span>均耗 {s?.reportLatency.avg ?? 0}ms</span>
+          </div>
+        </div>
+
+        <div className="metric-box"><Send className="metric-icon" aria-hidden="true"/>
+          <div className="flex items-center justify-between text-xs">
+            <span className="text-ink-3">
+              {hasBatchedSms ? '累计下发短信 / 请求' : '累计发送总量'}
+            </span>
+            <span className="font-medium text-ink-2 tabular-nums">
+              在途 {s?.pendingReports ?? 0}
+            </span>
+          </div>
+          <div className="mt-1.5 flex items-baseline gap-1.5 tabular-nums">
+            <span className="text-2xl font-bold tracking-tight text-ink">
+              {(hasBatchedSms
+                ? (s?.totalSmsCount ?? s?.totalPduSent ?? 0)
+                : (s?.totalPduSent ?? 0)
+              ).toLocaleString()}
+            </span>
+            <span className="text-xs text-ink-3">{hasBatchedSms ? '条' : 'PDU'}</span>
+          </div>
+          <div className="mt-2.5 flex items-center justify-between text-xs text-ink-2 tabular-nums">
+            <span>
+              {hasBatchedSms
+                ? `请求 ${(s?.totalPduSent ?? 0).toLocaleString()} 次`
+                : `逻辑 ${(s?.totalLogicalSent ?? 0).toLocaleString()} 条`}
+            </span>
+            <span>
+              目标 {s?.targetQps ?? 0} {rateUnitLabel}
+            </span>
+          </div>
+        </div>
+      </section>
+
+
       <section className="scope-surface overflow-hidden rounded-[12px] border border-scope-line bg-scope text-scope-ink">
         {/* Oscilloscope Header Bar */}
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-scope-line bg-scope-bar px-5 py-3">
@@ -514,11 +601,12 @@ export function DashboardPage({view,
           <div className="min-w-0 p-4">
             {chartData.length === 0 ? (
               <div className="scope-standby flex min-h-44 h-full flex-col items-center justify-center rounded-[8px] border border-dashed border-scope-line bg-scope-canvas px-6 text-center">
+                <span className="standby-glyph" aria-hidden="true"><Radio size={30} strokeWidth={1.6}/></span>
                 <p className="text-sm font-semibold text-scope-ink">
                   {activeRun ? '正在等待首个采样点' : '尚无实时采样波形'}
                 </p>
                 <p className="mt-1.5 max-w-sm text-xs leading-relaxed text-scope-ink-3">
-                  {activeRun ? '采样开始后将显示发送、响应和回执速率。' : '可启动「一键 10 秒体验压测」观察实时曲线，或前往「压测编排」自定义施压策略。'}
+                  {activeRun ? '采样开始后将显示发送、响应和回执速率。' : '启动压测后，这里会显示实时吞吐量和响应延迟。'}
                 </p>
                 <div className="mt-4 flex flex-wrap items-center justify-center gap-5 text-xs text-scope-ink-3">
                   <span className="flex items-center gap-1.5">
@@ -690,7 +778,7 @@ export function DashboardPage({view,
           </div>
 
           {/* Right Rate Control Bay */}
-          <div className="flex flex-col justify-between border-t border-scope-line bg-scope-bar p-5 lg:border-t-0 lg:border-l">
+          <div className="scope-controls flex flex-col justify-between border-t border-scope-line bg-scope-bar p-5 lg:border-t-0 lg:border-l">
             <div className="space-y-4">
               <div>
                 <div className="text-xs text-scope-ink-3">
@@ -753,7 +841,7 @@ export function DashboardPage({view,
               ) : (
                 <div className="space-y-1.5 border-t border-scope-line pt-3.5 text-xs leading-relaxed text-scope-ink-3">
                   <p>支持恒定、阶梯、脉冲、多阶段与总量施压。</p>
-                  <p>覆盖 CMPP、SGIP、SMGP、SMPP 与 HTTP V3。</p>
+                  <p>协议覆盖 CMPP / SGIP / SMGP / SMPP / HTTP。</p>
                 </div>
               )}
             </div>
@@ -792,95 +880,8 @@ export function DashboardPage({view,
         </div>
       </section>
 
-      {/* Hairline Ledger Strip */}
-      <section className="grid grid-cols-1 gap-px overflow-hidden rounded-[12px] border border-line bg-line shadow-panel sm:grid-cols-2 lg:grid-cols-4">
-        <div className="flex flex-col justify-between bg-panel p-4.5">
-          <div className="flex items-center justify-between text-xs">
-            <span className="text-ink-3">Submit 提交成功率</span>
-            <span className="font-medium text-ok tabular-nums">
-              Resp {s?.respTps ?? 0}/s
-            </span>
-          </div>
-          <div className="mt-1.5 text-2xl font-bold tracking-tight text-ok tabular-nums">
-            {s && s.totalPduSent > 0 ? `${s.submitSuccessRate}%` : '—'}
-          </div>
-          <div className="mt-2.5 flex items-center justify-between text-xs text-ink-2 tabular-nums">
-            <span>成功 {(s?.totalPduSuccess ?? 0).toLocaleString()}</span>
-            <span>失败 {(s?.totalPduFailed ?? 0).toLocaleString()}</span>
-            <span>超时 {s?.totalSubmitTimeout ?? 0}</span>
-          </div>
-        </div>
-
-        <div className="flex flex-col justify-between bg-panel p-4.5">
-          <div className="flex items-center justify-between text-xs">
-            <span className="text-ink-3">Submit 响应延迟 (P95)</span>
-            <span className="font-medium text-warn tabular-nums">
-              P99 {s?.submitLatency.p99 ?? 0}ms
-            </span>
-          </div>
-          <div className="mt-1.5 flex items-baseline gap-1.5 tabular-nums">
-            <span className="text-2xl font-bold tracking-tight text-ink">
-              {s?.totalPduSent ? s.submitLatency.p95 : '—'}
-            </span>
-            <span className="text-xs text-ink-3">ms</span>
-          </div>
-          <div className="mt-2.5 flex items-center justify-between text-xs text-ink-2 tabular-nums">
-            <span>P50 {s?.submitLatency.p50 ?? 0}ms</span>
-            <span>均值 {s?.submitLatency.avg ?? 0}ms</span>
-            <span>峰值 {s?.submitLatency.max ?? 0}ms</span>
-          </div>
-        </div>
-
-        <div className="flex flex-col justify-between bg-panel p-4.5">
-          <div className="flex items-center justify-between text-xs">
-            <span className="text-ink-3">状态回执送达率</span>
-            <span className="font-medium text-ink-2 tabular-nums">
-              回执 {s?.reportTps ?? 0}/s
-            </span>
-          </div>
-          <div className="mt-1.5 text-2xl font-bold tracking-tight text-brand tabular-nums">
-            {s && s.totalReportsReceived > 0 ? `${s.reportDeliveryRate}%` : '—'}
-          </div>
-          <div className="mt-2.5 flex items-center justify-between text-xs text-ink-2 tabular-nums">
-            <span>已收 {(s?.totalReportsReceived ?? 0).toLocaleString()}</span>
-            <span>DELIVRD {(s?.totalReportsDelivered ?? 0).toLocaleString()}</span>
-            <span>均耗 {s?.reportLatency.avg ?? 0}ms</span>
-          </div>
-        </div>
-
-        <div className="flex flex-col justify-between bg-panel p-4.5">
-          <div className="flex items-center justify-between text-xs">
-            <span className="text-ink-3">
-              {hasBatchedSms ? '累计下发短信 / 请求' : '累计发送总量'}
-            </span>
-            <span className="font-medium text-ink-2 tabular-nums">
-              在途 {s?.pendingReports ?? 0}
-            </span>
-          </div>
-          <div className="mt-1.5 flex items-baseline gap-1.5 tabular-nums">
-            <span className="text-2xl font-bold tracking-tight text-ink">
-              {(hasBatchedSms
-                ? (s?.totalSmsCount ?? s?.totalPduSent ?? 0)
-                : (s?.totalPduSent ?? 0)
-              ).toLocaleString()}
-            </span>
-            <span className="text-xs text-ink-3">{hasBatchedSms ? '条' : 'PDU'}</span>
-          </div>
-          <div className="mt-2.5 flex items-center justify-between text-xs text-ink-2 tabular-nums">
-            <span>
-              {hasBatchedSms
-                ? `请求 ${(s?.totalPduSent ?? 0).toLocaleString()} 次`
-                : `逻辑 ${(s?.totalLogicalSent ?? 0).toLocaleString()} 条`}
-            </span>
-            <span>
-              目标 {s?.targetQps ?? 0} {rateUnitLabel}
-            </span>
-          </div>
-        </div>
-      </section>
-
-{s && <nav className="work-card flex flex-wrap gap-2" aria-label="业务漏斗">
-{([['已提交 PDU',s.totalPduSent,'reports'],['提交成功',s.totalPduSuccess,'reports'],['提交失败',s.totalPduFailed,'dashboard/failures'],['返回 ID',s.totalReturnedSmsIds,'reports'],['待回执',s.pendingReports,'receipts'],['唯一回执',s.totalReportsUnique,'receipts'],['送达',s.totalReportsDelivered,'receipts'],['失败回执',s.totalReportsFailed,'dashboard/failures'],['重复',s.totalReportsDuplicate,'receipts']] as const).map(([label,count,path])=><a key={label} className="work-action grow" href={'#'+path+(s.runId&&!path.includes('/')?'?run='+encodeURIComponent(s.runId):'')}>{label} <strong>{count?.toLocaleString()??'—'}</strong></a>)}
+{s && <nav className="work-card delivery-flow" aria-label="业务漏斗">
+{([['已提交 PDU',s.totalPduSent,'reports'],['提交成功',s.totalPduSuccess,'reports'],['提交失败',s.totalPduFailed,'dashboard/failures'],['返回 ID',s.totalReturnedSmsIds,'reports'],['待回执',s.pendingReports,'receipts'],['唯一回执',s.totalReportsUnique,'receipts'],['送达',s.totalReportsDelivered,'receipts'],['失败回执',s.totalReportsFailed,'dashboard/failures'],['重复',s.totalReportsDuplicate,'receipts']] as const).map(([label,count,path])=><a key={label} className="work-action grow" href={'#'+path+(s.runId&&!path.includes('/')?'?run='+encodeURIComponent(s.runId):'')}><span>{label}</span><strong>{count?.toLocaleString()??'—'}</strong></a>)}
 </nav>}</>}
 {view!=='channels'&&
       (s || activeRun || windowedSeries.length > 0) && <PerformanceAnalysisPanel

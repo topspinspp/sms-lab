@@ -1,4 +1,6 @@
-# SMS-Lab · Ant Edition · 运营商与新短信平台协议压测及挡板平台 (`v1.14.0`)
+# SMS-Lab · Ant Edition · 运营商与新短信平台协议压测及挡板平台 (`v1.15.0`)
+
+**v1.15.0**　九个页面共用顶部导航。监控大盘先展示四项指标，测试交付提供实时封面预览。Word 和 PDF 补充端到端成功率、业务漏斗、结束快照与补记对照。请先阅读[升级与回滚](docs/UPGRADE.md)和[本版实测记录](docs/ACCEPTANCE-1.15.md)。
 
 **v1.11.0 至 v1.14.0**　从「测试交付」进入业务核验、自动编排、专项与数据、监测告警、配置版本及项目权限。已结束任务支持生成 Word 和 PDF、保存定稿及按原内容重出。详见[客户报告与工作台手册](docs/DELIVERY-1.14.md)。
 
@@ -46,7 +48,7 @@
     - 全站监控框、波形示波器、协议字段解码树与 Hex 视图全面适配 **8 套主题风格**（**浅色工作台 / 暖纸柔光 / 高对比投影 / 深邃暗蓝 / 曜石纯黑 OLED / NOC 终端青绿 / 琥珀示波器 / 深空极光紫** + 跟随系统），支持 **主强调色独立解耦切换** 与 **测试/联调/生产环境警示顶栏**。
     - 抓包环形缓冲（O(1) 循环队列，上限 500 帧）支持 **全链路关键词检索**（手机号 / MsgID / Sequence / 通道名 / 字段值 / Hex）、**按压测通道多选过滤 + 一键同步当前压测通道**、`↑/↓` 键盘切帧，以及 `JSON` / `TXT` 证据导出。
    - 暴露标准 `GET /metrics` Prometheus 指标端点（含 6 项 `sms_lab_stub_*` 挡板遥测指标，零 DB 扫描且支持 `SMS_LAB_AUTH_TOKEN` 保护 / `SMS_LAB_METRICS_PUBLIC=1` 放行）、双历史报告并排对比（支持 `1m / 5m / 15m / 30m / 1h / 全部` 历史波形回放）及 `JSON` / `CSV`（防公式注入 + UTF-8 BOM）/ 离线 `HTML`（XSS 转义 + 内嵌 SVG 曲线与 SLA 失败样本）安全鉴权 Blob 报告导出。
-   - **可选管理台口令保护与操作审计**：支持通过 `SMS_LAB_AUTH_TOKEN` 为全量 REST API、`/metrics` 与 WebSocket `/ws` 开启访问口令保护（Web 端三态门控自动弹出解锁浮窗，杜绝启动 401 风暴与 URL `?token=` 泄漏）；新增 `audit_logs` 持久化表与 `GET /api/audit-logs`，记录 `bind-host` 切换、通道启停/删除、规则变更等高危运维操作（默认取直连 Socket IP，可设 `SMS_LAB_TRUST_PROXY=1` 信任反向代理头）；SQLite 启用 `busy_timeout = 5000`，支持 `SMS_LAB_MAX_RUNS`（默认 200）事务化安全淘汰与非阻塞 `wal_checkpoint(PASSIVE)`。
+   - **管理台访问控制与操作审计**（无口令仅监听本机，局域网部署请先设置管理口令或受限文件，见 [部署手册](docs/DEPLOYMENT.md)）：支持通过 `SMS_LAB_AUTH_TOKEN` 为全量 REST API、`/metrics` 与 WebSocket `/ws` 开启访问口令保护（Web 端三态门控展示访问口令登录页，杜绝启动 401 风暴与 URL `?token=` 泄漏）；新增 `audit_logs` 持久化表与 `GET /api/audit-logs`，记录 `bind-host` 切换、通道启停/删除、规则变更等高危运维操作（默认取直连 Socket IP，可设 `SMS_LAB_TRUST_PROXY=1` 信任反向代理头）；SQLite 启用 `busy_timeout = 5000`，支持 `SMS_LAB_MAX_RUNS`（默认 200）事务化安全淘汰与非阻塞 `wal_checkpoint(PASSIVE)`。
    - 持久化基于 Node.js 原生 `node:sqlite`（WAL 模式），支持旧表结构无损自动迁移、`SIGINT`/`SIGTERM` 优雅停机及启动时宕机残留任务自动恢复。
 
 ---
@@ -78,7 +80,7 @@ npm start
 # 或仅启动纯运营商挡板模式（如需回退单进程模式可加 --no-stub-workers）
 SMS_LAB_MODE=stub npm start
 
-# 6. 一键校验构建、测试并封版生成离线发布包 (release/sms-lab-ant-edition-v1.14.0.tar.gz & .zip)
+# 6. 一键校验构建、测试并封版生成离线发布包 (release/sms-lab-ant-edition-v1.15.0.tar.gz & .zip)
 npm run release
 
 # 或开发模式（同时启动后端热重载与 Vite 前端 dev server http://localhost:5173）
@@ -96,14 +98,14 @@ docker compose up -d --build
 ## 文档导航
 
 - [用户操作手册 (docs/USER_MANUAL.md)](docs/USER_MANUAL.md) — 控制台使用、通道空闲常驻连接与 MO 直收、全场景长短信/Emoji/生僻字与合规验收、运营商挡板工作台与三网 1 小时监控、SLA 压测编排、客户端抓包/抽样及全量 API/WS 速查
-- 图文操作手册 [PDF](docs/SMS-Lab-v1.14.0-用户使用操作手册.pdf) 和 [Word](docs/SMS-Lab-v1.14.0-用户使用操作手册.docx)，共 40 页，含 42 张新版界面截图。回执中心和挡板子页入口见[操作说明](docs/USER_MANUAL.md#1-平台界面与主题总览)。
-- 客户报告样稿 [Word](docs/samples/SMS-Lab-Techown-Sample.docx) 和 [PDF](docs/samples/SMS-Lab-Techown-Sample.pdf)，含实测验收矩阵、时延、回执、上行、对账和签署页。详见[验证记录](docs/ACCEPTANCE-1.14.md)。
+- 图文操作手册 [PDF](docs/SMS-Lab-v1.15.0-用户使用操作手册.pdf) 和 [Word](docs/SMS-Lab-v1.15.0-用户使用操作手册.docx)，共 43 页，含 45 张新版界面截图。回执中心和挡板子页入口见[操作说明](docs/USER_MANUAL.md#1-平台界面与主题总览)。
+- 客户报告样稿 [Word](docs/samples/SMS-Lab-Techown-Sample.docx) 和 [PDF](docs/samples/SMS-Lab-Techown-Sample.pdf)，含实测验收矩阵、时延、回执、上行、对账和签署页。详见[验证记录](docs/ACCEPTANCE-1.15.md)。
 - [部署文档 (docs/DEPLOYMENT.md)](docs/DEPLOYMENT.md) — 离线发布包部署（含 SSH 断开保活守护脚本与一键 `systemd` 服务安装）、Windows/Linux/Nginx/Docker/RHEL 7/8/9 部署与 30,000+ PDU 调优指南
 - [升级指南 (docs/UPGRADE.md)](docs/UPGRADE.md) — 从 v1.10.0 升级、早期版本迁移、停机备份与回滚。
 - [运维文档 (docs/OPERATIONS.md)](docs/OPERATIONS.md) — 有界内存模型、通道常驻连接池、1 小时环形缓冲、多核 Worker 发压/挡板隔离架构、可选口令鉴权与审计日志、Prometheus `/metrics` 告警、SQLite 热备份与自动清理、3 万级 PDU 调优及三大运营商错误码 SOP
 - [版本发布说明 (RELEASE_NOTES.md)](RELEASE_NOTES.md) — 本版行为变化、运行要求、交付物与校验方法。
 - [缺陷修复与验收记录](docs/BUGS.md) — 交付报告、权限、核验与历次问题复测。
-- [更新日志 (CHANGELOG.md)](CHANGELOG.md) — `v1.14.0` 至 `v1.0.0` 完整变更记录
+- [更新日志 (CHANGELOG.md)](CHANGELOG.md) — `v1.15.0` 至 `v1.0.0` 完整变更记录
 
 ---
 
@@ -111,5 +113,5 @@ docker compose up -d --build
 
 仓库已配置 GitHub Actions 工作流：
 
-- **持续集成 ([`.github/workflows/ci.yml`](https://github.com/topspinspp/sms-lab/blob/v1.14.0/.github/workflows/ci.yml))**：在推送 `main`/`master` 或提交 PR 时，自动执行 `npm run build`、`npm test`、Playwright 端到端冒烟回归（`npm run test:e2e`）及 `docker build` 镜像构建校验；失败时自动上传 `playwright-report/` 诊断报告。
-- **自动发版 ([`.github/workflows/release.yml`](https://github.com/topspinspp/sms-lab/blob/v1.14.0/.github/workflows/release.yml))**：推送 `v*` 标签（如 `v1.1.0`）时，在全量测试与 E2E 通过后自动打包生成 `.tar.gz`、`.zip`、`SHA256SUMS.txt` 并发布 GitHub Release。
+- **持续集成 ([`.github/workflows/ci.yml`](https://github.com/topspinspp/sms-lab/blob/v1.15.0/.github/workflows/ci.yml))**：在推送 `main`/`master` 或提交 PR 时，自动执行 `npm run build`、`npm test`、Playwright 端到端冒烟回归（`npm run test:e2e`）及 `docker build` 镜像构建校验；失败时自动上传 `playwright-report/` 诊断报告。
+- **自动发版 ([`.github/workflows/release.yml`](https://github.com/topspinspp/sms-lab/blob/v1.15.0/.github/workflows/release.yml))**：推送 `v*` 标签（如 `v1.1.0`）时，在全量测试与 E2E 通过后自动打包生成 `.tar.gz`、`.zip`、`SHA256SUMS.txt` 并发布 GitHub Release。

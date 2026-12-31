@@ -1,3 +1,4 @@
+import { outcomes } from '@sms-lab/shared';
 import type { LatencyBucket, MetricsSnapshot, TestRunRecord } from '@sms-lab/shared';
 
 export interface RunDetailExport {
@@ -46,6 +47,7 @@ export function exportRunAsCsv(detail: RunDetailExport): string {
 
   if (run.summary) {
     const s = run.summary;
+    const rates = outcomes(s, !!run.config.enableReportTracking);
     const elapsedSec = Math.max(0.001, (s.elapsedMs || 0) / 1000);
     const avgPduTps = s.avgPduTps ?? Number((s.totalPduSent / elapsedSec).toFixed(1));
     const peakPduTps =
@@ -57,7 +59,7 @@ export function exportRunAsCsv(detail: RunDetailExport): string {
     const failRate = Number((100 - s.submitSuccessRate).toFixed(2));
     lines.push('');
     lines.push(
-      '总逻辑短信,总PDU/HTTP提交,折合短信总条数,提交成功,提交失败,提交超时,提交成功率(%),提交失败率(%),平均请求TPS,峰值请求TPS,平均折合短信TPS,峰值折合短信TPS,回执接收,回执送达,回执失败,回执送达率(%),Submit_Min(ms),Submit_Avg(ms),Submit_P50(ms),Submit_P75(ms),Submit_P90(ms),Submit_P95(ms),Submit_P99(ms),Submit_Max(ms),Submit_StdDev(ms),回执平均耗时(ms),回执P95(ms),回执P99(ms),唯一回执,重复推送,待回收,迟到补记,最后补记或重推时间,状态冲突,状态修正,计费条数'
+      '总逻辑短信,总PDU/HTTP提交,折合短信总条数,提交成功,提交失败,提交超时,提交成功率(%),提交失败率(%),平均请求TPS,峰值请求TPS,平均折合短信TPS,峰值折合短信TPS,回执接收,回执送达,回执失败,回执送达率(%),Submit_Min(ms),Submit_Avg(ms),Submit_P50(ms),Submit_P75(ms),Submit_P90(ms),Submit_P95(ms),Submit_P99(ms),Submit_Max(ms),Submit_StdDev(ms),回执平均耗时(ms),回执P95(ms),回执P99(ms),唯一回执,重复推送,待回收,迟到补记,最后补记或重推时间,状态冲突,状态修正,计费条数,提交号码人次,返回标识数,回执回收率(%),端到端成功率(%)'
     );
     lines.push(
       [
@@ -76,7 +78,7 @@ export function exportRunAsCsv(detail: RunDetailExport): string {
         s.totalReportsReceived,
         s.totalReportsDelivered,
         s.totalReportsFailed,
-        s.reportDeliveryRate,
+        rates.delivery?.toFixed(3) ?? '',
         s.submitLatency.min,
         s.submitLatency.avg,
         s.submitLatency.p50,
@@ -95,6 +97,7 @@ export function exportRunAsCsv(detail: RunDetailExport): string {
         s.lateReports ?? 0,
         s.lastReceiptAt ?? '',
         s.totalReportConflicts ?? 0, s.totalReportCorrections ?? 0, s.totalBilledCost ?? 0,
+        s.totalSubmittedPhones ?? '', s.totalReturnedSmsIds ?? '', rates.recovery?.toFixed(3) ?? '', rates.end?.toFixed(3) ?? '',
       ]
         .map(escapeCsv)
         .join(',')
@@ -291,6 +294,8 @@ function buildLatencyBucketsHtml(title: string, buckets?: LatencyBucket[]): stri
 }
 
 export function exportRunAsHtml(detail: RunDetailExport): string {
+  const rates = detail.run.summary && outcomes(detail.run.summary, !!detail.run.config.enableReportTracking);
+  const percent = (v?: number) => v == null ? '无数据' : Number(v.toFixed(2)) + '%';
   const { run, snapshots } = detail;
   const s = run.summary;
   const errEntries = Object.entries(s?.errorCodes ?? {});
@@ -336,7 +341,8 @@ export function exportRunAsHtml(detail: RunDetailExport): string {
       <div class="card"><div class="label">平均 / 峰值速率 (请求/s${hasBatchedSms ? ' · 折合短信/s' : ''})</div><div class="val">${avgPduTps} / ${peakPduTps}</div><div class="label" style="margin-top:6px">${hasBatchedSms ? `折合短信 ${avgSmsTps} / ${peakSmsTps} 条/s · 共 ${totalSmsCount} 条` : `总提交 ${s?.totalPduSent ?? 0} PDU · 逻辑 ${s?.totalLogicalSent ?? 0} 条`}</div></div>
       <div class="card"><div class="label">提交成功率 / 失败率</div><div class="val" style="color:${failRate > 0 ? '#fbbf24' : '#34d399'}">${s?.submitSuccessRate ?? 100}% / ${failRate}%</div><div class="label" style="margin-top:6px">成功 ${s?.totalPduSuccess ?? 0} · 失败 ${s?.totalPduFailed ?? 0} · 超时 ${s?.totalSubmitTimeout ?? 0}</div></div>
       <div class="card"><div class="label">Submit 延迟 (P50 / P95 / P99)</div><div class="val" style="color:#fbbf24">${s?.submitLatency.p50 ?? 0} / ${s?.submitLatency.p95 ?? 0} / ${s?.submitLatency.p99 ?? 0} ms</div><div class="label" style="margin-top:6px">Min ${s?.submitLatency.min ?? 0} · Avg ${s?.submitLatency.avg ?? 0} · Max ${s?.submitLatency.max ?? 0} ms</div></div>
-      <div class="card"><div class="label">回执送达率 (${s?.totalReportsReceived ?? 0}条)</div><div class="val" style="color:#a78bfa">${s?.totalReportsReceived ? s.reportDeliveryRate + '%' : '—'}</div><div class="label" style="margin-top:6px">送达 ${s?.totalReportsDelivered ?? 0} · 异常 ${s?.totalReportsFailed ?? 0} · 唯一 ${s?.totalReportsUnique ?? s?.totalReportsReceived ?? 0} · 重复 ${s?.totalReportsDuplicate ?? 0} · 冲突 ${s?.totalReportConflicts ?? 0} · 修正 ${s?.totalReportCorrections ?? 0} · 计费 ${s?.totalBilledCost ?? 0} · 待回收 ${s?.pendingReports ?? 0} · 迟到补记 ${s?.lateReports ?? 0} · 运行期均耗 ${s?.reportLatency.avg ?? 0}ms</div></div>
+      <div class="card"><div class="label">回执送达率（按最终状态）</div><div class="val" style="color:#a78bfa">${percent(rates?.delivery)}</div><div class="label" style="margin-top:6px">送达 ${s?.totalReportsDelivered ?? 0} · 异常 ${s?.totalReportsFailed ?? 0} · 唯一 ${s?.totalReportsUnique ?? s?.totalReportsReceived ?? 0} · 重复 ${s?.totalReportsDuplicate ?? 0} · 冲突 ${s?.totalReportConflicts ?? 0} · 修正 ${s?.totalReportCorrections ?? 0} · 计费 ${s?.totalBilledCost ?? 0} · 待回收 ${s?.pendingReports ?? 0} · 迟到补记 ${s?.lateReports ?? 0} · 运行期均耗 ${s?.reportLatency?.count ? s.reportLatency.avg + 'ms' : '无数据'}</div></div>
+      <div class="card"><div class="label">端到端成功率（按提交号码人次）</div><div class="val">${percent(rates?.end)}</div><div class="label">回执回收率（按返回标识） ${percent(rates?.recovery)}</div></div>
     </div>
 
     <div class="section">

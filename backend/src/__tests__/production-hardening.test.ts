@@ -151,6 +151,9 @@ describe('Production Hardening: Per-Channel Connections, Weighted Dispatch, Auth
       // Health & auth status remain accessible without token
       const healthRes = await fetch(`${authUrl}/api/health`);
       assert.equal(healthRes.status, 200);
+      assert.equal((await healthRes.json()).mockGateways, undefined);
+      const privateHealth = await fetch(authUrl + '/api/health', {headers:{Authorization:'Bearer '+SECRET}});
+      assert.ok(Array.isArray((await privateHealth.json()).mockGateways));
 
       const statusAnon = (await (await fetch(`${authUrl}/api/auth/status`)).json()) as {
         authRequired: boolean;
@@ -213,6 +216,17 @@ describe('Production Hardening: Per-Channel Connections, Weighted Dispatch, Auth
         setTimeout(() => reject(new Error('WS authed hello timed out')), 3000);
       });
       assert.ok(helloMsg.includes('"type":"hello"'));
+      for (const value of ['incorrect', SECRET]) {
+        const result = await new Promise<string>((resolve, reject) => {
+          const ws = new WebSocket(`ws://127.0.0.1:${authApp.port}/ws`, 'sms-lab.auth.v1');
+          const timer = setTimeout(() => { ws.terminate(); reject(Error('auth timeout')); }, 3000);
+          ws.on('open', () => ws.send(value));
+          ws.once('message', data => { resolve(JSON.parse(data.toString()).type); ws.close(); });
+          ws.once('close', code => { clearTimeout(timer); resolve(String(code)); });
+          ws.once('error', reject);
+        });
+        assert.equal(result, value === SECRET ? 'hello' : '4401');
+      }
     } finally {
       await authApp.shutdown();
     }

@@ -1,8 +1,16 @@
-# SMS-Lab v1.14.0 升级与回滚
+# SMS-Lab v1.15.0 升级与回滚
 
-适用于从 v1.10.0 升级到 v1.14.0。早期版本请先用隔离的数据库副本演练。升级会重启服务，现场应预留验证和回滚时间。值班人员负责停压、备份和恢复，业务测试人员负责确认目标、核对回执和历史数据。
+适用于从 v1.14.0 升级到 v1.15.0。早期版本请先用隔离的数据库副本演练。升级会重启服务，现场应预留验证和回滚时间。值班人员负责停压、备份和恢复，业务测试人员负责确认目标、核对回执和历史数据。
 
-## v1.10.0 → v1.14.0
+## v1.14.0 → v1.15.0
+
+1. 先记录服务工作目录、启动参数、数据库路径、口令来源及管理与回调监听地址。保存未提交的表单，停止发压，核对在途回执和推送。留存原签署文件与已定稿报告编号。
+2. 停服后按下文备份完整数据与配置。若使用数据库同目录的 `admin.token`，通过受限渠道单独备份并恢复访问权限。Compose 部署需在运行环境中提供管理口令。不要把敏感文件打进安装包。
+3. 解压至新目录，沿用原数据库和配置。先用隔离库副本演练。无口令时管理端仅监听回环地址，显式指定外部地址会阻止启动。有口令时若只允许本机访问，请明确指定回环地址。
+4. 对照升级前的任务数、通道和方案，检查登录、实时连接、回执中心和测试交付。选择有迟到回执的历史任务，比较第 4 节结束与出具统计，复查第 5 节单位数。原来没有快照、样本或标识的任务保留缺失提示，无需补造记录。
+5. 若需回滚，暂停业务并保留新版库、期间新增提交与回执记录和修订报告。切回旧程序、旧配置及升级前备份，核对切换窗口内的新增数据再恢复推送。旧版访问控制行为可能不同，恢复前先验证监听范围。
+
+## 历史升级路径 v1.10.0 → v1.14.0
 
 本版一次合入四阶段功能，直接从 v1.10.0 升级即可。使用配套前后端、依赖、字库和启动脚本。不要将新文件覆盖到在用的安装目录。
 
@@ -100,17 +108,17 @@ Get-ChildItem -LiteralPath (Join-Path $backup 'data')
 
 | 部署方式 | 升级步骤 | 检查位置 |
 |---|---|---|
-| Linux 离线包 | 将 `sms-lab-ant-edition-v1.14.0.tar.gz` 解压到独立目录并赋予脚本执行权限。保留原目录，加载相同环境并指向已备份的外置库。运行 `./start.sh` | `./status.sh` 和 `logs/sms-lab.log` |
+| Linux 离线包 | 将 `sms-lab-ant-edition-v1.15.0.tar.gz` 解压到独立目录并赋予脚本执行权限。保留原目录，加载相同环境并指向已备份的外置库。运行 `./start.sh` | `./status.sh` 和 `logs/sms-lab.log` |
 | systemd | 用 `systemctl cat sms-lab` 在受控终端查看路径。将 WorkingDirectory、ExecStart 指向同一新版本，保留 User、Group、环境文件和数据路径。运行 `sudo systemctl daemon-reload`、`sudo systemctl start sms-lab` | `systemctl status sms-lab`，`journalctl -u sms-lab -n 100` |
 | Windows | ZIP 解压到新目录。服务管理器同步改启动目录和入口，确认 Node.js 路径与数据目录 ACL。前台用 `.\start.bat` 或 `.\start.ps1` | 管理口健康探针和服务日志 |
 | Compose | 在同一项目和同一挂载目录中切换到对应标签的构建文件。记录旧镜像 ID 并保留旧镜像。执行 `docker compose config --quiet` 和 `docker compose up -d --build sms-lab` | `docker compose ps`、`docker compose logs --tail 100 sms-lab` |
-| 源码 | 在独立目录执行 `git clone --branch v1.14.0 --single-branch https://github.com/topspinspp/sms-lab.git sms-lab-1.14.0`。进入目录执行 `npm ci`、`npm run build`。在测试机执行 `npx playwright install chromium` 和 `npm run test:all`。由原进程管理器启动新入口 | `backend/dist/index.js` 和 `frontend/dist/index.html` 均来自同次构建 |
+| 源码 | 在独立目录执行 `git clone --branch v1.15.0 --single-branch https://github.com/topspinspp/sms-lab.git sms-lab-1.15.0`。进入目录执行 `npm ci`、`npm run build`。在测试机执行 `npx playwright install chromium` 和 `npm run test:all`。由原进程管理器启动新入口 | `backend/dist/index.js` 和 `frontend/dist/index.html` 均来自同次构建 |
 
 如果数据库在旧安装目录内，首次启动前将已停止写入的整个数据目录复制到新目录，或显式指定独立绝对路径。不得把旧库覆盖到一个已经启动的新库上。严禁同时启动 systemd、手工脚本和容器来管理同一服务。
 
 ## 5. 验收与回滚
 
-- 健康探针应返回 `ok=true`、`version=1.14.0` 及预期的 mode。逐一核对运行实例及端口。未授权的受控接口应返回 401。
+- 健康探针应返回 `ok=true`、`version=1.15.0` 及预期的 mode。逐一核对运行实例及端口。未授权的受控接口应返回 401。
 - 核对升级前记录的通道和报告数据。若出现空历史，先检查实际路径、工作目录和挂载。不要向新建空库继续写入。
 - 仅选一个真实匹配的本机挡板做单条验证。核对提交成功、送达回执、收件箱、抓包及报告导出。验证结束再逐步恢复外部接入。
 - 若启动异常、数据不一致、持续鉴权失败或回调缺失，停止新版并隔离现场目录。保留新版日志、数据库和升级后产生的数据，记录需要补录的时间范围。

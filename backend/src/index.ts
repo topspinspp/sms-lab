@@ -89,7 +89,23 @@ export function installDaemonSignalGuard(
   return true;
 }
 
+// Resolve management access before opening SQLite or starting any listeners.
+export function managementAccess(options: SmsLabAppOptions, env: NodeJS.ProcessEnv = process.env) {
+  const db = options.dbPath ?? env.SMS_LAB_DB_PATH ?? path.resolve('backend/data/sms-lab.db');
+  const local = db === ':memory:' ? undefined : path.join(path.dirname(db), 'admin.token');
+  const file = env.SMS_LAB_AUTH_TOKEN_FILE?.trim() || (local && fs.existsSync(local) ? local : undefined);
+  let token = (options.authToken ?? env.SMS_LAB_AUTH_TOKEN ?? '').trim();
+  if (!token && file) {
+    token = fs.readFileSync(file, 'utf8').trim();
+    if (!token || /[\r\n]/.test(token)) throw Error('管理口令文件必须包含单行非空口令');
+  }
+  const host = env.SMS_LAB_ADMIN_HOST?.trim() || (token ? '0.0.0.0' : '127.0.0.1');
+  if (!token && host !== '127.0.0.1') throw Error('对外开放管理端口前请先设置 SMS_LAB_AUTH_TOKEN 或口令文件');
+  return { token, host };
+}
+
 export async function createSmsLabApp(options: SmsLabAppOptions = {}) {
+  const { token: authToken, host: adminHost } = managementAccess(options);
   if ((process.env.SMS_LAB_DB_DRIVER || 'sqlite') !== 'sqlite') throw Error('此版本仅支持 sqlite 驱动');
   const db = new SmsLabDatabase(options.dbPath);
   const recovered = db.recoverInterruptedRuns();
@@ -122,7 +138,6 @@ export async function createSmsLabApp(options: SmsLabAppOptions = {}) {
     }
   );
 
-  const authToken = (options.authToken ?? process.env.SMS_LAB_AUTH_TOKEN ?? '').trim();
   const server = http.createServer(app);
   const wsHub = new WsHub(server, authToken);
 
@@ -261,7 +276,7 @@ export async function createSmsLabApp(options: SmsLabAppOptions = {}) {
       };
       server.once('error', onError);
       server.once('listening', onListening);
-      server.listen(port, '0.0.0.0');
+      server.listen(port, adminHost);
     });
   } catch (err) {
     await mockManager.stopAll().catch(() => {});

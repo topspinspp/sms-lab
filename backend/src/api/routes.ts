@@ -390,7 +390,11 @@ export function createApiRouter(deps: {
     res.json(deps.db.listAuditLogs(Number.isFinite(limit) ? limit : 100));
   });
 
-  router.get('/health', (_req, res) => {
+  router.get('/health', (req, res) => {
+    if (expectedToken && !isTokenValid(extractToken(req))) {
+      res.json({ ok: true, version: deps.version ?? 'unknown' });
+      return;
+    }
     res.json({
       ok: true,
       version: deps.version ?? 'unknown',

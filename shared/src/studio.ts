@@ -8,6 +8,11 @@ export type ReportBlock =
   | { kind: 'table'; title: string; widths: number[]; rows: string[][] }
   | { kind: 'note'; title: string; text: string }
   | { kind: 'chart'; title: string; points: number[][]; unit: string }
+  | {
+      kind: 'funnel';
+      title: string;
+      stages: { name: string; count: string; share: string; ratio: number | null }[];
+    }
   | { kind: 'kpi'; cells: string[][] };
 export type Dossier = {
   id: string;

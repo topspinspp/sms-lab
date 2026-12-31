@@ -26,7 +26,7 @@ async function smoke(dir) {
     'start.bat', 'start.ps1', 'start.sh', 'status.sh', 'stop.sh', 'restart.sh', 'install-service.sh',
     'README.md', 'CHANGELOG.md', 'RELEASE_NOTES.md', 'docs/BUGS.md', 'docs/DEPLOYMENT.md',
     'docs/OPERATIONS.md', 'docs/UPGRADE.md', 'docs/USER_MANUAL.md', 'docs/HTTP_PLAIN_TECHOWN.md',
-    'docs/DELIVERY-1.14.md', 'docs/ACCEPTANCE-1.14.md', 'scripts/report-resources.mjs',
+    'docs/DELIVERY-1.14.md', 'docs/ACCEPTANCE-1.14.md', 'docs/ACCEPTANCE-1.15.md', 'backend/dist/studio/outcomes.js', 'scripts/report-resources.mjs',
     'backend/dist/studio/render.js', 'backend/assets/LICENSE',
     'backend/assets/noto-sans-sc-chinese-simplified-400-normal.woff',
     'docs/UI-1.10.md', 'docs/ARCHITECTURE-1.9.md', 'docs/PERFORMANCE-1.9.md', 'backend/dist/db/storage-worker.js',
@@ -41,9 +41,13 @@ async function smoke(dir) {
     assert.deepEqual(fs.readFileSync(path.join(dir, sample)),fs.readFileSync(path.join(root, sample)));
   }
   const manuals=fs.readdirSync(path.join(dir,'docs')).filter(n=>n.startsWith('SMS-Lab-v'));
-  assert.equal(manuals.length,2);
+  assert.equal(manuals.length, 2);
+  for (const name of manuals) {
+    const manual = path.join('docs', name);
+    assert.deepEqual(fs.readFileSync(path.join(dir, manual)), fs.readFileSync(path.join(root, manual)));
+  }
   const names = fs.readdirSync(dir, { recursive: true });
-  const unexpected = names.filter(file => /(^|[\\/])(\.env($|\.)|\.git$|__tests__$|playwright-report$)|\.(db(-wal|-shm)?|log|sqlite|pem|key)$/i.test(file));
+  const unexpected = names.filter(file => /(^|[\\/])(\.env($|\.)|\.git$|__tests__$|playwright-report$|admin\.token$)|\.(db(-wal|-shm)?|log|sqlite|pem|key)$/i.test(file));
   assert.deepEqual(unexpected, []);
   const { createSmsLabApp } = await import(pathToFileURL(path.join(dir, info.entrypoint)).href);
   const authToken = randomUUID();
@@ -57,7 +61,10 @@ async function smoke(dir) {
       headers: auth ? { Authorization: 'Bearer ' + authToken } : {},
       signal: AbortSignal.timeout(10000),
     });
-    const health = await (await get('/api/health')).json();
+    const probe = await (await get('/api/health')).json();
+    assert.equal(probe.ok, true);
+    assert.equal(probe.mockGateways, undefined);
+    const health = await (await get('/api/health', true)).json();
     assert.equal(health.ok, true);
     assert.equal(health.version, version);
     assert.equal(health.mode, 'full');

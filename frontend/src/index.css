@@ -540,19 +540,6 @@
 }
 
 /* Navigation and common controls */
-.workspace-nav > button[aria-current] {
-  background: linear-gradient(transparent, color-mix(in srgb, var(--accent-brand) 8%, transparent));
-}
-.workspace-nav > button:is(:nth-child(4), :nth-child(6)) {
-  margin-left: .6rem;
-}
-.workspace-nav > button:is(:nth-child(4), :nth-child(6))::before {
-  position: absolute;
-  left: -.35rem;
-  height: 1.1rem;
-  content: "";
-  border-left: 1px solid var(--border-line);
-}
 #workspace :is(h1,h2,h3) { overflow-wrap: anywhere; }
 #workspace :is(input,textarea,select,button,[tabindex]):focus-visible,
 .section-links button:focus-visible, .work-input:focus {
@@ -622,16 +609,6 @@
 #workspace .recharts-responsive-container { overflow: clip; }
 .packet-stream, .packet-detail { height: clamp(340px, calc(100dvh - 224px), 1050px); }
 .channel-table td:nth-child(2), .channel-table td:nth-child(3) { overflow-wrap: anywhere; white-space: normal; }
-@media (min-width: 1024px) and (max-width: 1179px) {
-  .brand-name { display: none; }
-}
-@media (min-width: 1024px) and (max-width: 1279px) {
-  .workspace-nav button svg { display: none; }
-  .workspace-nav button { padding-inline: .4rem; }
-}
-@media (min-width: 1280px) and (max-width: 1449px) {
-  .workspace-nav button { padding-inline: .48rem; gap: .32rem; }
-}
 @media (max-width: 1023px) {
   .ledger-filters { grid-template-columns: repeat(2, minmax(0,1fr)); }
   .ledger-filters input { grid-column: 1 / -1; }
@@ -722,7 +699,6 @@ summary { cursor: pointer; }
 .utility-bar { padding:.5rem clamp(.75rem,1.6vw,1.5rem) 0; gap:.5rem; flex-wrap:wrap; }
 .utility-bar .work-action { padding-block:.35rem; }
 .workspace-shell { align-items:flex-start; flex:1; }
-#quick-menu { position:sticky; top:4.5rem; margin:1rem 0 1rem .75rem; width:13rem; max-height:calc(100dvh - 6rem); overflow:auto; }
 .notice-log { margin:auto; width:min(92vw,32rem); max-height:80dvh; font-size:.875rem; line-height:1.9; overflow-wrap:anywhere; }
 .notice-log::backdrop { background:#10172866; }
 .instance-split, .instance-list, .lab-grid, .lab-editor { display:grid; gap:1rem; align-items:start; grid-template-columns:minmax(0,1fr); }
@@ -748,11 +724,8 @@ summary { cursor: pointer; }
   .receipt-drawer { position:fixed; z-index:24; top:5rem; right:1rem; width:min(36rem,45vw); max-height:calc(100dvh - 6rem); box-shadow:0 8px 48px #0c193333; }
 }
 @media (min-width:1450px) {
-  .workspace-shell:not(:has(#quick-menu)) .lab-grid { grid-template-columns:minmax(255px,20%) minmax(0,1fr); }
+  .workspace-shell .lab-grid { grid-template-columns:minmax(255px,20%) minmax(0,1fr); }
   .lab-grid > section { position:sticky; top:5rem; max-height:calc(100dvh - 6rem); overflow:auto; }
-}
-@media (max-width:1400px) {
-  #quick-menu { position:fixed; top:6.5rem; z-index:28; max-height:calc(100dvh - 8rem); box-shadow:0 8px 44px #0c193345; }
 }
 @media (max-width:768px) {
   .work-action, .instance-list button, .work-input { min-height:2.5rem; }

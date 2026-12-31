@@ -79,6 +79,13 @@ function chart(points: number[][]) {
       y0 = y;
     });
   }
+  return {
+    data: png(w, h, pixels),
+    axis: [start, (start + end) / 2, end].map((v) => v.toFixed(1) + ' s'),
+    max,
+  };
+}
+function png(w: number, h: number, pixels: Buffer) {
   const chunk = (name: string, data: Buffer) => {
     const b = Buffer.alloc(12 + data.length);
     b.writeUInt32BE(data.length);
@@ -92,16 +99,23 @@ function chart(points: number[][]) {
   size.writeUInt32BE(h, 4);
   size[8] = 8;
   size[9] = 2;
-  return {
-    data: Buffer.concat([
-      Buffer.from('89504e470d0a1a0a', 'hex'),
-      chunk('IHDR', size),
-      chunk('IDAT', deflateSync(pixels)),
-      chunk('IEND', Buffer.alloc(0)),
-    ]),
-    axis: [start, (start + end) / 2, end].map((v) => v.toFixed(1) + ' s'),
-    max,
-  };
+  return Buffer.concat([
+    Buffer.from('89504e470d0a1a0a', 'hex'),
+    chunk('IHDR', size),
+    chunk('IDAT', deflateSync(pixels)),
+    chunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+function bar(ratio: number, color: string) {
+  const w = 960,
+    h = 36,
+    pixels = Buffer.alloc(h * (3 * w + 1));
+  for (let y = 0; y < h; ++y) {
+    const offset = y * (w * 3 + 1) + 1;
+    pixels.fill(Buffer.from('DFEAF2', 'hex'), offset, offset + 3 * w);
+    pixels.fill(Buffer.from(color, 'hex'), offset, offset + 3 * Math.round(w * ratio));
+  }
+  return png(w, h, pixels);
 }
 const legend = '蓝色实线   提交 PDU/s        绿色虚线   回执 条/s';
 export async function pdf(d: Dossier) {
@@ -187,11 +201,13 @@ export async function pdf(d: Dossier) {
             )
           : [];
       const required =
-        b.kind === 'chart'
-          ? 210
-          : b.kind === 'note'
-            ? height(b.text, 500, 10) + 33
-            : heights.reduce((a, b) => a + b, 0) + 32;
+        b.kind === 'funnel'
+          ? 32 + b.stages.length * 30
+          : b.kind === 'chart'
+            ? 210
+            : b.kind === 'note'
+              ? height(b.text, 500, 10) + 33
+              : heights.reduce((a, b) => a + b, 0) + 32;
       if (y + required > 778) {
         add();
         t(pg.title + '   /   续', 46, 63, 15);
@@ -200,6 +216,20 @@ export async function pdf(d: Dossier) {
       rect(46, y + 5, 3, 12, teal);
       t(b.title, 56, y, 11, blue);
       y += 24;
+      if (b.kind === 'funnel') {
+        b.stages.forEach(({ name, count, share, ratio }, i) => {
+          const color = i === b.stages.length - 1 ? teal : blue;
+          t(name, 50, y, 10, ink, 88);
+          if (ratio != null) {
+            rect(144, y + 4, 240, 9, 'DFEAF2');
+            if (ratio > 0) rect(144, y + 4, 240 * ratio, 9, color);
+          }
+          t(count, 386, y, 10, ink, 83, 'right');
+          t(share, 470, y, 10, color, 75, 'right');
+          y += 30;
+        });
+        y += 8;
+      }
       if (b.kind === 'note') y = t(b.text, 46, y, 10, gray, 500) + 11;
       if (b.kind === 'table') {
         b.rows.forEach((row, r) => {
@@ -331,6 +361,45 @@ export async function word(d: Dossier) {
           children: [run(b.title, 22, blue, true)],
         }),
       );
+      if (b.kind === 'funnel') {
+        const columns = [1810, 4750, 1800, 1540];
+        body.push(
+          new Table({
+            width: { size: 9900, type: WidthType.DXA },
+            borders,
+            columnWidths: columns,
+            layout: TableLayoutType.FIXED,
+            margins: { top: 80, bottom: 80, left: 100, right: 100 },
+            rows: b.stages.map(({ name, count, share, ratio }, i) => {
+              const color = i === b.stages.length - 1 ? teal : blue;
+              const plot =
+                ratio == null
+                  ? par('—', 18, gray, 0, 0)
+                  : new Paragraph({
+                      children: [
+                        new ImageRun({
+                          type: 'png',
+                          data: bar(ratio, color),
+                          transformation: { width: 290, height: 11 },
+                        }),
+                      ],
+                    });
+              return new TableRow({
+                cantSplit: true,
+                children: [
+                  par(name, 20, ink, 0, 0),
+                  plot,
+                  par(count, 20, ink, 0, 0, true),
+                  par(share, 20, color, 0, 0, true),
+                ].map(
+                  (c, j) =>
+                    new TableCell({ width: { size: columns[j], type: WidthType.DXA }, children: [c] }),
+                ),
+              });
+            }),
+          }),
+        );
+      }
       if (b.kind === 'note') body.push(par(b.text, 20, gray));
       if (b.kind === 'table') body.push(table(b.rows, b.widths));
       if (b.kind === 'chart') {

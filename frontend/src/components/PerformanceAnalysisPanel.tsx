@@ -407,8 +407,8 @@ export function PerformanceAnalysisPanel({
               </div>
               <div className="flex items-center justify-between text-xs text-ink-3 tabular-nums">
                 <span>
-                  回执送达率：<strong className="text-brand">{snapshot.reportDeliveryRate}%</strong>（DELIVRD{' '}
-                  {snapshot.totalReportsDelivered.toLocaleString()} / 已收 {snapshot.totalReportsReceived.toLocaleString()}）
+                  回执送达率：<strong className="text-brand">{snapshot.totalReportsDelivered + snapshot.totalReportsFailed ? snapshot.reportDeliveryRate + '%' : '无数据'}</strong>（DELIVRD{' '}
+                  {snapshot.totalReportsDelivered.toLocaleString()} / 最终状态 {(snapshot.totalReportsDelivered + snapshot.totalReportsFailed).toLocaleString()}）
                 </span>
                 <span>在途 {snapshot.pendingReports}</span>
               </div>
@@ -735,8 +735,8 @@ export function PerformanceAnalysisPanel({
               分业务类型混合压测指标
             </div>
             <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-xs text-ink-2 tabular-nums">
-              <span>号码返回率 <strong className="text-ink">{snapshot.phoneReturnRate ?? 100}%</strong></span>
-              <span>回执回收率 <strong className="text-ink">{snapshot.reportRecoveryRate ?? 100}%</strong></span>
+              <span>号码返回率 <strong className="text-ink">{snapshot.totalSubmittedPhones && snapshot.phoneReturnRate != null ? snapshot.phoneReturnRate + '%' : '无数据'}</strong></span>
+              <span>回执回收率 <strong className="text-ink">{snapshot.totalReturnedSmsIds && snapshot.reportRecoveryRate != null ? snapshot.reportRecoveryRate + '%' : '无数据'}</strong></span>
               <span>冲突 {snapshot.totalReportConflicts ?? 0} · 修正 {snapshot.totalReportCorrections ?? 0}</span>
               <span>重复推送率 <strong className="text-ink">{snapshot.duplicateReportRate ?? 0}%</strong></span>
               <span>总计费 <strong className="text-ink">{(snapshot.totalBilledCost ?? 0).toLocaleString()}</strong> 条</span>

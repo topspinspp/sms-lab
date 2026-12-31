@@ -1,5 +1,6 @@
 export * from './types.js';
 export * from './studio.js';
+export * from './outcomes.js';
 export * from './targets.js';
 export * from './csv.js';
 export * from './validation.js';

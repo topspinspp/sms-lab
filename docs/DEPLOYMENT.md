@@ -1,18 +1,25 @@
-# SMS-Lab 部署文档 (`v1.14.0`)
+# SMS-Lab 部署文档 (`v1.15.0`)
 
 本文档说明如何在 **离线发布包**、**Windows 服务器**、**Linux (systemd / RHEL 7/8/9)**、**Nginx 反向代理** 以及 **Docker 容器** 环境中构建与部署 SMS-Lab（包含 **全功能多核并行压测模式** 与 **纯运营商挡板 / 多核 Worker 隔离模式**），并给出对接真实三大运营商网关时的网络与防火墙配置规范。
 
-> 从 v1.10.0 或更早版本升级至 v1.14.0 时，请先阅读 [升级指南](UPGRADE.md)，并在隔离环境演练。
+> 从 v1.14.0 或更早版本升级至 v1.15.0 时，请先阅读 [升级指南](UPGRADE.md)，并在隔离环境演练。
 
 ---
 
-## v1.14.0 交付工作台部署
+## v1.15.0 首次启动检查
+
+1. 校验压缩包后解压到空目录。核对 `BUILD_INFO.json`，保留随包的共享模块、前端资源、报告字体和生产依赖。部署工作台请使用完整模式。
+2. 先确定管理端的监听范围。单机可显式设置 `SMS_LAB_ADMIN_HOST=127.0.0.1`。多人使用先配置管理口令、来源限制和 HTTPS，再对外开放。Compose 文件要求从运行环境提供 `SMS_LAB_AUTH_TOKEN`，未设置时会在创建容器前报错。
+3. 优先读取非空的 `SMS_LAB_AUTH_TOKEN`。否则使用 `SMS_LAB_AUTH_TOKEN_FILE` 指定的文件，未指定时检查 SQLite 所在目录的 `admin.token`。请用服务账号确认文件可读且仅含一行非空口令。不要把文件放进前端、代码仓库、镜像或发布包。
+4. 在浏览器登录后检查顶部在线状态、九个入口和「测试交付」。用受控任务生成预览，核对第 4 节漏斗及第 5 节核验数据，分别打开 Word、PDF 验证中文、编号和分页。见[封版验收](ACCEPTANCE-1.15.md)。
+
+## v1.15.0 交付工作台部署
 
 | 对象 | 部署与验收要求 |
 | --- | --- |
 | 完整服务 | 推荐 Node.js 24。使用同一构建的前端、后端、共享模块、生产依赖、`backend/assets`。不需要 Office、浏览器或 Python 生成报告。纯挡板模式不挂载工作台。 |
 | 数据与定稿 | 继续使用 SQLite。完整模式初始化 `lab_` 前缀表，保存项目、成员摘要、通道快照、任务编排、核验清单、监测数据和归档内容。服务账号需能写库及其目录。旧任务保留原统计，旧记录缺少的新采样不会回填。 |
-| 访问控制 | 在服务进程环境中配置 `SMS_LAB_AUTH_TOKEN` 再创建成员。未配置时管理接口沿用原无口令访问方式，不能签发项目成员。成员按通道集合授权，复用通道会共享历史。 |
+| 访问控制 | 配置 `SMS_LAB_AUTH_TOKEN` 或受限管理口令文件再创建成员。未配置时管理接口仅允许回环监听，不能签发项目成员。成员按通道集合授权，复用通道会共享历史。 |
 | 反向代理 | 保留 `Authorization`、`Content-Type` 与下载响应的 `Content-Disposition`。允许 `POST /api/studio/*`，禁止缓存工作台响应。请求体上限按 JSON 编码后 2 MiB 规划。代理的管理入口与业务回调分别控制。 |
 | 资源采集 | 可选。把离线包的 `scripts/report-resources.mjs` 复制到被测主机，使用独立采集口令和 Node.js 24。仅向管理服务出站上报，远程使用 HTTPS。无需开放被测主机入站端口。 |
 
@@ -48,7 +55,7 @@ Windows 可在同一个 PowerShell 会话使用 `$env:SMS_LAB_ENDPOINT`、`$env:
 | `SMS_LAB_WAVE_DAYS` | 未设置 | 1～3650 天。已结束任务的旧波形按分钟降采样 |
 | `SMS_LAB_TRACE_DAYS` | 未设置 | 1～3650 天。清理符合条件的已关联重复轨迹，保留计数和冲突决策 |
 
-## v1.14.0 界面部署与验收
+## v1.15.0 界面部署与验收
 
 - 使用同一版本的前端、后端、共享模块和生产依赖。沿用原管理端口、业务回调端口和数据库路径。新增页面复用管理接口，无需开放新端口或增加中间件。
 - 从 v1.9.0 或更早版本迁移时会在原文件库增建 `push_overrides`、`push_attempts`、`push_dispatch` 和索引。运行账号需要对数据库及所在目录拥有读写权限。不要对存量回执重新导入。
@@ -61,7 +68,7 @@ Windows 可在同一个 PowerShell 会话使用 `$env:SMS_LAB_ENDPOINT`、`$env:
 - 从 v1.8.0 升级时保留原配置和数据目录。首次启动会建立回执汇总、部分索引及推送队列表。首次打开大库请预留磁盘与初始化时间，避免健康检查超时后循环重启。部署前保存表单草稿，按[升级指南](UPGRADE.md)停压并备份。安装到独立目录，整包切换，避免新旧前端和服务端混用。
 - 管理端使用站点根路径。浏览器处理 `/#receipts` 和 `/#mock/instances` 等片段，服务器收到的是对 `/` 的请求。无需为片段新增代理或端口。保留 `/assets/`、`/api/` 和 `/ws` 的访问与鉴权规则，勿将管理页面暴露到短信回调端口。
 - 使用反向代理或 CDN 时，确保入口 HTML 每次重新验证，带内容摘要的 JS 和 CSS 可长期缓存。先部署静态资源再切换入口，切换期间保留上一版资源，避免打开中的页面引用失效。遇到白屏先查资源状态码和 MIME 类型。
-- 验收完整模式时，确认 /api/health 返回 1.14.0。管理员登录后应有八个主导航入口及独立的测试交付入口，按 Alt+8 检查回执中心。直接访问 `/#mock/messages` 并刷新，应留在「短信收发」。测试窄屏菜单、通道筛选和压测分区定位。现网检查使用只读操作，发信验证放在隔离通道。
+- 验收完整模式时，确认 /api/health 返回 1.15.0。管理员登录后应有九个导航入口，最右为「测试交付」，按 Alt+8 检查回执中心。直接访问 `/#mock/messages` 并刷新，应留在「短信收发」。测试窄屏菜单、通道筛选和压测分区定位。现网检查使用只读操作，发信验证放在隔离通道。
 
 ## 回执策略上线检查
 
@@ -94,12 +101,14 @@ Windows 可在同一个 PowerShell 会话使用 `$env:SMS_LAB_ENDPOINT`、`$env:
 |---|---|---|
 | 内网 Linux 服务器 | TAR.GZ 离线包，单机脚本或 systemd | Node.js、运行账号、数据目录写权限、开放范围 |
 | Windows 单机 | ZIP 离线包，PowerShell 或批处理 | Node.js、空闲端口、数据库路径和校验值 |
-| 源码或容器 | Git 标签 `v1.14.0` | 使用对应锁文件，容器将 `/app/backend/data` 挂到持久卷 |
+| 源码或容器 | Git 标签 `v1.15.0` | 使用对应锁文件，容器将 `/app/backend/data` 挂到持久卷 |
 | 已有服务 | [升级与回滚](UPGRADE.md) | 先做一致性备份，不覆盖运行目录 |
 
 封版环境为 Node.js 24.3.0。先执行 `node -v` 和 `node -e "require('node:sqlite')"`。SQLite 实验性提示不等同于加载失败。离线包已含前端及运行依赖，解压后直接启动，勿在其中执行 `npm ci`。本次离线验收在 Windows 完成，其他环境需执行第 9 节。
 
-控制台监听所有网卡。`SMS_LAB_MOCK_HOST` 仅控制挡板，不能限制控制台访问。部署前先设置网络访问范围，通过服务环境注入管理口令。口令留空时，能访问控制台的客户端可直接操作。禁止将密钥写入 Git、共享截图或命令历史。
+管理端无口令时仅绑定 127.0.0.1，不要通过反向代理转发免口令的本机服务。配置口令后管理端默认监听所有网卡，可通过 SMS_LAB_ADMIN_HOST 限制监听地址。SMS_LAB_MOCK_HOST 仅控制挡板。独立回调监听不受管理口令影响。多用户访问请限制网络来源并通过 HTTPS 访问，使用项目成员口令分权。
+
+先读取环境变量 SMS_LAB_AUTH_TOKEN，未设置时读取 SMS_LAB_AUTH_TOKEN_FILE 指定的文件，未指定路径时尝试 SQLite 数据库同目录的 admin.token。使用随机生成的单行高强度口令，限制文件仅服务账号可读，避免纳入分发包和共享备份。显式路径不可读、空文件或多行口令会阻止启动。更新口令后重启，在登录页重新输入。未认证的健康检查仅返回可用性与版本，获取网关明细需携带管理员 Bearer 口令。
 
 ## 目录
 
@@ -132,7 +141,7 @@ Windows 可在同一个 PowerShell 会话使用 `$env:SMS_LAB_ENDPOINT`、`$env:
 
 | 端口 | 协议 | 默认绑定地址 | 用途说明 |
 | :--- | :--- | :--- | :--- |
-| **`3100`** | HTTP / WS | `0.0.0.0` | Web 控制台、REST API (`/api/*`)、WebSocket (`/ws`)、Prometheus 指标 (`/metrics`) |
+| **`3100`** | HTTP / WS | 无口令 `127.0.0.1`，有口令默认 `0.0.0.0` | Web 控制台、REST API (`/api/*`)、WebSocket (`/ws`)、Prometheus 指标 (`/metrics`) |
 | **`7890`** | TCP | `0.0.0.0` | 内置 **中国移动 CMPP 2.0** 运营商挡板（ISMG） |
 | **`7891`** | TCP | `0.0.0.0` | 内置 **中国移动 CMPP 3.0** 运营商挡板（ISMG） |
 | **`8801`** | TCP | `0.0.0.0` | 内置 **中国联通 SGIP 1.2** 运营商挡板（SMG，反向回执默认 `auto` 自动回连客户端来源 IP） |
@@ -154,7 +163,9 @@ Windows 可在同一个 PowerShell 会话使用 `$env:SMS_LAB_ENDPOINT`、`$env:
 | `SMS_LAB_MOCK_HOST` | `0.0.0.0` | 覆盖全部运营商挡板默认监听网卡地址（如设为 `127.0.0.1` 仅限本机） |
 | `SMS_LAB_MODE` / `--stub-only` | `full` | 设为 `stub` 或传入 `--stub-only` 以纯运营商挡板模式运行（`/api/health` 返回 `"mode":"stub"`） |
 | `SMS_LAB_STUB_WORKERS` / `--no-stub-workers` | `1`（默认开启） | 自 `v1.2.0` 起默认开启每实例独立 `worker_threads` 线程隔离以充分发挥多核 CPU；如需回退单进程模式，设置 `SMS_LAB_STUB_WORKERS=0` 或传入 `--no-stub-workers` |
-| `SMS_LAB_AUTH_TOKEN` | 空（默认关闭） | 可选管理台访问口令。配置后所有受控 REST API（除 `/api/health`、`/api/auth/status`）、`/metrics` 与 WebSocket `/ws` 均要求 Bearer Token / `?token=` 校验，前端自动弹出解锁浮窗 |
+| `SMS_LAB_ADMIN_HOST` | 无口令时 127.0.0.1，有口令时 0.0.0.0 | 仅控制管理端监听地址。未配置口令时拒绝对外监听。 |
+| `SMS_LAB_AUTH_TOKEN_FILE` | 数据库同目录的 admin.token（存在时） | 从单行文件读取管理口令，环境口令优先。 |
+| `SMS_LAB_AUTH_TOKEN` | 空 | 可选管理台访问口令。配置后所有受控 REST API（除 `/api/health`、`/api/auth/status`）、`/metrics` 与 WebSocket `/ws` 均验证口令。浏览器使用 WebSocket 子协议 `sms-lab.auth.v1` 发送首帧口令，5 秒内未通过则断开。旧客户端仍兼容原方式，建议改用授权请求头或首帧，避免地址记录口令 |
 | `SMS_LAB_METRICS_PUBLIC` | `0`（受口令保护） | 设为 `1` 时，即使配置了 `SMS_LAB_AUTH_TOKEN` 也允许无认证抓取 `/metrics`（适用于仅在内网通过防火墙隔离 Prometheus 的场景） |
 | `SMS_LAB_TRUST_PROXY` | `0`（仅信直连 IP） | 设为 `1` 时，审计日志记录来源 IP 会信任反向代理传入的 `X-Forwarded-For` 首跳地址（仅在置于可信 Nginx/LB 之后时开启） |
 | `SMS_LAB_TELEMETRY_WINDOW_SEC` | `3600`（1 小时） | 运营商挡板遥测环形缓冲区保留秒数（范围 `120..86400`，默认保留 1 小时，支持前端 `1m/5m/15m/30m/1h` 点选） |
@@ -171,7 +182,7 @@ Windows 可在同一个 PowerShell 会话使用 `$env:SMS_LAB_ENDPOINT`、`$env:
 ```bash
 npm ci
 npx playwright install chromium
-# 全量构建、后端和浏览器测试、双包解压启动检查。生成 release/sms-lab-ant-edition-v1.14.0.tar.gz、.zip 及 SHA256SUMS.txt
+# 全量构建、后端和浏览器测试、双包解压启动检查。生成 release/sms-lab-ant-edition-v1.15.0.tar.gz、.zip 及 SHA256SUMS.txt
 npm run release
 ```
 
@@ -181,11 +192,11 @@ Linux 交互终端中，默认以独立后台进程启动并记录 PID 与日志
 
 ```bash
 # 1. 校验压缩包 SHA-256
-grep -F '  sms-lab-ant-edition-v1.14.0.tar.gz' SHA256SUMS.txt | sha256sum -c - || exit 1
+grep -F '  sms-lab-ant-edition-v1.15.0.tar.gz' SHA256SUMS.txt | sha256sum -c - || exit 1
 
 # 2. 解压至部署目录并授予脚本可执行权限
-tar -xzf sms-lab-ant-edition-v1.14.0.tar.gz -C /opt
-cd /opt/sms-lab-ant-edition-v1.14.0
+tar -xzf sms-lab-ant-edition-v1.15.0.tar.gz -C /opt
+cd /opt/sms-lab-ant-edition-v1.15.0
 chmod +x start.sh start-high-perf.sh stop.sh restart.sh status.sh install-service.sh
 
 # 3. 在服务账号可写目录中启动。此示例仅对本机开放内置挡板
@@ -206,7 +217,7 @@ tail -n 50 logs/sms-lab.log
 在包含 ZIP 和校验清单的目录打开 PowerShell，使用已注入口令的服务环境。首次安装在独立目录下操作，升级时参阅升级手册。
 
 ```powershell
-$pkg = 'sms-lab-ant-edition-v1.14.0'
+$pkg = 'sms-lab-ant-edition-v1.15.0'
 $zip = "$pkg.zip"
 $entry = Get-Content -LiteralPath .\SHA256SUMS.txt | Where-Object { $_.EndsWith("  $zip") }
 if (-not $entry -or (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne ($entry -split '\s+')[0]) { throw '校验失败' }
@@ -365,7 +376,7 @@ server {
 Git 源码根目录提供 `Dockerfile`、`docker-compose.yml` 与 `.dockerignore`，镜像已包含多阶段编译、生产精简依赖、`/api/health` 健康检查探针，并默认暴露 `3100`（控制台）及 `7890 / 7891 / 8801 / 8802 / 8890`（四大运营商协议挡板端口，`SMS_LAB_MOCK_HOST=0.0.0.0`）。
 
 ```bash
-# 先在 compose 的 environment 下添加 SMS_LAB_AUTH_TOKEN: "${SMS_LAB_AUTH_TOKEN:?required}"
+# 先通过部署环境注入 SMS_LAB_AUTH_TOKEN，Compose 已配置必填检查
 # 按需把端口绑定改为 127.0.0.1:3100:3100 等，检查可选 V3 端口映射
 docker compose config --quiet
 # 1. 构建并后台启动容器（SQLite 数据持久化至宿主机 ./data 目录）
@@ -407,7 +418,7 @@ node backend/dist/index.js --stub-only --stub-workers
 ```bash
 # 1. 健康探针与版本核验
 curl -s http://127.0.0.1:3100/api/health
-# 预期返回: {"ok":true,"version":"1.14.0","mode":"full",...,"mockGateways":[{"id":"mock-cmpp2","protocol":"cmpp2","running":true,"host":"0.0.0.0","port":7890},...]}
+# 预期返回: {"ok":true,"version":"1.15.0","mode":"full",...,"mockGateways":[{"id":"mock-cmpp2","protocol":"cmpp2","running":true,"host":"0.0.0.0","port":7890},...]}
 
 # 2. 使用与服务端相同的管理口令，在受控终端检查接口
 curl -fsS -H "Authorization: Bearer $SMS_LAB_AUTH_TOKEN" http://127.0.0.1:3100/api/stub/telemetry | head -c 240
